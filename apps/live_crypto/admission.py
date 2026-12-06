@@ -62,6 +62,14 @@ ALPHA_BASIS = "same_pool_equal_weight"   # benchmark_curve.csv 的口径（见�
 BENCH_KEY = "pool_equal_weight"
 CROSS_CHECK_TOL = 1e-3                   # 末值同源时应 ~1e-6；半分点留给浮点/四舍五入
 
+#: 实盘**唯一可实现**的平仓成交形态。`maker` / `maker_no_slip` 都是反事实（挂单必成交、
+#: 无逆向选择未建模）⇒ 只能做研究读数、**不得作为部署证据**（Javes 2026-12-06 定义，
+#: 登记见 `.agents\docs\加密口径代数登记.md` §5.1）。
+#: 🔴 为什么这条要进准入：`strategy_sha256` 只绑**策略文件字节**，不绑 params / costs ——
+#: 实测同 sha、同 1782 天窗口、同 params，只把 slippage 0.0005→0.003（6 倍），
+#: MDD 就从 17.90%（PASS）变 21.90%（FAIL）；反过来把成本调乐观就能让不合格的过线。
+ALLOWED_EXIT_FILL = ("taker",)
+
 
 def _repo_root() -> Path:
     """仓库根：`ADATA_ROOT` 或从本文件位置推（不写盘符，禁止硬编码路径）。"""
@@ -91,6 +99,71 @@ def _run_sha(run_dir: Path) -> str | None:
         return None
     v = str(d.get("strategy_sha256") or "").strip()
     return v or None
+
+
+def _run_meta(run_dir: Path) -> dict:
+    """`run.json` 全文（读不出 ⇒ `{}`，不猜）。成本口径与市场判定的权威来源。"""
+    try:
+        d = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _deep_get(obj: Any, path: tuple[str, ...]) -> Any:
+    cur = obj
+    for k in path:
+        if not isinstance(cur, dict) or k not in cur:
+            return None
+        cur = cur[k]
+    return cur
+
+
+def cost_caliber(run_dir: Path, metrics: dict) -> dict:
+    """这条回测证据的**成本口径**是否实盘可实现（判 `costs.crypto.exit_fill`）。
+
+    🔴 为什么这条要进准入（Leader 2026-12-06 令，落 DEF 的登记语义）：`strategy_sha256`
+    只绑策略文件字节，**不绑 params / costs**。实测同 sha、同 1782 天窗口、同 params，
+    只把 slippage 0.0005→0.003（6 倍），MDD 就从 17.90%（PASS）变 21.90%（FAIL）——
+    反过来说**把成本调乐观就能让不合格的过线**。`exit_fill=maker/maker_no_slip` 正是这条路。
+
+    返回 `{applicable, value, ok, detail}`：
+    * `applicable=False` —— 非加密 run（没有 crypto 成本块）⇒ 本判据不适用，不进 `checks`；
+    * 加密 run 只认 `ALLOWED_EXIT_FILL`（`taker`）。**字段缺席也算不通过**（fail-closed）：
+      早期引擎版本没有成本溯源字段 ⇒ 无法证明它是实盘可实现的形态，
+      "没记录" 不能当 "没问题"（与本模块 `unknown ⇒ 不通过` 同一口径）。
+    """
+    meta = _run_meta(run_dir)
+    crypto = _deep_get(meta, ("costs", "crypto"))
+    if not isinstance(crypto, dict):
+        crypto = _deep_get(metrics, ("run", "costs", "crypto"))
+    if not isinstance(crypto, dict):
+        crypto = _deep_get(metrics, ("crypto", "costs"))
+    bars = str(meta.get("bars") or "")
+    is_crypto = isinstance(crypto, dict) or (
+        "." in bars and bars.split(".")[1] == "crypto")
+    if not is_crypto:
+        return {"applicable": False, "value": None, "ok": True,
+                "detail": "非加密回测（无 crypto 成本块）⇒ 成本口径判据不适用"}
+
+    val = crypto.get("exit_fill") if isinstance(crypto, dict) else None
+    if not val:
+        val = (_deep_get(metrics, ("run", "costs", "crypto", "exit_fill"))
+               or _deep_get(metrics, ("crypto", "costs", "exit_fill")))
+    val = str(val).strip() if val else ""
+    allowed = "/".join(ALLOWED_EXIT_FILL)
+    if val in ALLOWED_EXIT_FILL:
+        return {"applicable": True, "value": val, "ok": True,
+                "detail": f"exit_fill={val}（实盘可实现的成交形态）"}
+    if val:
+        return {"applicable": True, "value": val, "ok": False,
+                "detail": (f"成本口径 exit_fill={val} 不是实盘可实现的形态（只允许 {allowed}）"
+                           f" —— maker / maker_no_slip 是反事实（挂单必成交、无逆向选择未建模），"
+                           f"只能作研究读数，不得作为部署证据")}
+    return {"applicable": True, "value": None, "ok": False,
+            "detail": (f"该 run 未记录 costs.crypto.exit_fill（早于成本溯源字段的引擎版本）"
+                       f"⇒ 无法证明是实盘可实现的 {allowed}，按 fail-closed 拒；"
+                       f"用当前引擎按同一参数重跑一次即可")}
 
 
 def find_run(strategy: str, *, root: Path | None = None,
@@ -321,6 +394,14 @@ def evaluate(strategy: str, *, root: Path | None = None,
         res["reasons"].append(f"metrics.json 读不出：{type(e).__name__}: {str(e)[:120]}")
         return res
 
+    # 成本口径（DEF 2026-12-06）：证据必须是**实盘可实现**的成交形态，不能拿反事实的 maker 读数上线
+    try:
+        cal = cost_caliber(run, m)
+    except Exception as e:                                 # noqa: BLE001
+        cal = {"applicable": True, "value": None, "ok": False,
+               "detail": f"成本口径读不出（{type(e).__name__}: {str(e)[:80]}）⇒ fail-closed"}
+    res["cost_caliber"] = cal
+
     try:
         alpha = compute_alpha(run / "equity_curve.csv", run / "benchmark_curve.csv")
         res["readings"]["alpha_annual"] = alpha["alpha_annual"]
@@ -335,14 +416,20 @@ def evaluate(strategy: str, *, root: Path | None = None,
 
     ok_sharpe = res["readings"]["sharpe"] >= th["sharpe"]
     ok_mdd = res["readings"]["max_drawdown"] <= th["max_drawdown"]
-    res["checks"] = {"sharpe": ok_sharpe, "max_drawdown": ok_mdd,
-                     "alpha": ("alpha_annual" in res["readings"]
-                               and res["readings"]["alpha_annual"] >= th["alpha"])}
+    checks = {"sharpe": ok_sharpe, "max_drawdown": ok_mdd,
+              "alpha": ("alpha_annual" in res["readings"]
+                        and res["readings"]["alpha_annual"] >= th["alpha"])}
+    # 成本口径：只有加密 run 参与判定（非加密没有 crypto 成本块 ⇒ 不适用、不进 checks）
+    if cal.get("applicable"):
+        checks["exit_fill"] = bool(cal.get("ok"))
+    res["checks"] = checks
     if not ok_sharpe:
         res["reasons"].append(f"夏普 {res['readings']['sharpe']:.4f} < {th['sharpe']:.2f}")
     if not ok_mdd:
         res["reasons"].append(f"MDD −{res['readings']['max_drawdown']:.2%} 差于 "
                               f"−{th['max_drawdown']:.2%}")
+    if cal.get("applicable") and not cal.get("ok"):
+        res["reasons"].append(cal["detail"])
     if "alpha_annual" in res["readings"]:
         if not res["checks"]["alpha"]:
             res["reasons"].append(f"beta 中性化年化 alpha {res['readings']['alpha_annual']:.2%}"
@@ -373,6 +460,11 @@ def _human(r: dict) -> str:
                      f"｜{a.get('n_days')} 天 {a.get('window')}")
     else:
         lines.append("  (c)  alpha 拿不到 ⇒ 判 unknown（缺证据不等于过）")
+    cal = r.get("cost_caliber") or {}
+    if cal.get("applicable"):
+        lines.append(f"  (d)  成本口径 exit_fill={cal.get('value') or '未记录'}"
+                     f"（只允许 {'/'.join(ALLOWED_EXIT_FILL)}）"
+                     f"{'✓' if cal.get('ok') else '✗'}")
     for why in r.get("reasons") or []:
         lines.append(f"  · {why}")
     return "\n".join(lines)
