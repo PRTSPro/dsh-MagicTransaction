@@ -155,7 +155,12 @@ def t3_open_long_is_buy() -> None:
         row = ob["buy"][0]
         check("T3_order_side_buy", row["order_side"] == "BUY", str(row))
         check("T3_intent_open_long", row["intent_zh"] == "开多", str(row))
-        check("T3_margin", row["margin_usdt"] == 100.0, str(row["margin_usdt"]))
+        # 🔴 2026-12-06 口径变更：保证金按**执行层杠杆**（executor `set_leverage` = max_leverage = 2），
+        #    不是策略列（这里 3.0）⇒ 300 ÷ 2 = 150（旧口径会算成 100）。
+        check("T3_margin_exec_lev", row["margin_usdt"] == 150.0, str(row["margin_usdt"]))
+        check("T3_leverage_is_exec", row["leverage"] == 2.0, str(row.get("leverage")))
+        check("T3_leverage_strategy_kept", row["leverage_strategy"] == 3.0,
+              str(row.get("leverage_strategy")))
 
 
 def t4_close_long_is_sell() -> None:
@@ -228,9 +233,20 @@ def t8_leverage_missing_not_guessed() -> None:
         ob = monitor.orders_block(res=_res({"BTCUSDT": 0.2}), state_dir=st, params=PARAMS,
                                   prev_targets={})
         row = ob["buy"][0]
-        check("T8_lev_none", row["leverage"] is None, str(row))
-        check("T8_margin_none", row["margin_usdt"] is None, str(row))
+        # 🔴 2026-12-06 口径变更：策略列缺失 **不等于** 保证金不可算 —— 保证金按执行层杠杆
+        #    （executor 恒 set_leverage(2)），策略那一列只留档在 `leverage_strategy`。
+        check("T8_lev_strategy_none", row["leverage_strategy"] is None, str(row.get("leverage_strategy")))
+        check("T8_leverage_is_exec", row["leverage"] == 2.0, str(row.get("leverage")))
+        check("T8_margin_from_exec", row["margin_usdt"] == 100.0, str(row["margin_usdt"]))
         check("T8_notional_still", row["notional_usdt"] == 200.0, str(row["notional_usdt"]))
+        # 真正"不可知"的形态：执行杠杆读不到 ⇒ 保证金必须 null（不凭空给数）
+        ob2 = monitor.orders_block(res=_res({"BTCUSDT": 0.2}), state_dir=st, params=PARAMS,
+                                   prev_targets={}, exec_leverage=-1.0)
+        row2 = ob2["buy"][0]
+        check("T8_exec_unknown_margin_none", row2["margin_usdt"] is None, str(row2))
+        check("T8_exec_unknown_basis", row2["margin_basis"] == monitor.MARGIN_BASIS_UNKNOWN,
+              str(row2.get("margin_basis")))
+        check("T8_exec_unknown_leverage_none", row2["leverage"] is None, str(row2.get("leverage")))
 
 
 def t9_no_price_explained() -> None:
@@ -357,6 +373,64 @@ def t17_intent_edges() -> None:
     check("T17_sides", sides == ["BUY", "SELL", "SELL", "BUY"], str(sides))
 
 
+def t18_margin_uses_exec_leverage() -> None:
+    """🔴 2026-12-06（Leader 令）：保证金必须按**执行层杠杆**算，不是策略 decisions 列。
+
+    病灶现场：r5e 的策略列是 5x（lb_lev=5.0），执行层却恒 `set_leverage(2)`
+    ⇒ 同一笔 309.24 名义：旧口径展示 61.85、真实 154.62（差 2.5×）。
+    本用例把策略列设成 5x、执行杠杆注入 2x，两条数都断言 —— 改回策略列必红。
+    """
+    print("\n[T18] 保证金 = 名义 ÷ **执行层杠杆**（不是策略列）")
+    with tempfile.TemporaryDirectory() as td:
+        st = _state(Path(td), dec_rows=[_dec("AKEUSDT", lev=5.0)], prices={"AKEUSDT": 1.0})
+        ob = monitor.orders_block(res=_res({"AKEUSDT": 0.3092425}), state_dir=st, params=PARAMS,
+                                  prev_targets={}, exec_leverage=2.0)
+        row = ob["buy"][0]
+        check("T18_notional", row["notional_usdt"] == 309.24, str(row["notional_usdt"]))
+        check("T18_margin_exec_2x", row["margin_usdt"] == 154.62, str(row["margin_usdt"]))
+        check("T18_not_strategy_5x", row["margin_usdt"] != 61.85, str(row["margin_usdt"]))
+        check("T18_leverage_exec", row["leverage"] == 2.0, str(row.get("leverage")))
+        check("T18_leverage_strategy", row["leverage_strategy"] == 5.0, str(row.get("leverage_strategy")))
+        check("T18_margin_basis", row["margin_basis"] == monitor.MARGIN_BASIS_EXEC,
+              str(row.get("margin_basis")))
+        check("T18_basis_text_exec", ("÷ 2x" in ob["basis"]) and ("不是策略列" in ob["basis"]), ob["basis"])
+
+
+def t19_signal_mode_not_orderable() -> None:
+    """🔴 2026-12-06（Leader 令）：signal 模式下这批单**不会发出去**，必须机械可判读。
+
+    字段契约：行内 `executable=False` + `exec_basis="signal 模式：仅信号，不产生订单"`，
+    块级同名字段 + `summary` 带同一句话；`exec_on=True` 时必须变 True（否则是恒假的假标记）。
+    """
+    print("\n[T19] signal 模式：行内 + summary 必须标「仅信号，不产生订单」")
+    with tempfile.TemporaryDirectory() as td:
+        st = _state(Path(td), dec_rows=[_dec("BTCUSDT", lev=2.0)], prices={"BTCUSDT": 50000.0})
+        res = _res({"BTCUSDT": 0.2})
+        res["exec_on"] = False                      # = 本机 ADATA_CRYPTO_EXEC=off 的那一轮
+        ob = monitor.orders_block(res=res, state_dir=st, params=PARAMS, prev_targets={})
+        row = ob["buy"][0]
+        check("T19_row_executable_false", row["executable"] is False, str(row.get("executable")))
+        check("T19_row_exec_basis", row["exec_basis"] == monitor.EXEC_BASIS_SIGNAL,
+              str(row.get("exec_basis")))
+        check("T19_block_executable_false", ob["executable"] is False, str(ob.get("executable")))
+        check("T19_block_exec_basis", ob["exec_basis"] == monitor.EXEC_BASIS_SIGNAL,
+              str(ob.get("exec_basis")))
+        check("T19_summary_has_notice", monitor.EXEC_BASIS_SIGNAL in str(ob["summary"]), ob["summary"])
+        # 正例（防"恒假"）：exec_on=True 的轮次必须 executable=True 且没有那句告警
+        st2 = _state(Path(td) / "b", dec_rows=[_dec("BTCUSDT", lev=2.0)], prices={"BTCUSDT": 50000.0})
+        res2 = _res({"BTCUSDT": 0.2})
+        res2["exec_on"] = True
+        ob2 = monitor.orders_block(res=res2, state_dir=st2, params=PARAMS, prev_targets={})
+        check("T19_exec_on_true_row", ob2["buy"][0]["executable"] is True, str(ob2["buy"][0]))
+        check("T19_exec_on_true_basis_none", ob2["buy"][0]["exec_basis"] is None,
+              str(ob2["buy"][0].get("exec_basis")))
+        check("T19_exec_on_no_notice", monitor.EXEC_BASIS_SIGNAL not in str(ob2["summary"]), ob2["summary"])
+        # 空操作单也要有同一组字段（页面不必判空分支）
+        eo = monitor._empty_orders("本轮无操作单")
+        check("T19_empty_orders_fields",
+              eo["executable"] is False and eo["exec_on"] is False and "exec_basis" in eo, str(eo))
+
+
 def main() -> int:
     print("=" * 78)
     print("monitor.orders_block（怎么买 / 怎么卖）回归")
@@ -378,6 +452,8 @@ def main() -> int:
     t15_positions_table()
     t16_last_jsonl_record()
     t17_intent_edges()
+    t18_margin_uses_exec_leverage()
+    t19_signal_mode_not_orderable()
     print()
     print(f"==> PASS {PASS} · FAIL {FAIL}")
     return 0 if FAIL == 0 else 1

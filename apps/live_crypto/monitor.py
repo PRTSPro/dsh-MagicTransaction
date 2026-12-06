@@ -542,6 +542,38 @@ _EPS_W = 1e-9
 #: 折算本金（USDT）默认值；页面可改，记录里只存"每 1 份本金"的原始量（价/敞口/杠杆）
 NOTIONAL_BASE_DEFAULT = 1000.0
 
+#: 🔴 操作单的「杠杆 / 保证金」口径（2026-12-06，Leader 2026-12-06 令修）：
+#:   旧实现 `margin_usdt = 名义 ÷ 策略 decisions 的 leverage 列`（r5e = 5x/3x），
+#:   而执行层 `executor.execute` 是 `want_lev = int(limits.max_leverage)`（缺省 **2**）
+#:   → `client.set_leverage(sym, want_lev)`（`executor.py:490-499`），
+#:   风控看到的也是这个值（`:592`）⇒ 同一笔 309.24 名义：展示 **61.85**、真实 **154.62**（差 2.5×）。
+#:   现在统一按**执行口径**：`leverage` = 执行杠杆、`margin_usdt` = 名义 ÷ 执行杠杆；
+#:   策略那一列留在 `leverage_strategy`（只作对照，不参与折算）。
+#:   读不到执行杠杆 ⇒ `margin_usdt=None` + `margin_basis="unknown"`（**不凭空给数**）。
+MARGIN_BASIS_EXEC = "exec_leverage"
+MARGIN_BASIS_UNKNOWN = "unknown"
+#: 这批单**不会发给交易所**时给读单人看的原话（行内 `exec_basis` + `summary` 都会带）
+EXEC_BASIS_SIGNAL = "signal 模式：仅信号，不产生订单"
+
+
+def _exec_leverage() -> tuple[float | None, str | None]:
+    """执行层**实际会下发的交易所杠杆**（与 `executor.execute` 同源）。
+
+    `executor.py:490-499`：`want_lev = int(limits.max_leverage)` → 逐标的 `set_leverage`。
+    这里用**只读**的 `RiskLimits.from_env()`（同一份 env/profile 解析；不做 testnet 守卫 ——
+    监测只读、不下单），拿到的就是执行层会用的上限。
+    读不到 / 非法 ⇒ `(None, 原因)`：**不许拿策略列顶替**、也不许编一个数。
+    """
+    try:
+        from . import risk as _risk                        # noqa: PLC0415
+        lim = _risk.RiskLimits.from_env()
+        lev = float(getattr(lim, "max_leverage", 0) or 0)
+        if lev <= 0:
+            return None, f"RiskLimits.max_leverage 非法（{lev!r}）"
+        return lev, None
+    except Exception as e:                                 # noqa: BLE001
+        return None, f"读不到 RiskLimits：{type(e).__name__}: {e}"
+
 _INTENT_ZH = {
     ("open", 1): "开多",
     ("open", -1): "开空",
@@ -1473,13 +1505,27 @@ def orders_block(*, res: dict[str, Any] | None, state_dir: Path | None,
                  live_px: dict[str, float] | None = None,
                  live_ts: str | None = None,
                  live_why: str | None = None,
-                 strategy_path: Path | str | None = None) -> dict[str, Any] | None:
+                 strategy_path: Path | str | None = None,
+                 exec_leverage: float | None = None,
+                 exec_on: bool | None = None) -> dict[str, Any] | None:
     """把一轮的 `targets` 翻译成**人话操作单**：买哪些、卖哪些、各买多少。
 
     返回 `{schema, basis, notional_base, price_src, buy[], sell[], hold_n, skip[], exit, summary}`
     —— 引擎没算（`res` 空 / 无 targets）时返回 `None`（页面显式显示"本轮无操作单"）。
+
+    `exec_leverage`：执行层杠杆（缺省 ⇒ `_exec_leverage()` 现读；`<=0` = 明确不可知）。
+    `exec_on`：这批单会不会真发出去（缺省 = `res["exec_on"]`；False ⇒ 每行 + summary 标"仅信号"）。
     """
     res = res or {}
+    # ── 执行口径（2026-12-06）：杠杆只认执行层；exec_on 决定这批单会不会真发出去 ──
+    if exec_leverage is None:
+        exec_lev, exec_lev_why = _exec_leverage()
+    elif float(exec_leverage) > 0:
+        exec_lev, exec_lev_why = float(exec_leverage), None
+    else:
+        exec_lev, exec_lev_why = None, f"调用方声明执行杠杆不可用（{exec_leverage!r}）"
+    exec_on_v = bool(res.get("exec_on")) if exec_on is None else bool(exec_on)
+    exec_basis = None if exec_on_v else EXEC_BASIS_SIGNAL
     targets_raw = res.get("targets")
     if not isinstance(targets_raw, dict) or not targets_raw:
         return None
@@ -1522,9 +1568,11 @@ def orders_block(*, res: dict[str, Any] | None, state_dir: Path | None,
         if abs(w) > _EPS_W:
             px = prices.get(sym)
             d = dec.get(sym) or {}
-            lev = d.get("leverage")
+            lev_src = d.get("leverage")            # 策略那一列：只留档对照，不参与折算
+            lev = exec_lev                          # 执行口径（未知则 None）
             notional = round(abs(w) * float(notional_base), 2) if px else None
             qty = round(notional / px, 6) if (notional is not None and px and px > 0) else None
+            margin = round(notional / lev, 2) if (notional is not None and lev) else None
             st = stops.get(sym) if isinstance(stops.get(sym), dict) else {}
             stop_px = st.get("stop_px")
             it = _intent(w, pv)
@@ -1535,11 +1583,15 @@ def orders_block(*, res: dict[str, Any] | None, state_dir: Path | None,
                 "target_w": round(w, 8),
                 "exposure_pct": round(abs(w) * 100.0, 2),
                 "leverage": lev,
+                "leverage_strategy": lev_src,
+                "margin_basis": MARGIN_BASIS_EXEC if margin is not None else MARGIN_BASIS_UNKNOWN,
+                "executable": exec_on_v,
+                "exec_basis": exec_basis,
                 "ref_px": px,
                 "price_time": price_time.get(sym),
                 "notional_usdt": notional,
                 "qty": qty,
-                "margin_usdt": round(notional / lev, 2) if (notional is not None and lev and lev > 0) else None,
+                "margin_usdt": margin,
                 "stop_px": stop_px,
                 "stop_pct": (round((float(stop_px) / px - 1.0) * 100.0, 2)
                              if (stop_px and px and px > 0) else None),
@@ -1577,10 +1629,11 @@ def orders_block(*, res: dict[str, Any] | None, state_dir: Path | None,
         base_w = w if abs(w) > _EPS_W else pv
         px = prices.get(sym)
         d = dec.get(sym) or {}
-        lev = d.get("leverage")
+        lev_src = d.get("leverage")                # 策略列（留档）
+        lev = exec_lev                              # 执行口径（未知则 None）
         notional = round(abs(base_w) * float(notional_base), 2) if px else None
         qty = round(notional / px, 6) if (notional is not None and px and px > 0) else None
-        margin = round(notional / lev, 2) if (notional is not None and lev and lev > 0) else None
+        margin = round(notional / lev, 2) if (notional is not None and lev) else None
         st = stops.get(sym) if isinstance(stops.get(sym), dict) else {}
         stop_px = st.get("stop_px")
         stop_pct = (round((float(stop_px) / px - 1.0) * 100.0, 2)
@@ -1595,6 +1648,10 @@ def orders_block(*, res: dict[str, Any] | None, state_dir: Path | None,
             "prev_w": round(pv, 8),
             "exposure_pct": round(abs(w if abs(w) > _EPS_W else pv) * 100.0, 2),
             "leverage": lev,
+            "leverage_strategy": lev_src,
+            "margin_basis": MARGIN_BASIS_EXEC if margin is not None else MARGIN_BASIS_UNKNOWN,
+            "executable": exec_on_v,
+            "exec_basis": exec_basis,
             "ref_px": px,
             "price_time": price_time.get(sym),
             "notional_usdt": notional,
@@ -1648,12 +1705,18 @@ def orders_block(*, res: dict[str, Any] | None, state_dir: Path | None,
     gross_new = res.get("gross")
     if isinstance(gross_new, (int, float)):
         bits.append(f" · 目标总敞口 {float(gross_new) * 100:.2f}%")
+    if not exec_on_v:
+        # 🔴 2026-12-06（Leader 令）：这批单**不会发出去**，summary 里必须有一句人话，
+        #    否则 45 行"开多"读起来像可直接照抄的指令。
+        bits.append(f" · ⚠️ {EXEC_BASIS_SIGNAL}")
 
     basis = ("敞口 = 目标名义 ÷ 净值（带符号；做空为负 = 需要 SELL 开空）· "
              f"名义/数量按本金 {float(notional_base):,.0f} USDT 折算（页面可改本金，等比缩放）· "
-             "保证金 = 名义 ÷ 交易所杠杆 · 参考价取 bars 缓存最后一根已收盘 bar 的 close · "
+             f"保证金 = 名义 ÷ {('%.0fx' % exec_lev) if exec_lev else '执行杠杆'}"
+             "（= executor 会 set_leverage 的值；不是策略列）· 参考价取 bars 缓存最后一根已收盘 bar 的 close · "
              "本机 keyless ⇒ 平/减仓数量按**上轮目标**反推（标 est_from_prev）· "
-             "交易所杠杆取策略 decisions 的 leverage 列，取不到给 null")
+             "杠杆：`leverage` = 执行口径（执行层 max_leverage），`leverage_strategy` = 策略 decisions 列"
+             + (f" · ⚠️ 执行杠杆读不到：{exec_lev_why} ⇒ 保证金 null" if not exec_lev else ""))
     if anchor.get("available"):
         # 锚点口径随策略的出场语义走（span_union ⇒ 剩余/到期不可知的说明），别写死 ANCHOR_BASIS
         basis += " · " + str(anchor.get("basis") or ANCHOR_BASIS)
@@ -1685,6 +1748,16 @@ def orders_block(*, res: dict[str, Any] | None, state_dir: Path | None,
         "basis": basis,
         "notional_base": float(notional_base),
         "price_src": ("bars 缓存最后一根已收盘 bar 的 close" if prices else None),
+        # ── 执行口径（2026-12-06）：机械可判读的两个字段 ──
+        # `executable` = 这批单会不会真发给交易所（False ⇒ `exec_basis` 给原话）
+        # `leverage`   = 执行层杠杆（读不到 None，`leverage_why` 说原因）
+        "executable": exec_on_v,
+        "exec_on": exec_on_v,
+        "exec_basis": exec_basis,
+        "leverage": exec_lev,
+        "leverage_basis": MARGIN_BASIS_EXEC if exec_lev else MARGIN_BASIS_UNKNOWN,
+        "leverage_why": exec_lev_why,
+        "margin_basis": MARGIN_BASIS_EXEC if exec_lev else MARGIN_BASIS_UNKNOWN,
         "positions": positions,
         "anchor": anchor,
         "exit_state": xstate,
@@ -1700,6 +1773,9 @@ def orders_block(*, res: dict[str, Any] | None, state_dir: Path | None,
 def _empty_orders(note: str) -> dict[str, Any]:
     """引擎没算/没跑的那一轮：给一个**空但结构完整**的操作单，页面不必判空分支。"""
     return {"schema": 2, "basis": note, "notional_base": NOTIONAL_BASE_DEFAULT, "price_src": None,
+            "executable": False, "exec_on": False, "exec_basis": note,
+            "leverage": None, "leverage_basis": MARGIN_BASIS_UNKNOWN, "leverage_why": note,
+            "margin_basis": MARGIN_BASIS_UNKNOWN,
             "positions": [], "buy": [], "sell": [], "hold_n": 0, "skip": [], "exit": None,
             "exit_state": None, "summary": note}
 
