@@ -7748,10 +7748,56 @@ def _selftest_c11_cases() -> list:
                   and C11_POOL_MIN_BARS >= 5000,
                   f"lag={C11_FREQ_LAG_H}h cover_min={C11_COVER_MIN:.0%} "
                   f"min_bars={C11_POOL_MIN_BARS}"))
-    # 策略池解析：当前 8 个加密策略里 7 个共用同一份 40 只清单 ⇒ 必须解出 40 只
+    # 策略池解析（2026-12-06 改严，取代 12-05 的「≥5 只」）：
+    #   ① 只数**随策略文件变更**（2026-12-05 实测 10 只 = lsr 4h 10 币；2026-11 曾 40 只）
+    #      ⇒ 写死只数 = 自证随策略变更腐烂（2026-12-05 实测 264/265，门禁「判据自检（汇总）」恒红）；
+    #   ② 但「≥5 只」是**放宽自证**：解析器退化成"随便给 5 只垃圾"也绿 ⇒ 2026-12-05 02:40 轮已登记为待追认。
+    #   正解 = **夹具逐值对等**（合成策略树，期望值固定在测试里 ⇒ 永不过期，且内容不一致就红）+
+    #          活库只做**非空 + 形状合法**烟测（逐值对等由夹具守）。
+    def _pool_fixture_case():
+        """C11④a：合成策略树 ⇒ `strategy_pool()` 必须**逐值**解出预期清单。
+
+        三个面各带一个「破一个就红」的钉子：
+          · **众数**：12 只清单在 2 个文件里、15 只清单也在 2 个文件里，但后者在 `_retired/` ⇒ 必须选 12 只；
+          · **`_retired` 排除**：若失效 ⇒ 同票数比长度选到 15 只 = 红；
+          · **短清单过滤（<10 只）**：3 只清单出现 **3 次**（票数最高）⇒ 若 `>=10` 过滤失效 ⇒ 选到 3 只 = 红。
+        """
+        import tempfile as _tf                                       # noqa: PLC0415
+        from pathlib import Path as _P2                               # noqa: PLC0415
+        want = [f"SYM{i:02d}USDT" for i in range(12)]
+        retired = [f"OLD{i:02d}USDT" for i in range(15)]
+        short = ["AAAUSDT", "BBBUSDT", "CCCUSDT"]
+
+        def _src(syms):
+            return 'CONFIG = {\n    "universe": ["crypto:' + ",".join(syms) + '"],\n}\n'
+
+        got = None
+        try:
+            with _tf.TemporaryDirectory() as td:
+                root = _P2(td)
+                for sub in ("famA", "famC", "_retired"):
+                    (root / sub).mkdir()
+                for i in range(2):                        # 众数：12 只 ×2
+                    (root / "famA" / f"live{i}.py").write_text(_src(want), encoding="utf-8")
+                for i in range(2):                        # 退役：15 只 ×2（票数相同、更长）
+                    (root / "_retired" / f"old{i}.py").write_text(_src(retired), encoding="utf-8")
+                for i in range(3):                        # 短清单：3 只 ×3（票数最高）
+                    (root / "famC" / f"demo{i}.py").write_text(_src(short), encoding="utf-8")
+                got = strategy_pool(root=root)
+        except OSError as exc:                            # 夹具建树失败 ⇒ 红（不许当绿）
+            return ("C11④a 夹具逐值对等（合成策略树）", False, f"夹具建树失败：{exc!r}")
+        return ("C11④a 夹具逐值对等（众数 12 只 / `_retired` 排除 / <10 只过滤）",
+                got == want,
+                f"got={len(got or [])} 只 / want=12；got[:3]={(got or [])[:3]}")
+
+    cases.append(_pool_fixture_case())
+    # 活库烟测：真实策略树上不空、且每只都像 USDT 交易对（不做只数断言 —— 只数归策略文件管）
     pool = strategy_pool()
-    cases.append(("C11④ 策略池解析 = 40 只（策略文件 `crypto:` 清单众数；解不到 ⇒ b 会记 SKIP）",
-                  len(pool) == 40, f"n={len(pool)}"))
+    cases.append(("C11④b 活库策略池非空且形状合法（逐值对等由 C11④a 夹具守）",
+                  len(pool) >= 5 and all(
+                      s.isalnum() and s.isupper() and s.endswith("USDT") and len(s) > 6
+                      for s in pool),
+                  f"n={len(pool)}"))
     return cases
 
 
