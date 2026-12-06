@@ -359,7 +359,7 @@ def cmd_status(as_json: bool) -> int:
     con.execute("SET autoinstall_known_extensions=false")
     con.execute("SET autoload_known_extensions=false")
     try:
-        lake_attach(con, LAKE_KEY, ro=True)
+        lake_attach(con, LAKE_KEY, ro=True, use=True)
     except Exception as e:  # noqa: BLE001
         info = {"exists": False, "error": str(e)[:200]}
         print(f"lake {LAKE_KEY} 不可读：{e}", file=sys.stderr)
