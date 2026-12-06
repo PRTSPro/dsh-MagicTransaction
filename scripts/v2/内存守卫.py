@@ -15,7 +15,29 @@ r"""内存守卫 —— 全系统顶层约束：**任何操作不得让系统内
   %PY% scripts\v2\内存守卫.py --require 10       # 额外要求"至少还能腾出 10 GB"，不够即 rc=1
   %PY% scripts\v2\内存守卫.py --wait 300         # 最多等 300 秒，等内存降回阈值内（给长任务用）
   %PY% scripts\v2\内存守卫.py --static           # **静态体检**（不看当前占用，只看代码写法）
-退出码：0 在阈值内 / 1 超限或余量不足 / 2 bad_args。
+  %PY% scripts\v2\内存守卫.py --status [--json]  # 重活令牌：谁在跑（只读）
+  %PY% scripts\v2\内存守卫.py --run --name X -- <命令...>
+                                                 # 重活：先拿全局令牌；运行期越线 / 日更链启动即自停
+  %PY% scripts\v2\内存守卫.py --token-self-test  # 令牌与运行期自停的负例自检
+退出码：0 在阈值内 / 1 超限或余量不足 / 2 bad_args；`--run` 另用 75 = 自停（EX_TEMPFAIL）。
+
+### 重活令牌（2026-12-06，老板「电脑内存直接爆了」事故后新增）
+
+2026-12-05 22:34/22:40 两次虚拟内存耗尽：一个 python 进程涨到 **76 GB**，dwm 连崩两次。
+根因不是单个脚本，而是**两条重活各自只做「启动前查一次」**，没有任何跨会话互斥。
+本模块因此加三件东西（判据都写在 `--token-self-test` 里，能变红）：
+
+1. **全局令牌**：声明 `--min-gb >= 2` 的批处理先拿 `_state\重活令牌\token.json`
+   （`O_CREAT|O_EXCL` 原子创建）。**第二个直接拒绝、不排队**，并打印持有者 pid/argv/已跑时长。
+2. **运行期越线自停**：拿到令牌后每 `--mem-interval` 秒复查一次（不是只查启动），
+   占用 **≥85%** 或提交内存越线 ⇒ 打印读数、写 `history.jsonl`、释放令牌、`os._exit(75)`。
+3. **日更链优先**：`日更机械.py --phase ...` 与 `md_tools backup auto|snapshot` **不参与令牌**
+   （它们必须永不停摆）；反过来，重活启动时若检测到日更链在跑就拒绝，运行中检测到日更链启动就
+   **自停让路**。这是有意的不对称：宁可少跑一个研究批处理，也不让日更链等锁。
+
+⚠️ 这是**协作式**闸门：不修改 `日更机械.py`，也不强制所有脚本自动接入。新重活请用
+`--run` 包装，或在 Python 里 `acquire_token()` + `watch_memory()`；既有脚本不接入时，
+本模块仍只是启动前自查（原行为不变）。
 
 ### `--static`（2026-11-11 新增 · DEF-20261110-69 / DEF-20261111-01）
 
@@ -49,8 +71,12 @@ import ctypes
 import json
 import os
 import re
+import socket
+import subprocess
 import sys
+import threading
 import time
+import uuid
 from pathlib import Path
 
 def _emit(command: str, ok: bool, extra: "dict | None" = None) -> None:
@@ -90,6 +116,18 @@ LIMIT_PCT = 85.0          # 老板 2026-10-14 定的红线
 # 而事故形态是「打到 99.9% 且无法回收」；95% 已在崩溃边缘，拦它有价值、又不会天天误红。
 COMMIT_LIMIT_PCT = 95.0   # commit 使用率红线
 COMMIT_MIN_GB = 4.0       # 剩余可提交下限（GB）
+
+# ── 重活令牌（2026-12-06，老板「内存直接爆了」事故后新增）────────────────────
+# 门槛取老板提议的 2 GB：声明内存需求 >= 这个值的批处理才需要令牌；更小的活
+# 继续只用 `--check`，避免把日常小脚本也卡成串行。
+HEAVY_MIN_GB = 2.0
+#: 运行期越线自停的退出码（EX_TEMPFAIL，与 `日更机械.memory_gate` 的 rc=75 同族）。
+SELF_STOP_RC = 75
+#: 运行期复查周期（秒）。重活通常分钟级，5 秒足够在越线后立刻停手。
+WATCH_INTERVAL_SEC = 5.0
+#: 令牌目录环境变量（测试/沙箱用；生产缺省 = `ADATA_ROOT\_state\重活令牌`）。
+TOKEN_DIR_ENV = "ADATA_HEAVY_TOKEN_DIR"
+TOKEN_SCHEMA = 1
 
 # ── 静态体检（2026-11-11 · DEF-20261110-69 / DEF-20261111-01）──────────────────
 MAX_GB_DEFAULT = 4.0      # 新脚本一律 4GB 级起步（AGENTS.md 硬约束 8）
@@ -569,6 +607,613 @@ def check_or_die(limit: float = LIMIT_PCT, require_gb: float = 0.0, quiet: bool 
     return ok, msg
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 重活令牌 / 运行期越线自停（2026-12-06）
+#
+# 设计取舍（已与 Leader 派单对齐）：
+#   · 日更链（`日更机械.py --phase ...` 与 `md_tools backup auto|snapshot`）**不参与令牌**，
+#     因为它们必须永不停摆；令牌只约束**临时重活**（研究批处理、一次性回补、宽表扫描）。
+#   · 为了让「日更链优先」真正成立，重活**启动时**检测日更链（在跑 ⇒ 拒绝），
+#     **运行期**也检测（日更链启动 ⇒ 自停让路）。日更链本身一行不改。
+#   · 令牌是协作式的：不接入的旧脚本仍只有启动前自查 —— 文档里写明，不装成强制。
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TokenRefused(RuntimeError):
+    """重活令牌拒绝：**不排队**，立即返回。"""
+
+    def __init__(self, message: str, *, holder: dict | None = None,
+                 scheduled: list[dict] | None = None,
+                 memory: dict | None = None, why: list[str] | None = None):
+        super().__init__(message)
+        self.holder = holder or None
+        self.scheduled = scheduled or []
+        self.memory = memory or None
+        self.why = why or []
+
+
+class HeavyToken:
+    """一次重活令牌的进程内句柄。"""
+
+    __slots__ = ("ticket", "name", "pid", "path", "started_ts", "min_gb", "limit_pct")
+
+    def __init__(self, ticket: str, name: str, pid: int, path: Path,
+                 started_ts: float, min_gb: float, limit_pct: float):
+        self.ticket = ticket
+        self.name = name
+        self.pid = pid
+        self.path = path
+        self.started_ts = started_ts
+        self.min_gb = min_gb
+        self.limit_pct = limit_pct
+
+    def holder(self) -> dict:
+        return {"pid": self.pid, "name": self.name,
+                "elapsed_s": round(max(0.0, time.time() - self.started_ts), 1)}
+
+
+def _state_root() -> Path:
+    """令牌默认落在**主仓根**的 `_state`，不是当前代码所在工作树的 `_state`。
+
+    为什么不能直接用 `ROOT`：worktree 是主仓的副本，`E:\\A-data-wt\\x\\_state` 与
+    `E:\\A-data\\_state` 是两份；如果不同会话各自用工作树，令牌就不共享了（等于没加）。
+    优先 `ADATA_ROOT`；没设时从当前工作树的 `.git` 文件反查 gitdir，再回到主仓根。
+    """
+    env = os.environ.get("ADATA_ROOT", "").strip()
+    if env:
+        return Path(env).expanduser()
+    root = Path(__file__).resolve().parents[2]
+    dotgit = root / ".git"
+    try:
+        if dotgit.is_file():
+            raw = dotgit.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.lower().startswith("gitdir:"):
+                gd = Path(raw.split(":", 1)[1].strip())
+                if not gd.is_absolute():
+                    gd = (root / gd).resolve()
+                # E:\A-data\.git\worktrees\<名字> → E:\A-data
+                if gd.parent.name == "worktrees" and gd.parent.parent.name == ".git":
+                    return gd.parent.parent.parent
+    except OSError:
+        pass
+    return root
+
+
+def _token_dir() -> Path:
+    raw = os.environ.get(TOKEN_DIR_ENV, "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return _state_root() / "_state" / "重活令牌"
+
+
+def _token_file() -> Path:
+    return _token_dir() / "token.json"
+
+
+def _history_file() -> Path:
+    return _token_dir() / "history.jsonl"
+
+
+def _iso_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _psutil():
+    """懒加载 psutil：`C:\\adata-venv` 虽是日更链解释器，但不假定它一定装了第三方位。"""
+    try:
+        import psutil  # noqa: PLC0415
+        return psutil
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _proc_info(pid: int) -> dict | None:
+    ps = _psutil()
+    if ps is None or pid <= 0:
+        return None
+    try:
+        p = ps.Process(pid)
+        if not p.is_running():
+            return None
+        return {"pid": pid, "create_time": float(p.create_time()),
+                "cmdline": [str(x) for x in p.cmdline()], "name": p.name()}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    ps = _psutil()
+    if ps is not None:
+        try:
+            return bool(ps.pid_exists(pid))
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))      # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        k32.CloseHandle(h)
+        return True
+    except Exception:  # noqa: BLE001
+        return True        # 无法判定时宁可 fail-closed，不贸然回收别人的票
+
+
+def _self_create_time() -> float:
+    info = _proc_info(os.getpid())
+    return float(info["create_time"]) if info else 0.0
+
+
+def _load_token() -> dict | None:
+    path = _token_file()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return {"_corrupt": True, "_error": f"{type(e).__name__}: {e}"}
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        return {"_corrupt": True, "_error": f"JSON: {e}"}
+    if not isinstance(data, dict):
+        return {"_corrupt": True, "_error": "not a JSON object"}
+    return data
+
+
+def _holder_summary(rec: dict | None) -> dict:
+    rec = rec or {}
+    try:
+        started = float(rec.get("started_ts") or 0.0)
+    except (TypeError, ValueError):
+        started = 0.0
+    argv = rec.get("argv") or []
+    if not isinstance(argv, list):
+        argv = [str(argv)]
+    return {
+        "pid": rec.get("pid"),
+        "name": rec.get("name"),
+        "started_at": rec.get("started_at"),
+        "elapsed_s": round(max(0.0, time.time() - started), 1) if started else None,
+        "host": rec.get("host"),
+        "argv": [str(x)[:200] for x in argv[:12]],
+    }
+
+
+def _mem_brief(m: dict) -> dict:
+    return {"used_pct": round(float(m.get("used_pct", 0.0)), 2),
+            "avail_gb": round(float(m.get("avail_gb", 0.0)), 2),
+            "commit_used_pct": round(float(m.get("commit_used_pct", 0.0)), 2),
+            "commit_avail_gb": round(float(m.get("commit_avail_gb", 0.0)), 2)}
+
+
+def _append_history(event: str, **fields) -> None:
+    """追加一条 JSONL 留痕。写不进去只告警，不阻塞业务（业务失败比丢一条审计更糟）。"""
+    try:
+        path = _history_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        doc = {"schema": TOKEN_SCHEMA, "ts": _iso_now(), "event": event}
+        doc.update(fields)
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(doc, ensure_ascii=False) + "\n")
+    except Exception as e:  # noqa: BLE001
+        print(f"  ⚠️ 重活令牌留痕失败（不阻塞业务）：{type(e).__name__}: {e}",
+              file=sys.stderr)
+
+
+def _is_daily_chain(info: dict) -> bool:
+    """判定一个进程是否是调度器里的日更链（不是 `--plan`/`--dry-run` 这种人读入口）。"""
+    cmd = [str(x) for x in (info.get("cmdline") or [])]
+    if not cmd:
+        return False
+    low = " ".join(cmd).lower()
+    if "日更机械.py" in low:
+        has_phase = any(x == "--phase" or x.startswith("--phase=") for x in cmd)
+        readonly = any(x in cmd for x in ("--plan", "--dry-run", "--self-test", "--help"))
+        if has_phase and not readonly:
+            return True
+    toks = [Path(x).name.lower() for x in cmd]
+    if any(t in ("md_tools.exe", "md_tools") for t in toks) and "backup" in toks:
+        if "auto" in toks or "snapshot" in toks:
+            return True
+    return False
+
+
+def scheduled_active() -> list[dict]:
+    """当前在跑的日更链（`日更机械.py --phase` / `md_tools backup`）。psutil 缺失时返回 []。"""
+    ps = _psutil()
+    if ps is None:
+        return []
+    me = os.getpid()
+    out: list[dict] = []
+    try:
+        it = ps.process_iter(["pid", "cmdline", "create_time", "name"])
+    except Exception:  # noqa: BLE001
+        return []
+    for p in it:
+        try:
+            info = p.info
+            pid = int(info.get("pid") or 0)
+            if pid <= 0 or pid == me:
+                continue
+            cmd = [str(x) for x in (info.get("cmdline") or [])]
+            probe = {"pid": pid, "cmdline": cmd, "name": info.get("name")}
+            if _is_daily_chain(probe):
+                out.append({"pid": pid, "name": info.get("name"),
+                            "cmdline": cmd[:20]})
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+def _token_stale(rec: dict) -> bool:
+    try:
+        pid = int(rec.get("pid") or 0)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return True
+    host = str(rec.get("host") or "")
+    if host and host != socket.gethostname():
+        return True
+    info = _proc_info(pid)
+    if info is None:
+        return not _pid_alive(pid)
+    try:
+        recorded = float(rec.get("process_create_time") or 0.0)
+    except (TypeError, ValueError):
+        recorded = 0.0
+    if recorded and abs(float(info.get("create_time") or 0.0) - recorded) > 1.0:
+        return True        # pid 被复用：旧票必须回收
+    return False
+
+
+def acquire_token(name: str, *, min_gb: float = HEAVY_MIN_GB,
+                  limit: float = LIMIT_PCT, allow_scheduled: bool = False,
+                  announce: bool = False) -> HeavyToken:
+    """获取全局重活令牌；**被占用/日更链在跑/内存已超线时立即拒绝，不排队**。"""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("重活令牌缺少 --name")
+
+    sched = [] if allow_scheduled else scheduled_active()
+    if sched:
+        _append_history("refuse", name=name, reason="scheduled_active",
+                        scheduled=sched[:3])
+        first = sched[0]
+        raise TokenRefused(
+            f"日更链正在跑（pid={first.get('pid')}，"
+            f"{' '.join(first.get('cmdline') or [])[:180]}）"
+            " ⇒ 重活令牌不发放（日更链优先，不排队）",
+            scheduled=sched)
+
+    m = mem()
+    ok, why = judge(m, limit, min_gb)
+    if not ok:
+        _append_history("refuse", name=name, reason="memory_red",
+                        memory=_mem_brief(m), why=why)
+        raise TokenRefused(f"内存已超线，重活令牌不发放：{'；'.join(why)}",
+                           memory=m, why=why)
+
+    path = _token_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {
+        "schema": TOKEN_SCHEMA,
+        "ticket": uuid.uuid4().hex,
+        "name": name[:120],
+        "pid": os.getpid(),
+        "process_create_time": _self_create_time(),
+        "host": socket.gethostname(),
+        "argv": [str(x)[:200] for x in sys.argv[:20]],
+        "started_ts": time.time(),
+        "started_at": _iso_now(),
+        "min_gb": float(min_gb),
+        "limit_pct": float(limit),
+    }
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            cur = _load_token()
+            if cur is None:
+                continue
+            if cur.get("_corrupt"):
+                _append_history("refuse", name=name, reason="token_corrupt",
+                                token_path=str(path), error=cur.get("_error"))
+                raise TokenRefused(
+                    f"重活令牌文件损坏（{path}），fail-closed 不自动删除；"
+                    "请人工确认后删除再重试")
+            if _token_stale(cur):
+                # 再读一次并比对 ticket，避免与并发回收/新建撞车
+                again = _load_token()
+                if again and again.get("ticket") == cur.get("ticket"):
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+                    _append_history("stale_reclaim", name=name,
+                                    stale=_holder_summary(cur))
+                continue
+            holder = _holder_summary(cur)
+            _append_history("refuse", name=name, reason="token_busy",
+                            holder=holder)
+            raise TokenRefused(
+                f"重活令牌被占用：name={holder.get('name')} pid={holder.get('pid')} "
+                f"已跑 {holder.get('elapsed_s')}s；"
+                f"argv={' '.join(holder.get('argv') or [])[:180]}"
+                " ⇒ 不排队，直接拒绝", holder=holder)
+        else:
+            try:
+                payload = json.dumps(rec, ensure_ascii=False).encode("utf-8")
+                view = memoryview(payload)
+                while view:
+                    n = os.write(fd, view)
+                    view = view[n:]
+            except Exception:
+                try:
+                    os.close(fd)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    os.unlink(path)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            else:
+                os.close(fd)
+            tok = HeavyToken(rec["ticket"], name, os.getpid(), path,
+                             rec["started_ts"], min_gb, limit)
+            _append_history("acquire", name=name, pid=tok.pid,
+                            ticket=tok.ticket, min_gb=float(min_gb),
+                            limit_pct=float(limit), argv=rec["argv"])
+            if announce:
+                print(f"● 重活令牌已获取：name={name} pid={tok.pid} "
+                      f"ticket={tok.ticket[:8]}…（{_token_dir()}）")
+            return tok
+    raise TokenRefused("重活令牌获取失败（并发竞争，未排队）")
+
+
+def release_token(token: HeavyToken | None, *, announce: bool = False) -> bool:
+    """释放自己持有的票；ticket 不匹配时**绝不删别人的票**。"""
+    if token is None:
+        return False
+    cur = _load_token()
+    if cur is None:
+        if announce:
+            print("  重活令牌：文件已不存在（可能已被回收）")
+        return False
+    if cur.get("_corrupt") or cur.get("ticket") != token.ticket:
+        _append_history("release_refused", name=token.name, pid=os.getpid(),
+                        ticket=token.ticket, holder=_holder_summary(cur))
+        print(f"  ⚠️ 重活令牌释放失败：ticket 不匹配（{token.path}）", file=sys.stderr)
+        return False
+    try:
+        os.unlink(token.path)
+    except FileNotFoundError:
+        pass
+    _append_history("release", name=token.name, pid=os.getpid(),
+                    ticket=token.ticket)
+    if announce:
+        print(f"○ 重活令牌已释放：name={token.name} pid={token.pid}")
+    return True
+
+
+def _self_stop(token: HeavyToken | None, reason: str, m: dict, why: list[str],
+               *, limit: float, scheduled: list[dict] | None = None,
+               child_pid: int | None = None) -> None:
+    """打印读数、留痕、释放令牌、`os._exit(75)` —— 不再返回。"""
+    title = "内存越线" if reason == "memory_over_limit" else "日更链启动，让路"
+    print(f"\n[重活自停] {title}（reason={reason}）", flush=True)
+    print(f"  内存：占用 {m.get('used_pct', 0):.1f}% / 红线 {limit:.0f}%"
+          f"（可用 {m.get('avail_gb', 0):.1f} GB；"
+          f"提交 {m.get('commit_used_pct', 0):.1f}%）"
+          f"，本进程 pid={os.getpid()}", flush=True)
+    for w in why:
+        print(f"   - {w}", flush=True)
+    if child_pid:
+        print(f"  子进程 pid={child_pid} 已终止", flush=True)
+    _append_history("self_stop", reason=reason, memory=_mem_brief(m),
+                    why=why, token=token.holder() if token else None,
+                    child_pid=child_pid, scheduled=(scheduled or [])[:3],
+                    limit_pct=float(limit))
+    if token is not None:
+        release_token(token, announce=False)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(SELF_STOP_RC)
+
+
+def watch_memory(token: HeavyToken | None = None, *, limit: float = LIMIT_PCT,
+                 interval: float = WATCH_INTERVAL_SEC,
+                 yield_scheduled: bool = True) -> threading.Event:
+    """在**当前进程内**起一个守护线程：运行期复查内存，越线就 `os._exit(75)`。
+
+    给 Python 重活直接用（不包 `--run` 时可调它）；返回 `threading.Event`，
+    `set()` 只用于正常收尾时停线程，不改变越线自停行为。
+    """
+    stop = threading.Event()
+    interval = max(0.2, float(interval))
+
+    def loop() -> None:
+        while not stop.wait(interval):
+            m = mem()
+            ok, why = judge(m, limit, 0.0)
+            if m["used_pct"] >= limit and not any("内存占用" in w for w in why):
+                ok = False
+                why = why + [
+                    f"内存占用 {m['used_pct']:.1f}% ≥ 红线 {limit:.0f}%"
+                    f"（可用 {m['avail_gb']:.1f} GB）"
+                ]
+            if not ok:
+                _self_stop(token, "memory_over_limit", m, why, limit=limit)
+                return
+            if yield_scheduled:
+                sched = scheduled_active()
+                if sched:
+                    first = sched[0]
+                    _self_stop(
+                        token, "preempted_by_scheduled", m,
+                        [f"日更链启动：pid={first.get('pid')} "
+                         f"{' '.join(first.get('cmdline') or [])[:180]}"],
+                        limit=limit, scheduled=sched)
+                    return
+
+    th = threading.Thread(target=loop, name="adata-heavy-watch", daemon=True)
+    th.start()
+    return stop
+
+
+def _kill_tree(pid: int) -> None:
+    if not pid or pid <= 0:
+        return
+    try:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=15, check=False)
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    ps = _psutil()
+    if ps is None:
+        return
+    try:
+        p = ps.Process(pid)
+        for c in p.children(recursive=True):
+            try:
+                c.kill()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            p.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def run_with_token(name: str, cmd: list[str], *, min_gb: float = HEAVY_MIN_GB,
+                   limit: float = LIMIT_PCT, interval: float = WATCH_INTERVAL_SEC,
+                   yield_scheduled: bool = True) -> int:
+    """拿令牌 + 起子进程 + 运行期越线/让路自停。**被拒绝时不排队，rc=1**。"""
+    try:
+        token = acquire_token(name, min_gb=min_gb, limit=limit, announce=True)
+    except TokenRefused as e:
+        print(f"✗ 重活令牌拒绝：{e}", file=sys.stderr)
+        if e.holder:
+            print(f"  持有者：{e.holder}", file=sys.stderr)
+        return 1
+    print(f"  命令：{' '.join(str(x) for x in cmd)}")
+    try:
+        child = subprocess.Popen([str(x) for x in cmd])
+    except Exception as e:  # noqa: BLE001
+        print(f"✗ 重活启动失败：{type(e).__name__}: {e}", file=sys.stderr)
+        release_token(token, announce=True)
+        return 1
+
+    state: dict = {"reason": None, "why": [], "m": None, "scheduled": []}
+    stop = threading.Event()
+    interval = max(0.2, float(interval))
+
+    def monitor() -> None:
+        while not stop.wait(interval):
+            if child.poll() is not None:
+                return
+            m = mem()
+            ok, why = judge(m, limit, 0.0)
+            if m["used_pct"] >= limit and not any("内存占用" in w for w in why):
+                ok = False
+                why = why + [
+                    f"内存占用 {m['used_pct']:.1f}% ≥ 红线 {limit:.0f}%"
+                    f"（可用 {m['avail_gb']:.1f} GB）"
+                ]
+            if not ok:
+                state.update(reason="memory_over_limit", why=why, m=m)
+                _kill_tree(child.pid)
+                return
+            if yield_scheduled:
+                sched = scheduled_active()
+                if sched:
+                    first = sched[0]
+                    state.update(
+                        reason="preempted_by_scheduled", m=m,
+                        scheduled=sched,
+                        why=[f"日更链启动：pid={first.get('pid')} "
+                             f"{' '.join(first.get('cmdline') or [])[:180]}"])
+                    _kill_tree(child.pid)
+                    return
+
+    th = threading.Thread(target=monitor, name="adata-heavy-run-watch", daemon=True)
+    th.start()
+    try:
+        rc = child.wait()
+    except KeyboardInterrupt:
+        print("\n  收到 Ctrl+C，终止子进程…", file=sys.stderr)
+        _kill_tree(child.pid)
+        rc = 130
+    finally:
+        stop.set()
+        th.join(timeout=2.0)
+
+    if state["reason"]:
+        m = state.get("m") or mem()
+        _self_stop(token, str(state["reason"]), m, state.get("why") or [],
+                   limit=limit, scheduled=state.get("scheduled") or [],
+                   child_pid=child.pid)
+    release_token(token, announce=True)
+    return rc
+
+
+def token_status() -> dict:
+    rec = _load_token()
+    busy = stale = corrupt = False
+    holder = None
+    if rec is not None:
+        if rec.get("_corrupt"):
+            corrupt = busy = True
+        elif _token_stale(rec):
+            stale = True
+            holder = _holder_summary(rec)
+        else:
+            busy = True
+            holder = _holder_summary(rec)
+    return {
+        "token_dir": str(_token_dir()),
+        "token_file": str(_token_file()),
+        "history_file": str(_history_file()),
+        "busy": busy, "stale": stale, "corrupt": corrupt,
+        "holder": holder,
+        "scheduled": scheduled_active(),
+        "psutil_available": _psutil() is not None,
+    }
+
+
+def print_token_status(as_json: bool) -> int:
+    st = token_status()
+    if as_json:
+        _emit("内存守卫.token", True, st)
+        return 0
+    if st["corrupt"]:
+        print(f"✗ 重活令牌：文件损坏（{st['token_file']}）"
+              " —— fail-closed，不会自动删除")
+    elif st["busy"]:
+        h = st["holder"] or {}
+        print(f"● 重活令牌：占用中 name={h.get('name')} pid={h.get('pid')} "
+              f"已跑 {h.get('elapsed_s')}s")
+        print(f"  argv：{' '.join(h.get('argv') or [])[:300]}")
+        print(f"  started：{h.get('started_at')}")
+    elif st["stale"]:
+        h = st["holder"] or {}
+        print(f"○ 重活令牌：空闲（发现过期票 pid={h.get('pid')}，下次获取时回收）")
+    else:
+        print("○ 重活令牌：空闲")
+    print(f"  目录：{st['token_dir']}；日更链："
+          + ("在跑 " + ", ".join(f"pid={x['pid']}" for x in st["scheduled"])
+             if st["scheduled"] else "未在跑"))
+    return 0
+
+
 def report_head(m: dict, ok: bool, why: list[str], limit: float) -> None:
     """占用的人读视图（只打印，不判定）—— 组合模式复用同一份措辞。"""
     mark = "✓" if ok else "✗"
@@ -721,6 +1366,122 @@ def self_test() -> int:
     return 0 if not fails else 1
 
 
+def token_self_test() -> int:
+    """重活令牌 + 运行期越线自停的负例自检（8 例；不碰生产令牌目录）。
+
+    ③ 用**真分配**（子进程每 64MB 一档、边分配边查）把占用推过「当前 +1%」的临时阈值；
+    这不是 85% 的真实越线（故意不把机器推到红线），但走的是同一条 `watch_memory` 代码路径。
+    """
+    import tempfile
+
+    ok_n = 0
+    fails: list[str] = []
+
+    def chk(name: str, cond: bool, detail: str = "") -> None:
+        nonlocal ok_n
+        if cond:
+            ok_n += 1
+            print(f"  ✓ {name}")
+        else:
+            fails.append(name)
+            print(f"  ✗ {name}" + (f"：{detail}" if detail else ""))
+
+    old_env = os.environ.get(TOKEN_DIR_ENV)
+    with tempfile.TemporaryDirectory(prefix="mem_token_selftest_") as td:
+        os.environ[TOKEN_DIR_ENV] = td
+        try:
+            t1 = acquire_token("selftest-a", min_gb=0, limit=100,
+                               allow_scheduled=True)
+            chk("① 首次获取成功（文件存在、pid=本进程）",
+                t1.pid == os.getpid() and _token_file().exists())
+            try:
+                acquire_token("selftest-b", min_gb=0, limit=100,
+                              allow_scheduled=True)
+                refused = False
+                holder: dict = {}
+            except TokenRefused as e:
+                refused = True
+                holder = e.holder or {}
+            chk("② 第二个被拒且带持有者 pid/argv（不排队）",
+                refused and holder.get("pid") == os.getpid()
+                and bool(holder.get("argv")), f"holder={holder}")
+            chk("③ 释放后令牌文件消失", release_token(t1) and not _token_file().exists())
+            t2 = acquire_token("selftest-c", min_gb=0, limit=100,
+                               allow_scheduled=True)
+            chk("④ 释放后可再获取", t2.ticket != t1.ticket)
+            release_token(t2)
+
+            # 过期票：pid 已死 + 进程启动时间对不上 ⇒ 下次获取必须回收（不是永久卡死）
+            stale = {"schema": 1, "ticket": "deadbeef", "name": "dead",
+                     "pid": 999999, "process_create_time": 0.0,
+                     "host": socket.gethostname(), "argv": ["dead"],
+                     "started_ts": time.time() - 60, "started_at": _iso_now(),
+                     "min_gb": 0, "limit_pct": 100}
+            _token_file().write_text(json.dumps(stale), encoding="utf-8")
+            t3 = acquire_token("selftest-d", min_gb=0, limit=100,
+                               allow_scheduled=True)
+            chk("⑤ 死 pid 的过期票可回收", t3.ticket != "deadbeef")
+            release_token(t3)
+
+            # 坏文件：fail-closed，不自动删（否则并发方会误以为空闲）
+            _token_file().write_text("{bad json", encoding="utf-8")
+            try:
+                acquire_token("selftest-e", min_gb=0, limit=100,
+                              allow_scheduled=True)
+                corrupt_refused = False
+            except TokenRefused:
+                corrupt_refused = True
+            chk("⑥ 坏令牌文件 fail-closed（不自动删）",
+                corrupt_refused and _token_file().exists())
+            _token_file().unlink()
+
+            # 运行期越线自停：子进程真分配，阈值 = 当前占用 +1%（安全，不推 85%）
+            m0 = mem()
+            lim = min(99.0, max(10.0, m0["used_pct"] + 1.0))
+            guard = Path(__file__).resolve()
+            child_code = (
+                "import sys, time\n"
+                f"sys.path.insert(0, {str(guard.parent)!r})\n"
+                "import 内存守卫 as mg\n"
+                "tok = mg.acquire_token('selftest-watch', min_gb=0, limit=100,"
+                " allow_scheduled=True, announce=False)\n"
+                f"mg.watch_memory(tok, limit={lim:.2f}, interval=0.3,"
+                " yield_scheduled=False)\n"
+                "chunks = []\n"
+                "for i in range(60):\n"
+                "    b = bytearray(64 * 1024 * 1024)\n"
+                "    for j in range(0, len(b), 4096):\n"
+                "        b[j] = 1\n"
+                "    chunks.append(b)\n"
+                "    print('ALLOC', (i + 1) * 64, 'MB', flush=True)\n"
+                "    time.sleep(0.1)\n"
+                "print('ALLOC_DONE', flush=True)\n"
+            )
+            env = os.environ.copy()
+            env[TOKEN_DIR_ENV] = td
+            p = subprocess.run([sys.executable, "-c", child_code], env=env,
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=90)
+            hist = (_history_file().read_text(encoding="utf-8")
+                    if _history_file().exists() else "")
+            chk("⑦ 运行期越线 ⇒ 子进程自己停，rc=75",
+                p.returncode == SELF_STOP_RC,
+                f"rc={p.returncode} stderr={p.stderr[-300:]!r}")
+            has_stop = ('"event": "self_stop"' in hist
+                        and '"reason": "memory_over_limit"' in hist)
+            chk("⑧ 自停留痕（history.jsonl 有 self_stop + 越线读数）",
+                has_stop, hist[-400:])
+        finally:
+            if old_env is None:
+                os.environ.pop(TOKEN_DIR_ENV, None)
+            else:
+                os.environ[TOKEN_DIR_ENV] = old_env
+
+    print(f"[内存守卫] 令牌自检 {ok_n}/{ok_n + len(fails)} PASS"
+          + ("" if not fails else "；失败：" + "；".join(fails)))
+    return 0 if not fails else 1
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="内存守卫（顶层约束：任何操作不得让内存超过 85%）")
     ap.add_argument("--check", action="store_true", help="检查当前占用（超限 rc=1）")
@@ -741,13 +1502,51 @@ def main(argv=None) -> int:
     ap.add_argument("--require", type=float, default=0.0, metavar="GB", help="额外要求的最小可用内存")
     ap.add_argument("--wait", type=int, default=0, metavar="SEC", help="最多等 N 秒，等降到阈值内")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--status", action="store_true",
+                    help="查看重活令牌持有者 / 日更链状态（只读）")
+    ap.add_argument("--run", action="store_true",
+                    help="拿全局重活令牌后运行命令（运行期越线/日更链启动即自停）")
+    ap.add_argument("--name", default="", help="重活名称（--run 必填）")
+    ap.add_argument("--min-gb", type=float, default=HEAVY_MIN_GB,
+                    help=f"本次重活声明的内存需求 GB（缺省 {HEAVY_MIN_GB:.1f}；"
+                         ">=2GB 才属于重活令牌约束）")
+    ap.add_argument("--mem-interval", type=float, default=WATCH_INTERVAL_SEC,
+                    help=f"运行期内存复查周期秒（缺省 {WATCH_INTERVAL_SEC:.0f}）")
+    ap.add_argument("--no-yield-scheduled", action="store_true",
+                    help="日更链启动时不让路（仅供测试；生产不要用）")
+    ap.add_argument("--token-self-test", action="store_true",
+                    help="令牌 + 运行期越线自停的负例自检（8 例）")
+    ap.add_argument("--token-dir", default=None,
+                    help=f"令牌目录（缺省 {TOKEN_DIR_ENV} 或 _state\\重活令牌；测试用）")
+    ap.add_argument("cmd", nargs=argparse.REMAINDER,
+                    help="--run 要执行的命令，放在 `--` 之后")
     a = ap.parse_args(argv)
+    if a.token_dir:
+        os.environ[TOKEN_DIR_ENV] = str(Path(a.token_dir).expanduser().resolve())
+    if a.token_self_test:
+        return token_self_test()
+    if a.status:
+        return print_token_status(a.json)
+    if a.run:
+        if not a.name.strip():
+            ap.error("--run 需要 --name <名称>")
+        if a.min_gb < 0:
+            ap.error("--min-gb 不能为负")
+        cmd = list(a.cmd)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            ap.error("--run 需要 `-- <命令...>`（例如 -- python x.py）")
+        return run_with_token(a.name.strip(), cmd, min_gb=a.min_gb,
+                              limit=a.limit, interval=a.mem_interval,
+                              yield_scheduled=not a.no_yield_scheduled)
     if a.self_test:
         return self_test()
     want_static = bool(a.static or a.dump_h13_baseline)
     want_run = bool(a.check or a.wait)
     if not want_static and not want_run:
-        ap.error("至少给一个动作：--check / --static / --wait / --dump-h13-baseline / --self-test")
+        ap.error("至少给一个动作：--check / --static / --wait / --dump-h13-baseline / "
+                 "--self-test / --status / --run / --token-self-test")
     root = None
     if want_static:
         root = Path(a.root) if a.root else ROOT
