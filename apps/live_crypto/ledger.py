@@ -368,6 +368,52 @@ class Ledger:
         finally:
             con.close()
 
+    def record_adopted_order(self, exch_order_id: int, *, client_order_id: str | None,
+                             symbol: str, side: str, qty: float,
+                             price: float | None = None, order_type: str = "MARKET",
+                             reduce_only: bool = False, status: str = "FILLED",
+                             intent_ts: str | None = None, result_ts: str | None = None,
+                             raw: dict | None = None,
+                             px_source: str = "adopted") -> bool:
+        """补记**交易所侧真实存在、本台账没下过**的订单（2026-12-07，换策略承接）。
+
+        ## 与 `record_algo_fill_order` 的分工（别混）
+
+        * `record_algo_fill_order` = **条件单触发**产生的单：cid 必须是带我方前缀的
+          `clientAlgoId`（用来证明"这单是我们挂的"）；
+        * 本方法 = **上一个策略容器**留下的单：cid 直接取交易所 `allOrders` 的原值
+          （老容器用同一套 `build_client_order_id`），拿不到才用
+          `carryover-ORD-<orderId>` 标记来源。
+
+        ## 为什么必须补（2026-12-07 10:24 实测）
+
+        换策略 = 新卷新台账，账户却还是同一个。新容器把平仓成交拉进 `fills` 后，
+        对账按「交易所有成交、本地 `orders` 没有对应行」判 `EXTRA_ORDER`
+        ⇒ 明明是清账，读数反而更差。补的是**事实**（那些单真的存在过），不是放宽判据。
+
+        幂等：同 `exch_order_id` 已有行 ⇒ 返回 `False`，不重复写。
+        """
+        con = self._con()
+        try:
+            dup = con.execute(
+                "SELECT count(*) FROM orders WHERE exch_order_id = ?",
+                [int(exch_order_id)]).fetchone()[0]
+            if dup:
+                return False
+            con.execute(
+                "INSERT INTO orders (client_order_id, exch_order_id, symbol, side, order_type, "
+                "qty, price, reduce_only, status, intent_ts, result_ts, raw, px_source) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [str(client_order_id or f"carryover-ORD-{int(exch_order_id)}"),
+                 int(exch_order_id), str(symbol), str(side).upper(), str(order_type or "MARKET"),
+                 float(qty), None if price is None else float(price), bool(reduce_only),
+                 str(status or "UNKNOWN"), str(intent_ts or _now()),
+                 str(result_ts or intent_ts or _now()),
+                 None if raw is None else self._slim_json(raw), px_source])
+            return True
+        finally:
+            con.close()
+
     def record_fills(self, fills: list[dict]) -> int:
         """成交写入（按 `trade_id` 去重）。返回**实际新增**行数（调用侧要读回核对）。"""
         if not fills:
