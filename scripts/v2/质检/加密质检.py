@@ -4520,11 +4520,102 @@ def c13_is_batch_class(round_: dict) -> bool:
     return C13_BATCH_STEPS.issubset(set(round_.get("step_ids") or []))
 
 
+# 🔴 2026-12-07（**DEF-20261207-01**，Leader 定口径）：**b5 通道轮**（步集 ⊆ `CRYPTO_B5_CHANNEL`）
+#    的上限 = **该轮实际步集内各步 `timeout` 之和**，真值取 `日更机械.py::_crypto_steps_all` 的步表。
+#    病灶：1800s 是给**小时链单步轮**的尺子；b5 通道轮（b5/b5b/b6/b8）结构上就是 4 步串行，
+#    每步各有自己的预算（1900 / 700 / 1200 / 600），用 1800s 量它等于**用错尺子** ⇒ 恒红
+#    （2026-12-05T11:15 实测 2618.4s = b5 1211.3 + b5b 208.5 + b6 770.9 + b8 427.6）。
+#    这与 `DEF-20261203-01`（批处理轮被按 1800s 量）是同一个病，那次只修了全批处理集，漏了这一档。
+#    ⚠️ **不是放宽**：小时链仍 1800s、批处理仍 9000s（两个原值一字未动）；多步轮的上限**按结构算**
+#      （步集里真有几步就加几步的钱）⇒ 步数变多上限才变多，且**超过步集预算和仍判红**
+#      （自检 ㉞e 5 步 9100s、㉞f 4 步 9100s）。
+C13_B5_STEP_BUDGETS_FALLBACK = {"b5": 1900.0, "b5b": 700.0, "b6": 1200.0, "b8": 600.0}
+
+
+def _ast_crypto_step_timeouts(text: str) -> dict:
+    """从 `日更机械.py` 源码 AST 取 `_crypto_steps_all` 步表的 `id -> timeout_s`。
+
+    **不 import**：import `日更机械.py` 会触发模块级 `_日志setup().tee()`（撞日志域 L7）——
+    与 `crypto_b5_channel`（`:4909`）同一个理由。
+    🔴 只扫 `_crypto_steps_all` 的**函数体**：全局扫会撞上 A 股/其它相位的同名 id，
+    实测 `b1`/`b2`/`b3` 各有两个取值（3600/1800、1200/900、300/600），混进来就把预算算错。
+    """
+    import ast                                                     # noqa: PLC0415
+    tree = ast.parse(text)
+    fn = next((n for n in ast.walk(tree)
+               if isinstance(n, ast.FunctionDef) and n.name == "_crypto_steps_all"), None)
+    if fn is None:
+        return {}
+    out: dict = {}
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.List):
+            continue
+        for el in node.elts:
+            if not isinstance(el, ast.Tuple) or len(el.elts) < 6:
+                continue
+            first, last = el.elts[0], el.elts[-1]
+            if (isinstance(first, ast.Constant) and isinstance(first.value, str)
+                    and isinstance(last, ast.Constant)
+                    and isinstance(last.value, (int, float))
+                    and not isinstance(last.value, bool)):
+                out[first.value] = float(last.value)
+    return out
+
+
+def c13_step_budgets(root=None) -> tuple:
+    """`({步 id: 步超时秒}, 来源说明)` —— 解析失败回落兜底常量，**来源写进 detail**（漂移可见）。
+
+    `root` 只给测试指向另一份 `scripts\\v2`（缺省 = 本文件同级 `../日更机械.py`）。
+    """
+    mech = ((Path(root) / "日更机械.py") if root
+            else Path(__file__).resolve().parents[1] / "日更机械.py")
+    try:
+        got = _ast_crypto_step_timeouts(mech.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError, ValueError):
+        got = {}
+    if got:
+        return got, "日更机械.py::_crypto_steps_all 步表（AST）"
+    return dict(C13_B5_STEP_BUDGETS_FALLBACK), "兜底常量（未解析到 日更机械.py 步表）"
+
+
+def c13_is_b5_channel_class(round_: dict, *, channel=None, budgets=None) -> bool:
+    """这一轮是不是 **b5 补跑通道轮**：步集非空、⊆ `日更机械.CRYPTO_B5_CHANNEL`、且每步都有预算真值。
+
+    · **空步集不算**（0 步轮 = 批处理闸关/让路，不是"跑了很久的通道轮"）；
+    · 步集里只要有一步取不到 timeout 就**不归这类**（宁可回落到 1800s 那档，
+      也不许"少算一步的钱"把上限压小 —— 压小是变严但会造假红）；
+    `channel` / `budgets` 仅供自检注入，缺省 = 真读源码（唯一真相在 `日更机械.py`）。
+    """
+    sids = set(round_.get("step_ids") or [])
+    if not sids:
+        return False
+    ch = set(channel) if channel is not None else crypto_b5_channel()[0]
+    bud = dict(budgets) if budgets is not None else c13_step_budgets()[0]
+    return bool(sids <= ch) and all(s in bud for s in sids)
+
+
+def c13_b5_round_max_s(round_: dict, *, budgets=None):
+    """b5 通道轮的墙钟上限 = 该轮**实际步集**内各步 `timeout` 之和（取不到 ⇒ None = 判不了）。"""
+    sids = set(round_.get("step_ids") or [])
+    bud = dict(budgets) if budgets is not None else c13_step_budgets()[0]
+    if not sids or not all(s in bud for s in sids):
+        return None
+    return float(sum(bud[s] for s in sids))
+
+
 def c13_wall_over(rounds: list, *, max_hourly: float = C13_ROUND_MAX_S,
-                  max_batch: float = C13_BATCH_ROUND_MAX_S) -> tuple:
-    """按类分派上限，返回 `(小时链超线轮, 批处理类超线轮)`（纯函数，自检直接调）。"""
+                  max_batch: float = C13_BATCH_ROUND_MAX_S,
+                  channel=None, budgets=None) -> tuple:
+    """按类分派上限，返回 `(小时链超线轮, 批处理类超线轮, b5 通道类超线轮)`（纯函数，自检直接调）。
+
+    三类上限各归各的（见上面两段口径注释）：
+      · **批处理类**（步集 ⊇ b0..b9，或 phase=cryptobatch）⇒ `max_batch`(9000)；
+      · **b5 通道类**（步集 ⊆ `CRYPTO_B5_CHANNEL`）⇒ `c13_b5_round_max_s` = 步集内各步 timeout 之和；
+      · **其余**（小时链单步轮）⇒ `max_hourly`(1800)。
+    """
     over_h: list = []
     over_b: list = []
+    over_c: list = []
     for r in rounds:
         el = r.get("elapsed_s")
         if el is None:
@@ -4532,9 +4623,13 @@ def c13_wall_over(rounds: list, *, max_hourly: float = C13_ROUND_MAX_S,
         if c13_is_batch_class(r):
             if el > max_batch:
                 over_b.append(r)
+        elif c13_is_b5_channel_class(r, channel=channel, budgets=budgets):
+            lim = c13_b5_round_max_s(r, budgets=budgets)
+            if lim is not None and el > lim:
+                over_c.append(r)
         elif el > max_hourly:
             over_h.append(r)
-    return over_h, over_b
+    return over_h, over_b, over_c
 
 # 🔴 2026-11-22（**C13 假绿**修复，判据变严）：形态判定的**深扫窗口**（份台账）。
 #   假绿现场：11-21T15:15 的 11 步全量批处理轮 `verdict=FAIL`（b1 事实层失败、b2/b3/b4/b7 全 skipped），
@@ -5054,17 +5149,28 @@ def c13_c1_progress(rep: Report, *, rounds: int = C13_ROUNDS, stall: int = C13_S
     #    （批处理台账当时根本不进窗口）⇒ 这里只是**保住原来就有的作用域**，不是放宽。
     # 2026-12-06（DEF-20261203-01）：按步集分类（见 `c13_is_batch_class`）——
     #   批处理类的轮按 `C13_BATCH_ROUND_MAX_S` 量，小时链轮仍按 `max_round_s`（1800s）。
-    _oh, _ob = c13_wall_over(allr, max_hourly=max_round_s)
+    # 2026-12-07（DEF-20261207-01）：**b5 通道类**再单列一档（步集 ⊆ `CRYPTO_B5_CHANNEL`）——
+    #   上限 = 该轮步集内各步 timeout 之和（真读 `日更机械.py::_crypto_steps_all`），见 `c13_wall_over`。
+    _oh, _ob, _oc = c13_wall_over(allr, max_hourly=max_round_s)
     _wall = [r for r in allr if not c13_is_batch_class(r)]
     over_new = [r for r in _oh if r["ts"] >= since]
     over_old = [r for r in _oh if r["ts"] < since]
     over_batch = _ob
+    over_ch = _oc
+    _ch_n = sum(1 for r in allr if c13_is_b5_channel_class(r))
     if over_batch:
         rep.add("C13", "日更 c1 推进量", "FAIL",
                 f"{len(over_batch)} 轮**批处理类**墙钟超 {C13_BATCH_ROUND_MAX_S:.0f}s"
                 f"（= crypto-batch 超时上限）："
                 + "、".join(f"{r['ts'][5:16]} {r['elapsed_s']:.0f}s" for r in over_batch[:4])
                 + f"｜{det}")
+        return
+    if over_ch:
+        rep.add("C13", "日更 c1 推进量", "FAIL",
+                f"{len(over_ch)} 轮**b5 通道类**墙钟超各自步预算之和（= 该轮步集内各步 timeout 相加）："
+                + "、".join(f"{r['ts'][5:16]} {r['elapsed_s']:.0f}s"
+                            f">{c13_b5_round_max_s(r):.0f}s" for r in over_ch[:4])
+                + f"｜{det}｜处置：查该轮各步是否真跑到自己的预算（步超时被调大 / 某步在等外部源）")
         return
     if over_new:
         rep.add("C13", "日更 c1 推进量", "FAIL",
@@ -5079,7 +5185,8 @@ def c13_c1_progress(rep: Report, *, rounds: int = C13_ROUNDS, stall: int = C13_S
                 + "、".join(f"{r['ts'][5:16]} {r['elapsed_s']:.0f}s" for r in over_old[:3])
                 + f"｜{det}")
         return
-    rep.add("C13", "日更 c1 推进量", "PASS", f"{shape['detail']}；{det}")
+    _ch_note = (f"；b5 通道类 {_ch_n} 轮按各自步预算和量（不是 1800s）" if _ch_n else "")
+    rep.add("C13", "日更 c1 推进量", "PASS", f"{shape['detail']}；{det}{_ch_note}")
 
 
 # ---------------------------------------------------------------- C14 账本↔库 逐日行数对账
@@ -8116,18 +8223,57 @@ def _selftest_c13_cases() -> list:
     #    红：步集少一半 + 同一 2779s ⇒ 仍按 1800s 判红（不许贴"批处理"标签洗白）。
     #    上限：批处理类真超 9000s 仍要红（不然等于把闸关掉）。
     _b_steps = sorted(C13_BATCH_STEPS)
-    _oh1, _ob1 = c13_wall_over([{"ts": "2026-12-01T15:15", "phase": "crypto",
-                                 "step_ids": _b_steps, "elapsed_s": 2779.3}])
+    _oh1, _ob1, _oc1 = c13_wall_over([{"ts": "2026-12-01T15:15", "phase": "crypto",
+                                       "step_ids": _b_steps, "elapsed_s": 2779.3}])
     cases.append(("C13㉞a 全批处理步集（b0..b9）+ 2779s、phase=crypto ⇒ 按 9000s 档量，**不算**小时链超线",
                   _oh1 == [] and _ob1 == [], f"hourly={len(_oh1)} batch={len(_ob1)}"))
-    _oh2, _ob2 = c13_wall_over([{"ts": "2026-12-01T15:15", "phase": "crypto",
-                                 "step_ids": _b_steps[:5], "elapsed_s": 2779.3}])
+    _oh2, _ob2, _oc2 = c13_wall_over([{"ts": "2026-12-01T15:15", "phase": "crypto",
+                                       "step_ids": _b_steps[:5], "elapsed_s": 2779.3}])
     cases.append(("C13㉞b 负例：步集**少一半** + 同一 2779s ⇒ 仍按小时链 1800s 判红（不许贴标签洗白）",
                   len(_oh2) == 1 and _ob2 == [], f"hourly={len(_oh2)} batch={len(_ob2)}"))
-    _oh3, _ob3 = c13_wall_over([{"ts": "2026-12-06T08:30", "phase": "cryptobatch",
-                                 "step_ids": _b_steps, "elapsed_s": 9100.0}])
+    _oh3, _ob3, _oc3 = c13_wall_over([{"ts": "2026-12-06T08:30", "phase": "cryptobatch",
+                                       "step_ids": _b_steps, "elapsed_s": 9100.0}])
     cases.append(("C13㉞c 批处理类真超 9000s ⇒ 仍判红（上限不是把闸关掉）",
                   len(_ob3) == 1 and _oh3 == [], f"batch={len(_ob3)} hourly={len(_oh3)}"))
+    # 🔴 2026-12-07（DEF-20261207-01）：**b5 通道轮**上限 = 该轮步集内各步 timeout 之和（真值读源码）。
+    #    ㉞d 绿 = 真现场（12-05T11:15，4 步 2618.4s）⇒ 上限 1900+700+1200+600=4400 ⇒ 不算超线；
+    #    ㉞e 红 = 假设通道扩到 5 步（+b7 900s，和 5300）+ 9100s ⇒ 仍红（上限按结构算 ≠ 关闸）；
+    #    ㉞f 红 = 生产缺省（4 步 4400s）+ 9100s ⇒ 仍红（不许拿"通道轮"当免死金牌）；
+    #    ㉞g drift = 兜底常量必须与 `日更机械.py` 步表现值一致（有人改步超时没同步 ⇒ 当场红）。
+    _ch4 = ("b5", "b5b", "b6", "b8")
+    _bud4 = dict(C13_B5_STEP_BUDGETS_FALLBACK)
+    _oh4, _ob4, _oc4 = c13_wall_over([{"ts": "2026-12-05T11:15", "phase": "crypto",
+                                       "step_ids": list(_ch4), "elapsed_s": 2618.4}],
+                                     channel=_ch4, budgets=_bud4)
+    cases.append(("C13㉞d b5 通道 4 步（b5/b5b/b6/b8）+ 2618.4s（12-05T11:15 真现场）"
+                  "⇒ 上限 4400s，**不算**超线（DEF-20261207-01 的口径）",
+                  _oh4 == [] and _ob4 == [] and _oc4 == [],
+                  f"hourly={len(_oh4)} batch={len(_ob4)} b5ch={len(_oc4)}"))
+    _ch5 = ("b5", "b5b", "b6", "b7", "b8")
+    _bud5 = dict(_bud4)
+    _bud5["b7"] = 900.0
+    _oh5, _ob5, _oc5 = c13_wall_over([{"ts": "2026-12-07T11:15", "phase": "crypto",
+                                       "step_ids": list(_ch5), "elapsed_s": 9100.0}],
+                                     channel=_ch5, budgets=_bud5)
+    cases.append(("C13㉞e 负例：通道若扩到 5 步（b5/b5b/b6/b7/b8，和 5300s）+ 9100s"
+                  "⇒ 超过步集预算之和 ⇒ 仍判红（上限按结构算，不是关闸）",
+                  len(_oc5) == 1 and _oh5 == [] and _ob5 == [],
+                  f"b5ch={len(_oc5)} 上限="
+                  f"{c13_b5_round_max_s({'step_ids': list(_ch5)}, budgets=_bud5):.0f}s"))
+    _oh6, _ob6, _oc6 = c13_wall_over([{"ts": "2026-12-07T11:15", "phase": "crypto",
+                                       "step_ids": list(_ch4), "elapsed_s": 9100.0}],
+                                     channel=_ch4, budgets=_bud4)
+    cases.append(("C13㉞f 负例：b5 通道 4 步 9100s ⇒ 超 4400s ⇒ 仍判红（通道轮不是免死金牌）",
+                  len(_oc6) == 1 and _oh6 == [], f"b5ch={len(_oc6)}"))
+    _bud_src, _bud_why = c13_step_budgets()
+    _ch_src, _ch_why = crypto_b5_channel()
+    _drift = {k: (C13_B5_STEP_BUDGETS_FALLBACK.get(k), _bud_src.get(k))
+              for k in _ch_src
+              if C13_B5_STEP_BUDGETS_FALLBACK.get(k) != _bud_src.get(k)}
+    cases.append(("C13㉞g b5 通道步预算与 `日更机械.py::_crypto_steps_all` **同源**"
+                  "（兜底常量漂移即红；改步超时要同步 `C13_B5_STEP_BUDGETS_FALLBACK`）",
+                  _drift == {} and _bud_why.startswith("日更机械"),
+                  f"drift={_drift or '无'}｜{_bud_why}｜{_ch_why}"))
     cases.append((f"C13⑧ 阈值没被放宽（单轮上限 {C13_ROUND_MAX_S:.0f}s / 连续 {C13_STALL} 轮）",
                   C13_ROUND_MAX_S <= 1800.0 and C13_STALL <= 3,
                   f"max_round={C13_ROUND_MAX_S}s stall={C13_STALL}"))
