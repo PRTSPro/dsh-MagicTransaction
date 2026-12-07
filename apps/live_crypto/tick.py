@@ -58,7 +58,16 @@ from . import reconcile as rec_mod
 from . import risk as risk_mod
 from .binance_um import UmClient
 
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+# 🔴 2026-12-07：模块级 `reconfigure` 必须**容错** —— 测试夹具把 `sys.stdout` 换成
+#    `io.StringIO` 时它没有该方法，此前只在「tick 从未被 import」的路径上侥幸不炸；
+#    一旦有人（如 `magic._fills_sync`）在 import 期之后首次触发 tick 导入，就抛
+#    `AttributeError: '_io.StringIO' object has no attribute 'reconfigure'`，
+#    表现为整轮提前失败（实测 test_magic_lock 由 14/14 掉到 8/14）。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 
 
 def _state() -> Path:

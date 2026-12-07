@@ -28,7 +28,9 @@ r"""test_magic_time_sync.py —— magic 每轮**对时**的回归（2026-12-02�
 from __future__ import annotations
 
 import inspect
+import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -87,6 +89,10 @@ def _sync_ok(fake: _FakeClient) -> bool:
 
 
 def main() -> int:
+    # 2026-12-07: _ensure_time_sync 加了跨进程 TTL 缓存（<state>/time_sync.json）。
+    #   本用例钉的是「对时确实把偏移纠正」，不测 TTL（TTL 覆盖在下条的 _test_timesync.py）。
+    #   所以这里用临时 state + TTL=0，并避免把缓存写进仓库。
+    os.environ["ADATA_TIME_SYNC_TTL_S"] = "0"
     print("=== T1 时钟偏 37.4s、未对时 ⇒ 签名时间偏 37s（bug 现场）===")
     fake = _FakeClient()
     chk("T1 未对时偏差 > 10s", _skew_ms(fake) > 10_000, f"{_skew_ms(fake)}ms")

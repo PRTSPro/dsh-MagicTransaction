@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-r"""metrics_seed.py —— `lsr_last` / `oi_last` 的**历史 seed** 导出与校验（`DEF-20261129-02`）。
+r"""metrics_seed.py —— `lsr_last` / `oi_last` / `top_lsr_last` 的**历史 seed** 导出与校验
+（`DEF-20261129-02`；2026-12-07 扩到三列）。
 
 ## 为什么需要 seed
 
@@ -50,7 +51,11 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT / "scripts" / "v2") not in sys.path:
     sys.path.insert(0, str(_ROOT / "scripts" / "v2"))
 
-SEED_COLUMNS = ("symbol", "ts", "oi", "lsr")
+SEED_COLUMNS = ("symbol", "ts", "oi", "lsr", "top")
+#: 逐列 ↔ lake 列名（**唯一映射**；导出/对拍共用，别在别处再写一份）
+SEED_SOURCE_SQL = {"oi": "sum_open_interest",
+                   "lsr": "count_long_short_ratio",
+                   "top": "sum_toptrader_long_short_ratio"}
 #: 单次导出的符号数上限（防"顺手导全市场"：669 只 × 180 天 ≈ 3,400 万行 / GB 级）
 MAX_SYMBOLS_DEFAULT = 200
 
@@ -99,8 +104,9 @@ def export_seed(*, out: Path, symbols: list[str], days: int, lake: str = "crypto
     try:
         ph = ",".join("?" * len(symbols))
         # 🔴 有界：先按 period + 时间窗 + 符号列表过滤（走 zonemap），不是全表扫
-        sql = (f"SELECT symbol, ts, sum_open_interest AS oi, "
-               f"count_long_short_ratio AS lsr FROM {lake}.metrics_5m "
+        _sel = ", ".join(f"{SEED_SOURCE_SQL[c]} AS {c}" for c in SEED_COLUMNS
+                         if c in SEED_SOURCE_SQL)
+        sql = (f"SELECT symbol, ts, {_sel} FROM {lake}.metrics_5m "
                f"WHERE period = ? AND ts >= ? AND ts < ? AND symbol IN ({ph}) "
                f"ORDER BY symbol, ts")
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -158,7 +164,10 @@ def verify_seed(*, seed: Path, days: int, lake: str = "crypto",
     con = _connect(lake)
     try:
         ph = ",".join("?" * len(syms))
-        sql = (f"SELECT symbol, ts, sum_open_interest AS oi, count_long_short_ratio AS lsr "
+        # 只比 seed 里**真的有**的列（旧 seed 没有 top ⇒ 别拿它冒充缺列）
+        want = [c for c in SEED_COLUMNS if c in df.columns and c in SEED_SOURCE_SQL]
+        _sel = ", ".join(f"{SEED_SOURCE_SQL[c]} AS {c}" for c in want)
+        sql = (f"SELECT symbol, ts, {_sel} "
                f"FROM {lake}.metrics_5m WHERE period = ? AND ts >= ? AND ts < ? "
                f"AND symbol IN ({ph}) ORDER BY symbol, ts")
         lake_df = con.execute(sql, ["5m", start, now, *syms]).df()
@@ -169,7 +178,7 @@ def verify_seed(*, seed: Path, days: int, lake: str = "crypto",
     missing_in_seed = int((m["_merge"] == "right_only").sum())
     matched = int((m["_merge"] == "both").sum())
     diffs = {}
-    for col in ("oi", "lsr"):
+    for col in want:
         a = pd.to_numeric(m.get(f"{col}_seed"), errors="coerce")
         b = pd.to_numeric(m.get(f"{col}_lake"), errors="coerce")
         both = (m["_merge"] == "both")

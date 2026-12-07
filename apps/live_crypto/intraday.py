@@ -460,7 +460,8 @@ def load_spec(strategy_path: str | None = None, *,
 
 def fetch_bars(client: UmClient, symbols: list[str], interval: str,
                limit: int = 260, now_ms: int | None = None,
-               workers: int = 8, signed: bool = True) -> tuple[dict[str, list[dict]], dict]:
+               workers: int = 8, signed: bool = True,
+               limits: dict[str, int] | None = None) -> tuple[dict[str, list[dict]], dict]:
     """拉每只标的的最近 K 线，**只保留已收盘的 bar**（`close_time ≤ now`）。
 
     `signed`（2026-11-05，K 线换源）：`klines` 是**公开端点**，不必签名。缺省 `True` =
@@ -485,12 +486,13 @@ def fetch_bars(client: UmClient, symbols: list[str], interval: str,
                             "retried": 0, "workers": workers}
 
     def one(s: str) -> tuple[str, list | None, str | None]:
+        lim = int((limits or {}).get(s) or limit)
         last: Exception | None = None
         for attempt in (0, 1):                 # 重试 1 次（服务器过代理偶发单只失败）
             try:
                 rows = client._request("GET", "/fapi/v1/klines",      # noqa: SLF001
                                        [("symbol", s), ("interval", interval),
-                                        ("limit", limit)],
+                                        ("limit", lim)],
                                        signed=signed)
                 return s, rows, None
             except Exception as e:                                 # noqa: BLE001
@@ -519,7 +521,16 @@ def fetch_bars(client: UmClient, symbols: list[str], interval: str,
                                  # 2026-10-27 加：`magic.py` 的多腿策略要用它算 4h 桶成交额
                                  # （`sum(amount) AS amt4` + `volx` 闸门）。
                                  # `intraday.py` 自己不消费这个字段 —— 加它是**纯增量**，行为不变。
-                                 "amt": (float(r[7]) if len(r) > 7 else 0.0)})
+                                 "amt": (float(r[7]) if len(r) > 7 else 0.0),
+                                 # 主动买成交额（币安 klines **第 11 个字段，index 10**
+                                 # = `takerBuyQuote`）。2026-12-07 testnet 实测列序：
+                                 # [7]=quoteVolume [8]=trades [9]=takerBuyBase [10]=takerBuyQuote。
+                                 # 派生 `taker_buy_ratio = tbq / amt` —— 回测正本
+                                 # `strategy/sources.py::_crypto_cols_sql` 的
+                                 # `taker_buy_quote_volume / quote_volume`。
+                                 # 🔴 缺这一列时给 **NaN 而不是 0**：0 等于"全是主动卖"，是假事实
+                                 # （回测那边分母为 0 时也是给 NULL）。
+                                 "tbq": (float(r[10]) if len(r) > 10 else float("nan"))})
                 except (IndexError, TypeError, ValueError):
                     continue
             bars.sort(key=lambda b: b["t"])

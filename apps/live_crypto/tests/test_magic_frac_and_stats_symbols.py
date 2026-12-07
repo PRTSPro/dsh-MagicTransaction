@@ -267,10 +267,15 @@ def t_seed_progress(tmp: Path) -> None:
            MON._seed_made_progress(dict(base, min_before=0, min_after=0)) is False)
     _check("P1 min_after>min_before ⇒ 有进展",
            MON._seed_made_progress(dict(base, min_after=2401)) is True)
-    _check("P1 pages>0 ⇒ 有进展",
-           MON._seed_made_progress(dict(base, pages=1)) is True)
-    _check("P1 bars>0 ⇒ 有进展",
-           MON._seed_made_progress(dict(base, bars=1)) is True)
+    # 🔴 2026-12-07：`pages>0` / `bars>0` **不再等于"有进展"** —— 空转事故里
+    #    `pages=6 / bars=6409` 但缓存一行没多（删了又原样拉回）。进展只认净增量。
+    _check("P1 pages>0 但净增 0 ⇒ **无**进展（旧判据在这里会误判）",
+           MON._seed_made_progress(dict(base, pages=1)) is False)
+    _check("P1 bars>0 但净增 0 ⇒ **无**进展",
+           MON._seed_made_progress(dict(base, bars=1)) is False)
+    _check("P1 bars>0 且总行数增加 ⇒ 有进展",
+           MON._seed_made_progress(dict(base, bars=1,
+                                        rows_before=100, rows_after=101)) is True)
 
 
 # ────────────────────────── main ──────────────────────────

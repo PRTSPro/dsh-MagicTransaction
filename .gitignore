@@ -171,3 +171,4 @@ _cache/
 docker/.env
 docker/dist/
 
+apps/live_crypto/time_sync.json

@@ -285,25 +285,36 @@ def test_p7_green_with_boss_numbers():
         chk("G1 单腿可表达 ⇒ **不许判 blocked**", c["state"] in ("ok", "warn"), True)
         chk("G1d 明细里点出并发条数与最坏敞口", "最坏敞口" in c["detail"], True)
         chk("G2 明细里报出可表达 0.450", "0.450" in c["detail"], True)
-        # G1b/G1c：**自己造** 3 条腿（1+2），不依赖真实文件（2026-10-28 已把真实文件改成 1+1）
-        _I.load_spec = _with_caps(alts_cap=2, majors_cap=1,
+        # G1b/G1c：**自己造** 4 条腿（1+3），不依赖真实文件（2026-10-28 已把真实文件改成 1+1）
+        # 🔴 2026-12-07：缺省 `max_gross_ratio` 已随在跑策略从 1.0 调到 **1.70**，
+        #    所以场景从 3 条腿（1.35）加到 4 条（1.80）才越线 —— 断言的是"越线必 warn"。
+        _I.load_spec = _with_caps(alts_cap=3, majors_cap=1,
                                   alts_weight=0.45, majors_weight=0.45)
         try:
             c3 = P.check_strategy_vs_limits()
-            chk("G1b 并发 3×0.45=1.35 > 1.0 ⇒ 判 warn 并点名", c3["state"], "warn")
+            chk("G1b 并发 4×0.45=1.80 > 1.70 ⇒ 判 warn 并点名", c3["state"], "warn")
             chk("G1c 明细里点出「并发总敞口」", "并发总敞口" in c3["detail"], True)
         finally:
             _I.load_spec = _real_load
-        os.environ["ADATA_RISK_MAX_LEVERAGE"] = "1"
-        c2 = P.check_strategy_vs_limits()
-        chk("G3 杠杆退回 1x ⇒ 立刻红（判据真的看这个数）", c2["state"], "blocked")
-        # 负例：2 条腿（2×0.45=0.9 ≤ 1.0）⇒ 回到 ok，证明 warn 不是常亮
-        os.environ["ADATA_RISK_MAX_LEVERAGE"] = "2"
+        # 🔴 2026-12-07：缺省 `max_gross_ratio` 已随在跑策略调到 1.70 ⇒
+        #    「判据真的看生效值」这条改成**用 env 把限额压回 1.0** 来证明
+        #    （`from_env` 只取 min，env 只能更严）：3 条腿 1.35 > 1.0 ⇒ warn。
+        os.environ["ADATA_RISK_MAX_GROSS"] = "1.0"
+        _I.load_spec = _with_caps(alts_cap=2, majors_cap=1,
+                                  alts_weight=0.45, majors_weight=0.45)
+        try:
+            c2 = P.check_strategy_vs_limits()
+            chk("G3 敞口限额压到 1.0 ⇒ 3 腿 1.35 立刻 warn（判据真的看生效值）",
+                c2["state"], "warn")
+        finally:
+            _I.load_spec = _real_load
+            os.environ.pop("ADATA_RISK_MAX_GROSS", None)
+        # 负例：2 条腿（2×0.45=0.9 ≤ 1.70）⇒ 回到 ok，证明 warn 不是常亮
         _I.load_spec = _with_caps(alts_cap=1, majors_cap=1,
                                   alts_weight=0.45, majors_weight=0.45)
         try:
             c4 = P.check_strategy_vs_limits()
-            chk("G4 并发压到 2 条腿（0.9 ≤ 1.0）⇒ 回到 ok（证明 warn 不是常亮）",
+            chk("G4 并发压到 2 条腿（0.9 ≤ 1.70）⇒ 回到 ok（证明 warn 不是常亮）",
                 c4["state"], "ok")
         finally:
             _I.load_spec = _real_load

@@ -50,7 +50,11 @@ def close(name: str, got, want, tol: float = 1e-12) -> None:
         print(f"  [FAIL] {name}: got={got!r} want≈{want!r} (tol={tol:g})")
 
 
-LIM = R.RiskLimits()
+# 🔴 2026-12-07：本文件测的是「轮级闸逐单推进」这套**机制**，不是策略阈值本身。
+#    缺省 `max_gross_ratio` 已随在跑策略从 1.0 调到 1.70 ⇒ 这里**显式钉住 1.0**，
+#    否则每换一次策略阈值，这套机制用例都要跟着改数（阈值生效读数见
+#    `工作区\档2_SEEDING修复与阈值_20261207\证据_02_drop场景判别.txt` §④）。
+LIM = R.RiskLimits(max_gross_ratio=1.0)
 SYMS = frozenset({"BTCUSDT", "ETHUSDT", "SOLUSDT"})
 EQUITY = 10_000.0
 #: 三个持仓：6000 + 6000 + 7000 = 19000 名义（≈ 1.9× 权益；consevative 档 gross 上限 = 1.0×）
@@ -353,8 +357,9 @@ def test_round_gate_via_execute():
         cli.symbol_info = lambda sym: {"symbol": sym, "filters": [
             {"filterType": "LOT_SIZE", "stepSize": "1", "minQty": "1"},
             {"filterType": "MIN_NOTIONAL", "notional": "1"}]}
-        # 单笔上限抬到 5000 只是为了让"总敞口闸"成为先触发的那条（缺省 2000 会先撞 NOTIONAL）
-        _lim = R.RiskLimits(max_notional=5000.0)
+        # 单笔上限抬到 5000 只是为了让"总敞口闸"成为先触发的那条（缺省 2000 会先撞 NOTIONAL）；
+        # `max_gross_ratio=1.0` 同样**显式钉住**（2026-12-07：缺省已随策略调到 1.70）
+        _lim = R.RiskLimits(max_notional=5000.0, max_gross_ratio=1.0)
         r = execute(plans, client=cli, ledger=led, limits=_lim, utc_date=today,
                     allowed_symbols=SYMS, round_tag="120000")
         chk("C9 前两单下出去", len(r.placed), 2)

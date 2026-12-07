@@ -100,7 +100,10 @@ chk("敞口 8k + 2k = 10k 放行",
     R.evaluate(intent(notional=2_000.0), acct(gross_notional=8_000.0)).ok, True)
 # ⚠️ 用例要**避开**单笔上限（2,000）才能单独验总敞口规则：8,500 + 1,800 = 10,300 > 10,000
 chk("敞口 8.5k + 1.8k 超",
-    R.evaluate(intent(notional=1_800.0), acct(gross_notional=8_500.0)).code, R.R_GROSS)
+    R.evaluate(intent(notional=1_800.0), acct(gross_notional=8_500.0),
+               # 2026-12-07：显式钉住 1.0 —— 本用例验的是"总敞口闸真的在拦"，不跟着
+               # 在跑策略的阈值漂（缺省已调到 1.70，见 risk.py 注释与 证据_02 §④）
+               lim=R.RiskLimits(max_gross_ratio=1.0)).code, R.R_GROSS)
 
 # ⑩ **只停开仓、不锁止损**：减仓单绕过全部开仓类限额
 hard = acct(equity=9_000.0, day_start_equity=10_000.0, orders_today=999,

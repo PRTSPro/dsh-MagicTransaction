@@ -262,6 +262,52 @@ def _drop_symbols(path: Path, syms: list[str]) -> dict[str, Any]:
     return {"dropped": len(syms), "rows": dropped_rows, "symbols": syms[:20]}
 
 
+def _exhaustion_marks(*, short_after_all: list[str], short_kinds: dict[str, str],
+                      counts_before: dict[str, int], counts_after: dict[str, int],
+                      pages: int, seed_exhausted: list[str] | None = None) -> list[str]:
+    """本轮可以打「源侧穷尽」标记的标的（**纯函数**，判据 ③ 的两条负例都钉在这里）。
+
+    三个条件缺一不可：
+      ① `pages > 0`：本轮 seed **真的跑过**（没跑过的标的不许先跳过再验）；
+      ② 形态 = `LATE_UNCONFIRMED`（首根偏晚，但还没有源侧证据）；
+      ③ 该标的**缓存行数没增加** —— 源若给了数据，merge 必然让它变长。
+
+    ⇒ "被砍掉前半段、其实补得回来"的标的会因 ③ 不成立而**不被标记**（照常判红），
+      这正是"跳过只认物理不可达，不认暂时没补上"的落地。
+    """
+    out: list[str] = [str(s) for s in (seed_exhausted or [])]
+    if int(pages or 0) <= 0:
+        return sorted(set(out))
+    for s in short_after_all:
+        if short_kinds.get(s) != "LATE_UNCONFIRMED":
+            continue
+        if int(counts_after.get(s, 0)) <= int(counts_before.get(s, 0)):
+            out.append(str(s))
+    return sorted(set(out))
+
+
+def _short_kind(path: Path, interval: str, need: dict[str, Any],
+                syms: list[str], *, now_ms: int | None = None,
+                exhausted: Sequence[str] | None = None) -> dict[str, str]:
+    """把"根数不足"拆成形态（**实现已下沉到 `bars_cache.classify_short`，此处只做委托**）。
+
+    | 形态 | 判据 | 处置 |
+    |:--|:--|:--|
+    | `EMPTY` | 缓存里没有该标的 | 正常 seed（冷启动） |
+    | `HOLE` | 首根 ≤ 要求起点 + 1 根容差，但根数不够 | **drop 后整段重拉** |
+    | `RANGE_TOO_SHORT` | 首根晚 **且** 源侧已证明没这段（`bars_exhausted.json` 有标记） | **跳过**：不删、不重拉、不挡整轮 |
+    | `LATE_UNCONFIRMED` | 首根晚但**没有源侧证据**（可能只是缓存被截断） | **不跳过**，照常判红 |
+
+    2026-12-07：加 `LATE_UNCONFIRMED` 这一档，是因为静态缓存上"上架太晚"与"被砍掉前 1200 根"
+    长得一样；只按首根判会把可补齐的标的也跳过 = 用跳过掩盖真缺数据。
+    """
+    from live_crypto import bars_cache                           # noqa: PLC0415
+
+    res = bars_cache.classify_short(path, syms, need=need, interval=interval,
+                                    now_ms=now_ms, exhausted=exhausted)
+    return dict(res["kinds"])
+
+
 def _tradable_symbols(symbols: list[str], env: str, *, time_limit_s: float = 60.0
                       ) -> tuple[list[str], list[str], str | None]:
     """按**执行 env** 的 `exchangeInfo` 过滤，和 `magic.run_round` 的 `_filter_tradable` 同源。
@@ -335,6 +381,7 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
                 "before": {"ok": False, "bars_min": 0, "detail": "无标的"},
                 "after": {"ok": False, "bars_min": 0, "detail": "无标的"}}
     counts_before = _cache_counts(path, interval)
+    rows_before = int(sum(counts_before.values()))
     st_before = (bars_cache.stats(path, interval=interval, need=need, symbols=symbols)
                  if path.exists()
                  else {"ok": False, "detail": "缓存文件不存在"})
@@ -365,7 +412,20 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
                 "before": st_before, "after": st_before}
     # 空缓存 + 请求标的非空时 short 会是全部标的；此时没有可删的行，别让 `_drop_symbols`
     # 去 read 一个不存在的 parquet（修复 ② 之前 short 恒空，这条路踩不到）。
-    drop = _drop_symbols(path, short) if path.exists() else {"dropped": 0, "rows": 0}
+    # 🔴 2026-12-07：**先分形态再决定删不删** —— 旧实现无条件删掉全部 short，
+    #    对"上架太晚/停更"的标的等于「删了又原样拉回」（实测 6409 行删、6409 行补，
+    #    净变化 0，六轮不动）。现在只有 `HOLE`（跨度够、中间有洞）才删；
+    #    `RANGE_TOO_SHORT` 一律不删、也不再对它发请求（省 6 页/轮），直接判 SEED_FAILED。
+    _now_ms = int(time.time() * 1000)
+    _marks = bars_cache.load_exhausted(state_dir)
+    short_kinds = _short_kind(path, interval, need, short, now_ms=_now_ms,
+                              exhausted=set(_marks))
+    range_short = [s for s in short if short_kinds.get(s) == "RANGE_TOO_SHORT"]
+    droppable = [s for s in short if short_kinds.get(s) != "RANGE_TOO_SHORT"]
+    drop = (_drop_symbols(path, droppable) if (path.exists() and droppable)
+            else {"dropped": 0, "rows": 0})
+    drop["skipped_range_too_short"] = range_short[:20]
+    seed_syms = [s for s in symbols if s not in set(range_short)]
     # 🔴 取数源必须是**行情源**（`magic.bars_env()`，缺省 live=主网），**不是执行 env**（testnet）。
     #    2026-11-09 实测事故：把执行 env 当 source 传给 seed ⇒ 缓存被标成 `testnet`，
     #    而引擎 merge 时按 `source=bars_env()="live"` 判**异源** ⇒ 老行整份丢弃
@@ -374,17 +434,47 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
     bars_src = _bars_env()
     client = UmClient(env=bars_src, api_key="", api_secret="", recv_window_ms=60_000,
                       budget_s=float(max(600.0, time_limit_s)), bucket=make_bucket())
-    seed_res = bars_cache.seed(client, symbols, path=path, interval=interval,
+    seed_res = bars_cache.seed(client, seed_syms, path=path, interval=interval,
                               time_limit_s=float(time_limit_s), progress=progress,
                               need=need, source=bars_src)
     counts_after = _cache_counts(path, interval)
-    st_after = bars_cache.stats(path, interval=interval, need=need, symbols=symbols)
-    short_after = _short_symbols(path, interval, need, symbols)
+    rows_after = int(sum(counts_after.values()))
+    # 🔴 2026-12-07（跳过粒度）：**就绪判定的分母 = 参与标的**，扣掉 `RANGE_TOO_SHORT`
+    #    （交易所/库里就没有那 400 天 ⇒ 永远补不出来）。分母内仍必须 ≥2400，
+    #    否则照样 `SEED_FAILED` —— 跳过只认"物理不可达"，不认"这轮还没补完"。
+    _participating = [s for s in symbols if s not in set(range_short)]
+    st_after = bars_cache.stats(path, interval=interval, need=need, symbols=_participating)
+    short_after_all = _short_symbols(path, interval, need, symbols)
+    # 🔴 源侧穷尽标记（2026-12-07）：seed 本轮证明"这段源侧没有"的标的记下来，
+    #    下一轮起才允许跳过（当轮仍照实判红 —— 跳过必须有源侧证据，不许先跳过再验）。
+    #    证据 = ① seed 内部报的 `exhausted`（逐符号一页都没拉回）；
+    #           ② 或者：本轮 seed 真的跑过（pages>0）、该标的首根偏晚、且**缓存行数没增加**
+    #              （源给了数据的话 merge 必然让它变长）。
+    #    ⚠️ 二者都要求"跑过一轮" ⇒ 被砍掉前半段的标的不会因为"首根晚"被误判成不可达。
+    _new_exh = _exhaustion_marks(
+        short_after_all=short_after_all, short_kinds=short_kinds,
+        counts_before=counts_before, counts_after=counts_after,
+        pages=int(seed_res.get("pages") or 0),
+        seed_exhausted=list(seed_res.get("exhausted") or []))
+    if _new_exh:
+        for _s in _new_exh:
+            _marks[_s] = {"checked_ms": _now_ms}
+    # 只在"仍然短"的标的上保留标记：补上来了就摘除 ⇒ 不会永久跳过
+    _marks = {k: v for k, v in _marks.items() if k in set(short_after_all)}
+    bars_cache.save_exhausted(state_dir, _marks)
+    short_after = [s for s in short_after_all if s not in set(range_short)]
     return {
         "needed": True,
         # 🔴 stats.ok 只看"缓存里**已有**的标的"；请求里缺失的标的不在它视野内
         #    ⇒ 必须再叠加 `short_after`，否则又会把"缺一只"报成 ok（修复 ② 的核心）。
+        #    2026-12-07：`short_after` 已按**参与标的**算（跳过的不再挡整轮）。
         "ok": bool(st_after.get("ok")) and not short_after,
+        "n_participating": len(_participating),
+        "n_skipped_range_too_short": len(range_short),
+        "skipped_symbols": range_short[:20],
+        "skipped_why": ("首根晚于所需窗口起点（上架太晚 / 合约历史被重置）⇒ "
+                        "交易所与库内都没有那段，补不出来；本轮不参与选股"),
+        "min_after_all": _min_count(counts_after, symbols),
         "interval": interval,
         "need_bars": int(need["min_bars"]),
         "path": str(path),
@@ -397,7 +487,15 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
         "n_short_before": len(short),
         "n_short_after": len(short_after),
         "min_before": _min_count(counts_before, symbols),
-        "min_after": _min_count(counts_after, symbols),
+        "min_after": _min_count(counts_after, _participating),
+        # 🔴 净增量读数（2026-12-07）：`_seed_made_progress` 只认这两个差值 ——
+        #    `pages/bars` 会把"删了又补回同一批"误判成进展（空转事故的根因）。
+        "rows_before": rows_before,
+        "rows_after": rows_after,
+        "rows_added": int(rows_after - rows_before),
+        "short_kinds": {k: v for k, v in short_kinds.items() if v != "EMPTY"},
+        "range_too_short": range_short[:20],
+        "n_range_too_short": len(range_short),
         "drop": drop,
         "quarantined": quarantined,
         "pages": seed_res.get("pages"),
@@ -1932,7 +2030,8 @@ def run_round(*, engine: str, strategy_path: Path, state_dir: Path, engine_env: 
                                            code=e.code)
             seed_info = {'needed': True, 'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}
         if seed_info is not None and seed_info.get('ok') is not True:
-            code = 'SEEDING' if _seed_made_progress(seed_info) else 'SEED_FAILED'
+            code = ('SEED_FAILED' if (int(seed_info.get('n_range_too_short') or 0) > 0
+                                      or not _seed_made_progress(seed_info)) else 'SEEDING')
             return _seeding_record(engine=engine, strategy_path=strategy_path, state_dir=state_dir,
                                    seed_info=seed_info, code=code)
 
@@ -2034,23 +2133,39 @@ def run_round(*, engine: str, strategy_path: Path, state_dir: Path, engine_env: 
     if seed_info is not None and seed_info.get('needed') is True:
         rec['seed'] = {k: seed_info.get(k) for k in
                        ('needed', 'ok', 'interval', 'need_bars', 'min_before', 'min_after',
-                        'n_short_before', 'n_short_after', 'pages', 'bars', 'seconds', 'partial')}
+                        'n_short_before', 'n_short_after', 'pages', 'bars', 'seconds', 'partial',
+                        # 2026-12-07 跳过粒度：读数里必须能看出"参与几只 / 跳过几只 / 是谁"
+                        'n_participating', 'n_skipped_range_too_short', 'skipped_symbols',
+                        'skipped_why', 'min_after_all', 'rows_before', 'rows_after',
+                        'rows_added', 'range_too_short', 'n_range_too_short', 'short_kinds')}
     return rec
 
 
 def _seed_made_progress(seed_info: dict[str, Any]) -> bool:
     """补历史到底有没有**产生数据**？—— 决定报告 SEEDING（可续）还是 SEED_FAILED（结构性失败）。
 
-    2026-11-12 事故：`ALL` 这种不存在的标的一页都没拉到（pages=0 / bars=0 / min_after=0），
-    旧代码照样报 SEEDING，仪表台连跑 60 轮"正在补历史"，把 BAD_SYMBOL 藏成了"等一会儿就好"。
-    2026-11-16（DEF-20261116-04）：缓存里残留旧策略标的时 `min_after` 本来就 >0，
-    旧判据 `min_after>0` 会把**零进展**误判成"有进展" ⇒ 现在必须比 `min_before` **有增量**
-    （pages/bars 仍是正面证据；`min_after==min_before>0` 只说明"以前补过"，不是本轮进展）。
+    🔴 判据 = **缓存里真的多了行**（净增量），不是"这轮发了多少请求"：
+      · `min_after > min_before` ⇒ 有某只被补长了（正例）；
+      · 或 `rows_after > rows_before` ⇒ 总行数增加（正例）；
+      · 拿不到净增量读数 ⇒ **False（fail-closed）**，不许当成"有进展"。
+
+    三条必须判 False 的负例（每条都有回归用例 `tests/test_seeding_guard.py`）：
+
+    | 事故 | 读数 | 为什么不能算进展 |
+    |:--|:--|:--|
+    | 2026-11-12 `BAD_SYMBOL` | `pages=0 / bars=0 / min 0→0` | 一页都没拉到 |
+    | 2026-11-16 `DEF-20261116-04` | `pages=0 / bars=0 / min 1925→1925`（>0） | 旧判据 `min_after>0` 会把"以前补过"当本轮进展 |
+    | **2026-12-07 空转**（本单） | `pages=6 / bars=6409 / min 1925→1925 / rows 不变` | **删了 6409 行又拉回 6409 行**，净变化 0 —— 旧判据 `pages>0 or bars>0` 在这里恒判"有进展"，于是永远显示"正在补历史"、永远升不到失败 |
+
+    ⇒ 所以 `pages` / `bars` 只作为**留痕读数**，**不能再当进展证据**（docstring 本来就写着
+    「必须比 min_before 有增量」，旧实现没照它写）。
     """
-    return bool(int(seed_info.get('pages') or 0) > 0
-                or int(seed_info.get('bars') or 0) > 0
-                or int(seed_info.get('min_after') or 0)
-                   > int(seed_info.get('min_before') or 0))
+    if int(seed_info.get("min_after") or 0) > int(seed_info.get("min_before") or 0):
+        return True
+    ra, rb = seed_info.get("rows_after"), seed_info.get("rows_before")
+    if ra is None or rb is None:
+        return False                     # 没有净增量读数 ⇒ 不许判"有进展"
+    return int(ra) > int(rb)
 
 
 def _seeding_record(*, engine: str, strategy_path: Path, state_dir: Path,
@@ -2061,7 +2176,8 @@ def _seeding_record(*, engine: str, strategy_path: Path, state_dir: Path,
     旧实现只有 SEEDING ⇒ BAD_SYMBOL 这类结构性错误被伪装成进度（老板看到 60 轮自动补历史）。
     `code=None` 时按 `_seed_made_progress()` 自判（直接调用也安全；`run_round` 显式传同一结论）。
     """
-    code = code or ('SEEDING' if _seed_made_progress(seed_info) else 'SEED_FAILED')
+    code = code or ('SEED_FAILED' if int(seed_info.get('n_range_too_short') or 0) > 0
+                    or not _seed_made_progress(seed_info) else 'SEEDING')
     errs = seed_info.get('errors') or {}
     prefix = ('bars 缓存补历史失败：' if code != 'SEEDING'
               else 'bars 缓存不足，正在自动补历史：')
@@ -2069,6 +2185,21 @@ def _seeding_record(*, engine: str, strategy_path: Path, state_dir: Path,
               f"需要 {seed_info.get('need_bars')} 根/只，"
               f"补前最小 {seed_info.get('min_before')} 根（{seed_info.get('n_short_before')} 只不足）→ "
               f"补后最小 {seed_info.get('min_after')} 根（{seed_info.get('n_short_after')} 只不足）")
+    # 🔴 2026-12-07：把"上架/停更太晚"单独点名 —— 这类标的**删了也补不出来**，
+    #    不许再让它伪装成"等一会儿就好"（旧实现每轮删 6409 行又拉回 6409 行）。
+    _rts = list(seed_info.get('range_too_short') or [])
+    if _rts:
+        reason += (f"｜RANGE_TOO_SHORT（交易所/库内历史不长于所需窗口，补不出来）；"
+                   f"已跳过不重拉：{_rts[:8]}（共 {len(_rts)} 只）")
+    if seed_info.get('n_participating') is not None:
+        reason += (f"｜本轮参与 {int(seed_info.get('n_participating') or 0)} 只"
+                   f"（跳过 {int(seed_info.get('n_skipped_range_too_short') or 0)} 只）")
+    if seed_info.get('rows_added') is not None or (
+            seed_info.get('rows_after') is not None and seed_info.get('rows_before') is not None):
+        _added = seed_info.get('rows_added')
+        if _added is None:
+            _added = int(seed_info.get('rows_after') or 0) - int(seed_info.get('rows_before') or 0)
+        reason += f"｜本轮净增行数 {int(_added)}"
     if code != 'SEEDING' and not errs and seed_info.get('error'):
         reason += f"；原因 {str(seed_info.get('error'))[:160]}"
     if errs:

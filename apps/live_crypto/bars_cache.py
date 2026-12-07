@@ -145,7 +145,13 @@ MIN_4H_ROWS = 2400
 #: 换成 4h 原生序列后 60 个 4h 桶就是 60 根；要求"2880 根"反而等于把 4h 策略钉死在 10 天×48 倍的错误量级上。
 MIN_BARS_DEFAULT_MS = MIN_BUCKETS_4H * MS_PER_4H
 MAX_LAG_BARS = 2                     # 水位最多落后几根（C9 判据）
-CACHE_COLUMNS = ("ts_code", "time", "open", "high", "low", "close", "vol", "amount")
+CACHE_REQUIRED = ("ts_code", "time", "open", "high", "low", "close", "vol", "amount")
+#: 可选列：**存在就保留、缺了不报错**（老缓存没有这些列）。
+#: 🔴 2026-12-07（剔除预演实测抓到）：`_norm` 原本 `df.loc[:, CACHE_COLUMNS]` 把列**裁死**，
+#: 于是策略要的 `taker_buy_quote` 一进缓存就被丢掉 ⇒ `taker_buy_ratio` 全 NaN ⇒
+#: `_attach_metrics_for_round` 覆盖率 0% ⇒ 整轮 `FUNDING_UNAVAILABLE`（看起来像"策略跑不起来"）。
+CACHE_OPTIONAL = ("taker_buy_quote",)
+CACHE_COLUMNS = CACHE_REQUIRED + CACHE_OPTIONAL
 PAGE_LIMIT_MAX = 1500                # 币安 klines 单次上限（与 intraday.fetch_bars 同口径）
 KLINE_WEIGHT = 2                     # klines `limit > 100` 的 IP weight（同 intraday 注释口径）
 DEFAULT_SEED_TIME_LIMIT_S = 45.0     # 轮内自愈种子的时间上限（不拖垮本轮 300s 预算）
@@ -398,6 +404,8 @@ def _empty() -> Any:
         "close": pd.Series(dtype="float64"),
         "vol": pd.Series(dtype="float64"),
         "amount": pd.Series(dtype="float64"),
+        # 可选列也先摆正 dtype：缺列时上层拿到的应是 NaN 列而不是 KeyError
+        "taker_buy_quote": pd.Series(dtype="float64"),
     })
 
 
@@ -409,10 +417,10 @@ def _norm(df: Any, *, where: str, bar_ms: int = BAR_MS) -> Any:
         return _empty()
     if len(df) == 0:
         return _empty()
-    missing = [c for c in CACHE_COLUMNS if c not in df.columns]
+    missing = [c for c in CACHE_REQUIRED if c not in df.columns]
     if missing:
-        raise BarsCacheError(f"{where} 缺列 {missing}（要求 {list(CACHE_COLUMNS)}）")
-    out = df.loc[:, list(CACHE_COLUMNS)].copy()
+        raise BarsCacheError(f"{where} 缺列 {missing}（要求 {list(CACHE_REQUIRED)}）")
+    out = df.loc[:, [c for c in CACHE_COLUMNS if c in df.columns]].copy()
     try:
         t = pd.to_datetime(out["time"])
         if getattr(t.dt, "tz", None) is not None:        # tz-aware ⇒ 归到 UTC 再去掉时区
@@ -550,7 +558,13 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
     #    （`CacheError: 有 N 根 time 不落在 900000ms 栅格上`，且 rc=0 + skipped，看起来正常）。
     #    触发路径：seed() 用错周期拉数据（见 magic.run_round 的 `interval=` 修复）。
     add = _norm(new_df, where="merge(new_df)", bar_ms=bms)
-    keep_days = max(int(keep_days), int(math.ceil(int(nd["min_bars"]) * bms / MS_PER_DAY)))
+    # 🔴 2026-12-07（剔除预演实测抓到）：**必须 +1 天余量**。
+    #    2400 根 × 4h = 400 天整 ⇒ `ceil(400)` 取 400 天，而裁剪是
+    #    `t_ms >= newest - keep_days*86400000`（两端都含边界）⇒ 恰好只剩 **2399 根**，
+    #    比 `need_bars` 少 1 根 ⇒ `read_window` 永远判"不达标"，整轮 `BARS_UNAVAILABLE`。
+    #    实测：AIA 用 lake 补到 2667 根后，跑一轮 merge 被裁成 2399 根、下一轮即拒跑。
+    keep_days = max(int(keep_days),
+                    int(math.ceil(int(nd["min_bars"]) * bms / MS_PER_DAY)) + 1)
 
     old = load(p, bar_ms=bms) if p.exists() else _empty()
     dropped_foreign = 0
@@ -579,6 +593,26 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
     newest = t_ms.groupby(df["ts_code"]).transform("max")
     df = df[t_ms >= (newest - int(keep_days) * MS_PER_DAY)]
     df = df.sort_values(["ts_code", "time"], kind="stable").reset_index(drop=True)
+
+    # 🔴 2026-12-07 提速（零风险优先项）：**内容没变就不重写整个 parquet**。
+    #    每轮 REST 都会把最近 1500 根原样拉回来（绝大多数是重复行），旧实现无条件
+    #    `_write_atomic(df, p)` ⇒ 每轮白写 22.5 万行（实测 0.447s）。
+    #    判据：行数相同 **且** 全表内容指纹相同（`hash_pandas_object` 取 sha256，实测 ~0.06s）
+    #    ⇒ 跳过写盘；否则照旧重写。两条路径对同一输入产出的文件内容一致（见
+    #    `工作区\档2_提速3_20261207\证据_05_merge跳过.txt` 的 sha256 对拍）。
+    if dropped_foreign == 0 and len(df) == len(old) and len(old):
+        try:
+            import hashlib                                      # noqa: PLC0415
+            import pandas as _pd_cmp                            # noqa: PLC0415
+
+            def _fp(x):
+                h = _pd_cmp.util.hash_pandas_object(x, index=False).to_numpy("uint64")
+                return hashlib.sha256(h.tobytes()).hexdigest()
+
+            if _fp(df) == _fp(old.reset_index(drop=True)):
+                return _stats_of(df, now_ms=now, need=nd, path=p)
+        except Exception:                                       # noqa: BLE001 —— 比不了就老实写
+            pass
 
     _write_atomic(df, p)
     if source:
@@ -793,12 +827,130 @@ def stats(path: Any = None, *, state_dir: Any = None, now_ms: int | None = None,
     return _stats_of(df, now_ms=now, need=nd, path=p, symbols=_syms)
 
 
+def exhausted_path(state_dir: Any) -> Path:
+    """「源侧穷尽」标记文件（`<state>/bars_exhausted.json`）。
+
+    ## 为什么需要它（2026-12-07）
+
+    静态缓存上，「上架太晚」与「缓存被截断」**长得一模一样**（都是首根晚于所需窗口起点）。
+    只按首根判 ⇒ 把一只"被砍掉前 1200 根、可以补齐"的标的也当成"物理不可达"跳过，
+    那就是**用跳过掩盖真缺数据**（本任务的判据 ③ 明确禁止）。
+
+    所以"可跳过"必须带**源侧证据**：`seed()` 真的去补过它的头段、而源返回 **0 行**
+    ⇒ 记进本文件；只有"短 + 有穷尽标记"才允许跳过。缓存被截断的标的下次 seed 能补上，
+    就不会有标记 ⇒ 仍然判红。
+    """
+    return Path(state_dir) / "bars_exhausted.json"
+
+
+def load_exhausted(state_dir: Any) -> dict:
+    """读穷尽标记 `{symbol: {checked_ms, end_ms}}`；坏文件 ⇒ 空（不静默放行：没标记就不跳过）。"""
+    p = exhausted_path(state_dir)
+    try:
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    except Exception:                                          # noqa: BLE001
+        return {}
+
+
+def save_exhausted(state_dir: Any, marks: dict) -> None:
+    """原子写穷尽标记（只加不改：已标记的不删，除非源后来真的给出行 —— 由 seed 收工后摘除）。"""
+    p = exhausted_path(state_dir)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(json.dumps(marks, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def classify_short(path: Any = None, symbols: Sequence[str] | None = None, *, need: dict,
+                   state_dir: Any = None, interval: str | None = None,
+                   now_ms: int | None = None, exhausted: Sequence[str] | None = None) -> dict:
+    """把"根数不足"分成**可补齐**与**物理不可达**两类（2026-12-07，跳过粒度）。
+
+    ## 为什么要这个区分
+
+    `read_window()` 的覆盖判据是"每只标的都要 ≥ need.min_bars"。可有些标的的**交易所历史
+    本身就不够长**（上架太晚 / 合约历史被重置）：实测 `RAVEUSDT 2146`、`BEATUSDT 2338`
+    对 2400 的要求永远补不上 —— 于是**2 只挡住 94 只**，整轮 `BARS_UNAVAILABLE`，
+    而策略本来完全可以只在其余标的上出目标。
+
+    ## 判据（只认物理事实，不认"暂时没补上"）
+
+    | 形态 | 判据 | 处置 |
+    |:--|:--|:--|
+    | `EMPTY` | 缓存里没有该标的 | **不跳过**（冷启动，正常补） |
+    | `HOLE` | 首根 ≤ 要求起点 + 1 根容差，但根数不足 | **不跳过**（中间有洞，可补齐） |
+    | `RANGE_TOO_SHORT` | 首根**晚于**要求起点 | **跳过**（交易所/库里就没有那段，补不出来） |
+
+    ⚠️ 关键：`RANGE_TOO_SHORT` 只描述"**可用历史起点晚于所需窗口起点**"这个物理事实；
+    它**不**因为"这轮 seed 没跑完"而产生 —— 没跑完的标的首根仍然在窗口内，落在 `HOLE`。
+
+    返回 `{"kinds": {sym: kind}, "short": [...], "skipped": [...], "need_start_ms": int}`。
+    """
+    import pandas as pd                                        # noqa: PLC0415
+
+    nd = _need_from(need, interval=interval or "5m", bar_ms=None,
+                    warmup_bars=None, bucket_4h=None)
+    bms = int(nd["bar_ms"])
+    p = Path(path) if path else cache_path(state_dir, nd["interval"])
+    syms = [str(s).strip() for s in (symbols or []) if str(s).strip()]
+    _exh = {str(s) for s in (exhausted or ())}
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    end_ms = last_closed_open_ms(now, bar_ms=bms)
+    need_start_ms = int(end_ms) - (int(nd["min_bars"]) - 1) * bms
+    out: dict[str, Any] = {"kinds": {}, "short": [], "skipped": [],
+                           "need_start_ms": need_start_ms, "path": str(p),
+                           "exhausted_marked": sorted(set(map(str, exhausted or ())))}
+    if not syms:
+        return out
+    if not p.exists():
+        out["kinds"] = {s: "EMPTY" for s in syms}
+        out["short"] = list(syms)
+        return out
+    try:
+        df = pd.read_parquet(p, columns=["ts_code", "time"])
+    except Exception:                                          # noqa: BLE001
+        out["kinds"] = {s: "EMPTY" for s in syms}
+        out["short"] = list(syms)
+        return out
+    df = df[df["ts_code"].isin(set(syms))]
+    counts = df.groupby("ts_code").size() if len(df) else pd.Series(dtype="int64")
+    t = pd.to_datetime(df["time"])
+    first = t.groupby(df["ts_code"]).min() if len(df) else pd.Series(dtype="datetime64[ns]")
+    tol = bms                                                     # 容差 1 根
+    for s in syms:
+        n = int(counts.get(s, 0))
+        kinds: dict[str, str] = out["kinds"]
+        if n <= 0:
+            kinds[s] = "EMPTY"
+        elif n >= int(nd["min_bars"]):
+            kinds[s] = "OK"
+            continue
+        else:
+            first_ms = int(pd.Timestamp(first[s]).value // 10 ** 6)
+            if first_ms <= need_start_ms + tol:
+                kinds[s] = "HOLE"                 # 跨度够、中间有洞 ⇒ 可补齐，**不跳过**
+            elif s in _exh:
+                kinds[s] = "RANGE_TOO_SHORT"      # 首根晚 **且** 源侧已证明没这段 ⇒ 可跳过
+            else:
+                # 首根晚但**没有源侧证据**（可能只是缓存被截断）⇒ 不跳过，照常判红。
+                # 这条线就是判据 ③ 的负例：把 2401 根的标的砍到 1200 根，不会因为"首根晚"被放过。
+                kinds[s] = "LATE_UNCONFIRMED"
+        out["short"].append(s)
+        if kinds[s] == "RANGE_TOO_SHORT":
+            out["skipped"].append(s)
+    return out
+
+
 def read_window(path: Any = None, *, state_dir: Any = None,
                 symbols: Sequence[str] | None = None, now_ms: int | None = None,
                 min_buckets: int | None = None, interval: str = "5m",
                 bar_ms: int | None = None, need: dict | None = None,
                 warmup_bars: int | None = None, bucket_4h: bool | None = None,
-                source: str | None = None) -> Any:
+                source: str | None = None,
+                skip: Sequence[str] | None = None) -> Any:
     """取出喂给 `targets_from_bars()` 的窗口；**覆盖不足 ⇒ `BarsCacheError`**（fail-closed）。
 
     * 只返回**已收盘** bar；
@@ -810,6 +962,12 @@ def read_window(path: Any = None, *, state_dir: Any = None,
     * `source` 给了 ⇒ 先断言缓存装的就是这个数据源的 bars（`check_source`），
       不同源/无标记 ⇒ **拒绝出窗**（换源后最危险的是"新数据盖旧数据"的混源窗口）。
     """
+    # 🔴 2026-12-07：`skip` = **物理上补不出来**的标的（`classify_short` 的 RANGE_TOO_SHORT）。
+    #    它们不进覆盖判据、也不进返回窗口 —— 但**不是**从缓存删行、更不是从 universe 删名字：
+    #    策略文件与 universe 一个字不动，只是这几只本轮不参与选股（读数里点名）。
+    _skip_set = {str(s) for s in (skip or ())}
+    if symbols is not None and _skip_set:
+        symbols = [str(s) for s in symbols if str(s) not in _skip_set]
     nd = _need_from(need, interval=interval, bar_ms=bar_ms, warmup_bars=warmup_bars,
                     bucket_4h=bucket_4h)
     if min_buckets is not None:
@@ -861,7 +1019,10 @@ def _rows_to_dicts(rows: Sequence[Sequence[Any]] | None) -> list[dict]:
         try:
             out.append({"t": int(r[0]), "o": float(r[1]), "h": float(r[2]), "l": float(r[3]),
                         "c": float(r[4]), "v": float(r[5]), "ct": int(r[6]),
-                        "amt": (float(r[7]) if len(r) > 7 else 0.0)})
+                        "amt": (float(r[7]) if len(r) > 7 else 0.0),
+                        # 主动买成交额（index 10 = `takerBuyQuote`）—— 与 `intraday.fetch_bars`
+                        # 同一口径；缺列给 NaN（0 会被误读成"全是主动卖"）。
+                        "tbq": (float(r[10]) if len(r) > 10 else float("nan"))})
         except (IndexError, TypeError, ValueError):
             continue
     return out
@@ -905,6 +1066,91 @@ def _missing_spans(have: tuple[int, int] | None, a: int, b: int,
     return [(x, y) for x, y in spans if x <= y]
 
 
+def seed_from_lake(symbols: Sequence[str], *, path: Any = None, state_dir: Any = None,
+                   interval: str = "4h", need: dict | None = None, days: int | None = None,
+                   now_ms: int | None = None, lake: str = "crypto",
+                   source: str = "live") -> dict:
+    """**lake → cache** 的历史补齐通道（2026-12-07，Stage 5）。
+
+    为什么需要它：有些标的的**交易所历史被重置过**（实测 `AIAUSDT`：交易所 4h 只从
+    2026-01-20 起 = 1925 根，而 lake 里从 2025-09-18 起 = 2666 根）——
+    对这类标的，`seed()`（走交易所 REST）**永远补不出来**，只能从自己的库里搬。
+
+    边界（🔴 只读 lake、只写 cache）：
+      * lake 侧 `lake_attach(..., ro=True)`，**不写 lake、不改事实层**；
+      * 只写 `<state>/magic_work/bars_cache_<interval>.parquet`，**不碰任何台账**；
+      * `source` 必须与生产 bars 源一致（缺省 `live` = 主网）—— 缓存按来源打标，
+        异源行会被 `merge()` 整份丢弃（2026-11-09 踩过：补了 72.96 万根仍判"没行情"）。
+
+    返回 `{rows, per_symbol, range, stats}`；一行都没有 ⇒ `rows=0`（调用方自己判红）。
+    """
+    import pandas as pd                                        # noqa: PLC0415
+    import pyarrow.parquet as pq                               # noqa: PLC0415
+
+    nd = _need_from(need, interval=interval, bar_ms=None, warmup_bars=None, bucket_4h=None)
+    bms = int(nd["bar_ms"])
+    iv = str(nd["interval"])
+    p = Path(path) if path else cache_path(state_dir, iv)
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    end_ms = last_closed_open_ms(now, bar_ms=bms)
+    keep_days = int(days) if days else int(math.ceil(int(nd["min_bars"]) * bms / MS_PER_DAY))
+    start_ms = int(end_ms) - (int(nd["min_bars"]) - 1) * bms
+    syms = [str(s).strip() for s in symbols if str(s).strip()]
+    out: dict[str, Any] = {"path": str(p), "interval": iv, "rows": 0, "symbols": len(syms),
+                           "lake": lake, "source": source,
+                           "range": [_iso(start_ms), _iso(end_ms)], "per_symbol": {}}
+    if not syms:
+        return out
+    _root = Path(__file__).resolve().parents[2]
+    if str(_root / "scripts" / "v2") not in sys.path:
+        sys.path.insert(0, str(_root / "scripts" / "v2"))
+    import duckdb                                              # noqa: PLC0415
+
+    from lakedb import lake_attach                             # noqa: PLC0415
+
+    con = duckdb.connect()
+    try:
+        lake_attach(con, lake, ro=True, use=False)
+        ph = ",".join("?" * len(syms))
+        # 🔴 缺省**按 lake 里该标的的全部历史补**（不是只补 400 天窗口）：
+        #    只补窗口会让"库里这段恰好缺 1~2 根"的标的永远差一点（实测 AIA 2398 < 2400），
+        #    而多补的部分由 `merge(keep_days=...)` 按实际跨度保留，不会污染窗口定义。
+        if days:
+            start_ms = int(end_ms) - (int(days) * bars_per_day(bms) - 1) * bms
+        else:
+            _mn = con.execute(
+                f"SELECT min(ts) FROM {lake}.kline WHERE freq = ? AND symbol IN ({ph})",
+                [iv, *syms]).fetchone()[0]
+            if _mn is None:
+                return out
+            start_ms = int(pd.Timestamp(_mn).value // 10 ** 6)
+        keep_days = int(days) if days else int(math.ceil(
+            (int(end_ms) - int(start_ms)) / MS_PER_DAY)) + 2
+        sql = (f"SELECT symbol AS ts_code, ts AS time, open, high, low, close, "
+               f"volume AS vol, quote_volume AS amount, "
+               f"taker_buy_quote_volume AS taker_buy_quote FROM {lake}.kline "
+               f"WHERE freq = ? AND symbol IN ({ph}) AND ts >= ? AND ts <= ? "
+               f"ORDER BY symbol, ts")
+        df = con.execute(sql, [iv, *syms,
+                               pd.Timestamp(start_ms, unit="ms").to_pydatetime(),
+                               pd.Timestamp(end_ms, unit="ms").to_pydatetime()]).df()
+    finally:
+        con.close()
+    if df is None or not len(df):
+        return out
+    out["range"] = [_iso(start_ms), _iso(end_ms)]
+    out["keep_days"] = int(keep_days)
+    df["time"] = pd.to_datetime(df["time"])
+    out["per_symbol"] = {str(k): int(v) for k, v in
+                         df.groupby("ts_code").size().items()}
+    out["rows"] = int(len(df))
+    merge(df, path=p, keep_days=keep_days, now_ms=now, need=nd, source=source)
+    out["stats"] = stats(p, now_ms=now, need=nd, symbols=syms)
+    if p.exists():                                             # 只读页脚，不读数据
+        out["cache_rows"] = int(pq.ParquetFile(str(p)).metadata.num_rows)
+    return out
+
+
 def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: Any = None,
          days: int = KEEP_DAYS, now_ms: int | None = None, interval: str = "5m",
          page_limit: int = PAGE_LIMIT_MAX, time_limit_s: float | None = DEFAULT_SEED_TIME_LIMIT_S,
@@ -938,7 +1184,10 @@ def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: An
                            "interval": iv, "need_bars": int(nd["min_bars"]),
                            "pages": 0, "bars": 0, "errors": {}, "partial": False,
                            "done": [], "range": [_iso(start_ms), _iso(end_ms)],
-                           "seconds": 0.0}
+                           "seconds": 0.0,
+                           # 🔴 2026-12-07：「源侧穷尽」= 有缺口但一页都没拉回来（交易所/库里没有
+                           #    那段）。只有这类标的才允许被"跳过"，见 `classify_short` 的 docstring。
+                           "exhausted": []}
     if not syms:
         out["stats"] = stats(p, state_dir=state_dir, now_ms=now, need=nd)
         return out
@@ -968,6 +1217,7 @@ def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: An
         if not spans:
             out["done"].append(sym)
             continue
+        _bars_before_sym = int(out["bars"])
         pages_used = 0
         try:
             for a, b in spans:
@@ -1019,6 +1269,10 @@ def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: An
             continue
         else:
             out["done"].append(sym)
+        if int(out["bars"]) == _bars_before_sym:
+            # 🔴 2026-12-07：「有缺口、但一页都没拉回来」⇒ 源侧真的没有这段
+            #    （上架太晚 / 合约历史被重置）。只有这种标的允许被跳过（见 classify_short）。
+            out["exhausted"].append(sym)
         if progress:
             print(f"  [seed] {i + 1}/{len(syms)} {sym} pages={pages_used} "
                   f"total_bars={out['bars']}", file=sys.stderr)

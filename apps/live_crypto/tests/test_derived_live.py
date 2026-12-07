@@ -122,12 +122,20 @@ def seg_a() -> None:
     print("\n== A 派生列解析（funding + 指标；未知列仍抛）==")
     f, m = M.derived_cols_of({"crypto_columns": ["funding_3d", "lsr_last", "oi_last"]})
     ok("A1 三类列都收", f == {"funding_3d": 3} and m == {"lsr_last": True, "oi_last": True}, (f, m))
-    for bad in ("qv_pct", "age_bars", "funding_last", "top_lsr_last"):
+    for bad in ("qv_pct", "age_bars", "funding_last"):
         try:
             M.derived_cols_of({"crypto_columns": [bad]})
             ok(f"A2 未知列 {bad} 必须抛", False, "no-raise")
         except M.FundingUnavailable:
             ok(f"A2 未知列 {bad} 必须抛", True)
+    # 🔴 2026-12-07：`top_lsr_last` / `qv20` / `taker_buy_ratio` 已实现（数据面补齐）
+    #    ⇒ 不再属于"未知列"。这条从「必须抛」改成「必须收下」——**收下也是判据**：
+    #    静默丢列与静默缺列是同一类失效（策略带着不存在的输入跑）。
+    _f2, _m2 = M.derived_cols_of(
+        {"crypto_columns": ["top_lsr_last", "qv20", "taker_buy_ratio"]})
+    ok("A2b 已实现的三列：声明即收（不抛、不静默丢）",
+       _f2 == {} and _m2 == {"top_lsr_last": True, "qv20": True, "taker_buy_ratio": True},
+       (_f2, _m2))
     try:
         M.funding_cols_of({"crypto_columns": ["lsr_last"]})
         ok("A3 funding_cols_of 收到指标列仍抛（不许返回半个答案）", False, "no-raise")
