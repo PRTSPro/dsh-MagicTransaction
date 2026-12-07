@@ -9,7 +9,21 @@ panel: DataFrame，index=MultiIndex(instrument,datetime)，共 @@NCOLS@@ 列（@
 @@COLS@@
 
 ## 🔴 硬约束（违反即判废）
-1. 禁横截面：不得跨 instrument 做 rank / zscore / mean / sort / 分组比较 / 截面去均值。因子必须逐 instrument 独立计算（`groupby(level='instrument')` 或按标的循环），每个标的的信号只由它自己的历史决定。
+1. **禁横截面**（🔴 评价前会做**源码静态检查**，命中即判废 → 不评价、不进 SOTA/库/判档）：
+   本赛道只做**单标的时序**，每个标的的信号只能由它自己的历史决定。**以下写法禁止**：
+   - `s.groupby(level=1).rank(...)` / `level=-1` / `level="datetime"` / 变量形式的同一层
+     —— 我们的 index 是 `(instrument, datetime)`，**level 1 / -1 / "datetime" = 同一时刻 ⇒ 跨标的**；
+     `groupby(<时刻层>)` 后面接 rank / transform / agg **全部**算违规（分组本身就是跨标的），
+     连 `transform("count")` 这种也算。
+   - `s.unstack("instrument").rank(axis=1)`、`pivot(...).rank(axis=1)`、以及这类宽表（行=时刻、列=标的）
+     上的 groupby —— 按行排序/分组 = 同一时刻跨标的。
+   - `groupby(level="datetime")` / `groupby(pd.Grouper(level="datetime"))` / `reset_index().groupby("datetime")`。
+   **合法替代（推荐）**：自身历史分位
+   `s.groupby(level="instrument").transform(lambda x: x.rolling(W, min_periods=W).rank(pct=True))`、
+   自身 z-score（同款 transform，用 `x.rolling(W).mean()/std()`）、`groupby(level="instrument").shift(k)`，
+   或直接用面板现成的 `$*_pct` 列（建表时已按滚动窗口算好）。
+   **为什么**：跨标的分位会把仓位集中到极少数标的（2026-12-07 实测：10 个仓位实际只用中位 **2** 个标的，
+   费用 8.77% vs 纯时序 1.42%），那是 regime 赌注，不是本赛道的 alpha。
 2. 禁前视：第 t 根 bar 只能用 t 及之前的数据。分位/标准化/秩必须 rolling 计算（如 `s.rolling(N,min_periods=N//2).rank(pct=True)`），**严禁**对全样本直接用 `rank(pct=True)` / `qcut` / 整体 zscore（会偷看未来，已证伪的陷阱）。
 3. 面板里 `$lsr_pct / $oi_pct / $taker_ls_pct / $fund_pct / $crowd_pct / $lsr_tp_cnt_pct / $lsr_tp_pos_pct` 等带 `_pct` 的列是建表时已按滚动窗口算好的分位，可直接当合法分位用；不要自己再对全样本重排。
 4. exposure 必须落在 [-1,1]；score 越大越优先进仓。空仓给 0。
@@ -22,6 +36,35 @@ panel: DataFrame，index=MultiIndex(instrument,datetime)，共 @@NCOLS@@ 列（@
 - 确实要新开题也可以，但要在 `HYPOTHESIS` 里写清**为什么不沿上轮改**。
 - 只有**停滞**（连续 3 轮没刷新 SOTA）或**重复**（sha 相同 / 逐标的信号相关 ≥0.90）时才必须换经济机制 ——
   那时评价器会在反馈里点名；没点名就默认是迭代。
+
+## 🎯 优先目标：**双正 且 毛腿合计 ≥ 费用**（优先，不是硬门）
+
+评价器会把 dev 段按**同池等权基准的自然日涨跌**切成上涨段/下跌段，给出你这个因子在两段的
+**零成本毛收益年化**（`TS_gross_up` / `TS_gross_dn`）、**毛腿合计**（`TS_gross_all`，全期零成本
+简单年化，分母 = 全部 dev bar），并给出**费用**（`TS_fee_drag` = 年换手 × 单边成本，每净值每年）。
+**两者同量纲（都是「每净值每年」），可以直接相减**：`余量 = TS_gross_all − TS_fee_drag`。
+
+| 类型 | 涨段 | 跌段 | 含义 |
+|:--|:--|:--|:--|
+| **双正且盖费** | > 0 | > 0 | ✅✅ **优先目标**：两段都赚 **且** `TS_gross_all ≥ TS_fee_drag`（余量 ≥ 0） |
+| **双正** | > 0 | > 0 | ⚠️ **必要不充分**：两段都赚，但费用可能照样吃光（实测有双正净年化仍为负） |
+| long-beta | > 0 | < 0 | ❌ 涨日赚、跌日亏 —— 这是**池子的镜像**，不是 alpha |
+| short-beta | < 0 | > 0 | ❌ 跌日赚、涨日亏 —— 同样是方向暴露 |
+| 双负 | < 0 | < 0 | ❌ 两段都亏 |
+
+**为什么优先双正**：dev 段同池等权 1× 只有 **−1.93%**、而 BTC **+112.5%**，池子本身「横盘偏跌」。
+在这种池子里，long-beta 因子看着毛收益为正，其实是**吃方向**；池子一转向就整段亏。
+**只有两段都为正，才说明赚的是选股/择时的 alpha，不是 beta。**
+（2026-12-06 实测 24 个因子：22 个 long-beta、1 个 short-beta、**只有 1 个勉强双正** ⇒ 这是当前最大瓶颈。）
+
+**为什么还要「盖得住费用」**：2026-12-07 那批里有 2 个双正因子（涨段/跌段都小正），
+但净年化分别是 **−0.139 / −0.608** —— 毛利太薄，费用一扣就没了。
+**双正是门票，「余量 ≥ 0」才是能交付的因子**；两者都要，缺一不可。
+
+**怎么做**：优先找**对方向不敏感**的结构（如波动率/流动性/拥挤度的**状态回归**），
+而不是「跟随趋势/动量」。若你的机制本质是趋势跟随，请在 `HYPOTHESIS` 里写明它**为什么在跌段也能赚**；
+同时**把换手压下来**（费用 = 年换手 × 单边成本，换手砍半费用就砍半）—— 但别靠「少交易」换余量，
+0 成交的因子会被判垫底。
 
 ## 评价方式（🔴 你**不能**自己跑评价，也没有工具/命令可用）
 - **评价器会跑，你只写代码**：写完就交，评价器会在 dev 段（2023-01-01~2025-06-30）用

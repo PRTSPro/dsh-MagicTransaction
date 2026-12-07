@@ -95,6 +95,16 @@ def write_factor(path: Path, body: str, mech: str = "m1") -> str:
 
 GOOD_BODY = "    return panel[\"$close\"].pct_change(3).fillna(0.0)\n"
 ZERO_BODY = "    return panel[\"$close\"] * 0.0\n"
+
+
+def _load_calc(path: Path):
+    """加载因子文件，返回它的 `calculate_factor`（W19 用；只读，不跑评价）。"""
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location("_w19f_" + path.stem, path)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.calculate_factor
+
 SLOW_BODY = "    import time\n    time.sleep(60)\n    return panel[\"$close\"] * 0.0\n"
 
 
@@ -724,8 +734,526 @@ def h_stall(out: Path, panel: pd.DataFrame, pf: Path) -> None:
         hasattr(TE.TsEvaluator, "is_improvement") and callable(TE.TsEvaluator.is_improvement))
     # 四门常量一字不动（本单不许碰）
     chk("W17-B3 四门常量未变（MAE/FEE/DD/PERM/LEV/MAX_HOLD）",
-        (T.MAE_GATE, T.FEE_CAP, T.DD_IMPROVE_GATE, T.PERM_GATE, T.LEV, T.MAX_HOLD)
+        (T.mae_gate(8760), T.FEE_CAP, T.DD_IMPROVE_GATE, T.PERM_GATE, T.LEV, T.MAX_HOLD)
         == (0.10, 0.30, 1.6, 90.0, 2.0, 10))
+
+
+def i_gross_segments(out: Path, panel: pd.DataFrame, pf: Path) -> None:
+    """W19：段毛腿指标（只报不判）+ 「双正」优先目标 + 类型判定。"""
+    # ① 白名单（落 rounds.jsonl）
+    chk("W19 白名单含 TS_gross_up / TS_gross_dn（进 rounds.jsonl）",
+        "TS_gross_up" in TE.TS_MET_KEYS and "TS_gross_dn" in TE.TS_MET_KEYS)
+    chk("W19 BETA_RULE 有写死文案（报告与反馈共用）",
+        "双正" in TE.BETA_RULE and "long-beta" in TE.BETA_RULE)
+
+    # ② 切段口径：上涨日与下跌日互斥、非空、覆盖全部有交易日
+    up, dn = T.seg_baseline_days(panel, "is_all")
+    chk("W19 切段：上涨日/下跌日互斥且都非空",
+        (not (up & dn)) and len(up) > 0 and len(dn) > 0,
+        f"up={len(up)} dn={len(dn)}")
+    # 缓存必须同源（同一 panel ⇒ 同一对象）
+    up2, dn2 = T.seg_baseline_days(panel, "is_all")
+    chk("W19 切段结果有缓存且一致（同 panel 二次调用同集合）",
+        up2 is up and dn2 is dn)
+
+    # ③ 段毛腿：合成面板上跑一个真因子，两段都应是有限数
+    f1 = out / "w19" / "factor_gx.py"
+    f1.parent.mkdir(parents=True, exist_ok=True)
+    write_factor(f1, GOOD_BODY, mech="段毛腿")
+    r_all = T.forward_ret(panel)
+    m = T._mask(r_all.index, T.SCORE_SEGMENTS[2][1], T.SCORE_SEGMENTS[2][2])
+    rr = r_all.loc[m]
+    ev, sv = T.split_factor(_load_calc(f1)(panel), panel.index)
+    E = pd.Series(ev, index=panel.index).unstack("instrument").sort_index()
+    S = pd.Series(sv, index=panel.index).unstack("instrument").sort_index()
+    S = S.reindex(index=E.index, columns=E.columns)
+    EC = T.cap_slots(E.to_numpy(dtype="float64"), S.to_numpy(dtype="float64"))
+    W = pd.DataFrame(EC / T.MAX_HOLD, index=E.index, columns=E.columns)
+    W = W.reindex(index=rr.index).fillna(0.0)
+    gu, gd = T.seg_gross_pair(W, rr, up, dn)
+    chk("W19 seg_gross_pair 返回两个有限数（不是 NaN/inf）",
+        np.isfinite(gu) and np.isfinite(gd), f"up={gu:.4f} dn={gd:.4f}")
+    chk("W19 段毛腿与「零成本」一致（不为 nan 且量级 < 100）",
+        abs(gu) < 100 and abs(gd) < 100)
+
+    # ④ 类型判定四档 + 缺读数
+    chk("W19 判定：双正", "双正" in TE.beta_label({"TS_gross_up": 0.1, "TS_gross_dn": 0.2}))
+    chk("W19 判定：long-beta",
+        "long-beta" in TE.beta_label({"TS_gross_up": 0.1, "TS_gross_dn": -0.2}))
+    chk("W19 判定：short-beta",
+        "short-beta" in TE.beta_label({"TS_gross_up": -0.1, "TS_gross_dn": 0.2}))
+    chk("W19 判定：双负", "双负" in TE.beta_label({"TS_gross_up": -0.1, "TS_gross_dn": -0.2}))
+    chk("W19 判定：缺读数给「未知」", "未知" in TE.beta_label({}))
+    chk("W19 判定：NaN 给「未知」",
+        "未知" in TE.beta_label({"TS_gross_up": float("nan"), "TS_gross_dn": 0.2}))
+
+    # ⑤ 模板 / 契约 含「双正」优先目标
+    fake = FakeLLM(n_tasks=1)
+    loop = mk_ts_loop(out / "w19loop", panel, pf, fake)
+    sc = TE.TsEvaluator().scenario_block(loop)
+    # 断言必须锁到**表格行**（`| **双正** |`），否则模板里「为什么优先双正」那句会让变异假绿
+    chk("W19 模板含「双正」优先目标 + 四类判定表",
+        "| **双正** |" in sc and "| long-beta |" in sc and "| short-beta |" in sc
+        and "| 双负 |" in sc and "池子" in sc)
+    chk("W19 契约含「双正」口径（写代码时也看得到）",
+        "双正" in TE.TsEvaluator().contract(loop))
+
+    # ⑥ 反馈里出现段毛腿读数 + 分类判定
+    hyp = R.Hypothesis(hypothesis="h", mechanism="段毛腿")
+    exp = R.Experiment(hypothesis=hyp, tasks=[R.Task(name="t", mechanism="段毛腿")],
+                       path=str(f1), ok=True, metric=-1000.0, code="",
+                       gates={"G1": False, "G3": False},
+                       metrics={"TS_score": -1000.0, "TS_ann": -0.3, "TS_net_ann": -0.2,
+                                "TS_fund_ann": 0.1, "TS_pass_seg": 0, "TS_expectancy": -0.001,
+                                "TS_trades": 10, "TS_mae_p95": 0.05, "TS_fee_drag": 0.5,
+                                "TS_dd_ratio": 0.96, "TS_blowups": 0.0,
+                                "TS_gross_up": 0.11, "TS_gross_dn": -0.22,
+                                "gates": {"G1": False, "G3": False}})
+    loop.ev.feedback(loop, hyp, [exp])
+    fb = fake.prompts[-1]
+    chk("W19 反馈含段毛腿读数（涨段/跌段数值）",
+        "段毛腿" in fb and "0.11" in fb and "-0.22" in fb)
+    chk("W19 反馈含分类判定（long-beta）", "long-beta" in fb)
+
+    # ⑦ 四门与 ts_gate 计数未被改动
+    chk("W19 四门常量未变（MAE/FEE/DD/PERM/LEV/MAX_HOLD）",
+        (T.mae_gate(8760), T.FEE_CAP, T.DD_IMPROVE_GATE, T.PERM_GATE, T.LEV, T.MAX_HOLD)
+        == (0.10, 0.30, 1.6, 90.0, 2.0, 10))
+    chk("W19 段毛腿不进过段判据（passed 的表达式里没有 TS_gross）",
+        "TS_gross" not in open(T.__file__, encoding="utf-8").read()
+        .split("passed = ")[1].split("ok_segs")[0])
+
+
+def j_sota_and_margin(out: Path, panel: pd.DataFrame, pf: Path) -> None:
+    """W20：SOTA 判定改用 `BEST_RULE` 键（不再看 `TS_score`）+ 「双正且盖费」目标 + 反馈余量行。"""
+    from evaluator import XsEvaluator
+
+    base = out / "w20"
+    base.mkdir(parents=True, exist_ok=True)
+
+    def mk(tag: str, net: float, *, dev_pass: bool = True, dup_of: str = "",
+           seg: int = 0, up=-0.1, dn=-0.2, gall=None, fee: float = 0.07):
+        p = base / f"factor_{tag}.py"
+        write_factor(p, GOOD_BODY, mech=tag)
+        g = {"G1": bool(dev_pass), "G3": bool(dev_pass), "dev_pass": bool(dev_pass)}
+        return R.Experiment(hypothesis=R.Hypothesis(hypothesis="h", mechanism=tag),
+                            tasks=[R.Task(name=tag, mechanism=tag)], path=str(p),
+                            ok=True, metric=-1000.0, code="", gates=g, dup_of=dup_of,
+                            metrics={"TS_score": -1000.0, "TS_ann": net - 0.02,
+                                     "TS_net_ann": net, "TS_fund_ann": 0.0,
+                                     "TS_pass_seg": seg, "TS_expectancy": 0.001,
+                                     "TS_trades": 100, "TS_mae_p95": 0.05,
+                                     "TS_fee_drag": fee, "TS_dd_ratio": 4.6,
+                                     "TS_blowups": 0.0,
+                                     "TS_gross_up": up, "TS_gross_dn": dn,
+                                     "TS_gross_all": net if gall is None else gall,
+                                     "gates": g})
+
+    # ① A1 核心：metric 全 −1000，但 BEST_RULE 键更优 ⇒ 必须刷新 SOTA
+    loop = mk_ts_loop(out / "w20", panel, pf, FakeLLM())
+    r4 = mk("r4_sota", 0.210)
+    loop.trace.sota = r4
+    loop.trace.sota_metric = -1000.0        # 旧口径下这就是「永远刷不了」的根因
+    r6 = mk("r6_better", 0.307)
+    fb = loop.ev.feedback(loop, r6.hypothesis, [r6])
+    chk("W20-A1 metric 全 −1000 但 BEST_RULE 键更优 ⇒ decision=True（旧实现必 False）",
+        fb.decision is True, str(fb.decision))
+    # 负例：同一构造用**旧表达式**会判 False ⇒ 证明断言有区分力（不是恒真）
+    old = bool(r6.gates.get("dev_pass")
+               and (loop.trace.sota_metric is None or r6.metric > loop.trace.sota_metric))
+    chk("W20-A1 负例：旧表达式（`metric` 比较）判 False，区分力成立", old is False)
+
+    r7 = mk("r7_worse", 0.150)
+    chk("W20-A1 键更差 ⇒ 不刷新 SOTA",
+        loop.ev.feedback(loop, r7.hypothesis, [r7]).decision is False)
+    r8 = mk("r8_same", 0.210)
+    chk("W20-A1 键相同 ⇒ 不刷新 SOTA（严格大于，不是 ≥）",
+        loop.ev.feedback(loop, r8.hypothesis, [r8]).decision is False)
+
+    # ② 过门 / 换皮 两条既有硬条件仍然管用
+    loop2 = mk_ts_loop(out / "w20b", panel, pf, FakeLLM())
+    nogate = mk("nogate", 9.90, dev_pass=False)
+    chk("W20-A1 未过 dev 门（哪怕键更优）不许设 SOTA",
+        loop2.ev.feedback(loop2, nogate.hypothesis, [nogate]).decision is False)
+    first = mk("first_pass", 0.05)
+    chk("W20-A1 无 SOTA 时第一个过门因子直接设 SOTA",
+        loop2.ev.feedback(loop2, first.hypothesis, [first]).decision is True)
+    loop2.trace.sota = first
+    dup = mk("dup_of_sota", 0.500, dup_of="first_pass")
+    chk("W20-A1 换皮因子（dup_of 非空）不许刷新 SOTA（★1 换皮闸的既有硬规则）",
+        loop2.ev.feedback(loop2, dup.hypothesis, [dup]).decision is False)
+    better2 = mk("better2", 0.400)
+    chk("W20-A1 换皮因子之外的真改进仍能刷新（不是一刀切拒绝）",
+        loop2.ev.feedback(loop2, better2.hypothesis, [better2]).decision is True)
+
+    # ③ A2：xs 路径逐字不变（decision 仍按 metric/合成口径；xs 评价器没有 best_key）
+    src = Path(R.__file__).read_text(encoding="utf-8")
+    chk("W20-A2 xs 的 decision 仍走 `metric`（源码含 `best > sota_m + 1e-12`）",
+        "best > sota_m + 1e-12" in src)
+    chk("W20-A2 xs evaluator 仍无 best_key/is_improvement ⇒ 本改动到不了 xs",
+        not hasattr(XsEvaluator, "best_key") and not hasattr(XsEvaluator, "is_improvement"))
+    tsrc = Path(TE.__file__).read_text(encoding="utf-8")
+    chk("W20-A2 ts 的 decision 已改用 `_best_key`（旧表达式 `best.metric > sota_m)` 不再出现）",
+        "_best_key(best.metrics" in tsrc and "best.metric > sota_m)" not in tsrc)
+
+    # ④ B1：模板 / 契约含「双正且盖费」目标（锁到表格行 + 口径字段）
+    sc = TE.TsEvaluator().scenario_block(loop)
+    chk("W20-B1 模板含「双正且盖费」表格行", "| **双正且盖费** |" in sc)
+    chk("W20-B1 模板写清余量口径（TS_gross_all − TS_fee_drag）",
+        "TS_gross_all" in sc and "TS_fee_drag" in sc and "余量" in sc)
+    ct = TE.TsEvaluator().contract(loop)
+    chk("W20-B1 契约含新目标（双正 + TS_gross_all ≥ TS_fee_drag）",
+        "双正" in ct and "TS_gross_all" in ct and "TS_fee_drag" in ct)
+
+    # ⑤ B2：反馈含「余量」行（两种结论都要出现）
+    fake = FakeLLM()
+    loop3 = mk_ts_loop(out / "w20c", panel, pf, fake)
+    ok_m = mk("margin_ok", 0.05, up=0.11, dn=0.05, gall=0.18, fee=0.12)
+    loop3.ev.feedback(loop3, ok_m.hypothesis, [ok_m])
+    fb_ok = fake.prompts[-1]
+    chk("W20-B2 反馈含余量行（毛腿合计/费用/余量 三个数）",
+        "余量" in fb_ok and "+0.1800" in fb_ok and "+0.1200" in fb_ok and "+0.0600" in fb_ok)
+    chk("W20-B2 反馈判定「双正且盖费」", "双正且盖费" in fb_ok)
+
+    bad_m = mk("margin_bad", -0.02, up=0.11, dn=0.05, gall=0.10, fee=0.12)
+    loop3.ev.feedback(loop3, bad_m.hypothesis, [bad_m])
+    fb_bad = fake.prompts[-1]
+    chk("W20-B2 双正但盖不住费用时判「双正但被费用吃光」",
+        "双正但被费用吃光" in fb_bad and "-0.0200" in fb_bad)
+
+    # ⑥ 判定函数四档 + 缺读数
+    chk("W20 余量判定：双正且盖费",
+        "双正且盖费" in TE.margin_label({"TS_gross_up": 0.1, "TS_gross_dn": 0.05,
+                                      "TS_gross_all": 0.18, "TS_fee_drag": 0.12}))
+    chk("W20 余量判定：双正但被费用吃光",
+        "被费用吃光" in TE.margin_label({"TS_gross_up": 0.1, "TS_gross_dn": 0.05,
+                                     "TS_gross_all": 0.10, "TS_fee_drag": 0.12}))
+    chk("W20 余量判定：单边（long-beta）",
+        "单边" in TE.margin_label({"TS_gross_up": 0.1, "TS_gross_dn": -0.2,
+                                "TS_gross_all": 0.18, "TS_fee_drag": 0.12}))
+    chk("W20 余量判定：双负",
+        "双负" in TE.margin_label({"TS_gross_up": -0.1, "TS_gross_dn": -0.2,
+                                "TS_gross_all": -0.3, "TS_fee_drag": 0.12}))
+    chk("W20 余量判定：缺 TS_gross_all ⇒ 未知（不拿 0 顶）",
+        "未知" in TE.margin_label({"TS_gross_up": 0.1, "TS_gross_dn": 0.05,
+                                "TS_fee_drag": 0.12}))
+    chk("W20 MARGIN_RULE 有写死文案（报告与模板共用）",
+        "TS_gross_all" in TE.MARGIN_RULE and "TS_fee_drag" in TE.MARGIN_RULE)
+
+    # ⑦ 白名单 / 四门 / 「只报不判」
+    chk("W20 白名单含 TS_gross_all（进 rounds.jsonl）", "TS_gross_all" in TE.TS_MET_KEYS)
+    chk("W20 四门常量未变（MAE/FEE/DD/PERM/LEV/MAX_HOLD）",
+        (T.mae_gate(8760), T.FEE_CAP, T.DD_IMPROVE_GATE, T.PERM_GATE, T.LEV, T.MAX_HOLD)
+        == (0.10, 0.30, 1.6, 90.0, 2.0, 10))
+    csrc = Path(T.__file__).read_text(encoding="utf-8")
+    chk("W20 毛腿合计不进过段判据（passed 的表达式里没有 TS_gross）",
+        "TS_gross" not in csrc.split("passed = ")[1].split("ok_segs")[0])
+    g, fee, margin = TE.gross_margin({"TS_gross_all": 0.18, "TS_fee_drag": 0.12})
+    chk("W20 gross_margin 口径 = all − fee（同量纲直减）",
+        abs(g - 0.18) < 1e-12 and abs(fee - 0.12) < 1e-12 and abs(margin - 0.06) < 1e-12)
+
+
+def k_freq_guard(out: Path, panel: pd.DataFrame, pf: Path) -> None:
+    """W21：频率自适应 —— `BARS_YEAR` 必须随**实际加载的面板**走（写错就年化放大 4 倍，静默烂掉）。"""
+    import os
+    import subprocess
+
+    T = __import__("ts_core_eval")
+    base = int(T.BARS_YEAR)
+
+    # ① 缺省导入值 = 8760（1h 口径；未设环境变量时）
+    r0 = subprocess.run([sys.executable, "-c",
+                         "import sys; sys.path[:0]=[r'%s', r'%s']; import ts_core_eval as T; "
+                         "print(T.BARS_YEAR)" % (str(APP), str(TS))],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        env={k: v for k, v in os.environ.items()
+                             if k != "ADATA_RESEARCH_BARS_YEAR"})
+    chk("W21 `BARS_YEAR` 缺省（无环境变量）= 8760 ⇒ 1h 口径不变",
+        (r0.stdout or "").strip().endswith("8760"), (r0.stdout or "").strip()[-20:])
+
+    # ② 环境变量能改（子进程验，避免污染本进程）
+    r = subprocess.run([sys.executable, "-c",
+                        "import sys; sys.path[:0]=[r'%s', r'%s']; import ts_core_eval as T; "
+                        "print(T.BARS_YEAR)" % (str(APP), str(TS))],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       env=dict(os.environ, ADATA_RESEARCH_BARS_YEAR="2190"))
+    chk("W21 环境变量 ADATA_RESEARCH_BARS_YEAR=2190 ⇒ 导入即 2190",
+        (r.stdout or "").strip().endswith("2190"), (r.stdout or "").strip()[-20:])
+
+    # ③ 自愈：4h 面板 ⇒ 2190，1h 面板 ⇒ 8760（以**实际面板**为准，不靠 import 顺序）
+    # ⚠️ 必须先把 T.BARS_YEAR 拨回 8760：否则 `rd_loop` import 期按缺省 4h 面板写的 2190
+    #    会让「4h 断言」在**没有自愈**的情况下也通过（W21 变异实测抓到的假绿）。
+    idx4 = pd.date_range("2025-01-01", periods=300, freq="4h")
+    p4 = pd.DataFrame({"$close": 1.0}, index=pd.MultiIndex.from_product(
+        [["AUSDT"], idx4], names=["instrument", "datetime"]))
+    try:
+        T.BARS_YEAR = 8760
+        got4 = TE.TsEvaluator._apply_bars_year(p4)
+        chk("W21 4h 面板 + BARS_YEAR=8760 ⇒ 自愈成 2190",
+            got4 == 2190 and int(T.BARS_YEAR) == 2190, str(got4))
+        got1 = TE.TsEvaluator._apply_bars_year(panel)
+        chk("W21 1h 面板（合成 6000 根）⇒ 自愈回 8760",
+            got1 == 8760 and int(T.BARS_YEAR) == 8760, str(got1))
+        chk("W21 时刻数 <100 的合成小面板 ⇒ 不动它（不拖死单测）",
+            TE.TsEvaluator._apply_bars_year(p4.iloc[:50]) == 8760)
+    finally:
+        T.BARS_YEAR = base
+
+    # ④ 持有期进白名单（换频率时读得出「持了多久」）
+    chk("W21 白名单含 TS_hold_med", "TS_hold_med" in TE.TS_MET_KEYS)
+
+
+def l_mae_tier(out: Path, panel: pd.DataFrame, pf: Path) -> None:
+    """W22：`MAE_GATE` 按频率分档（1h=0.10 / 4h=0.20）—— 单一定义处 + 环境变量可覆盖 + xs 不碰。"""
+    import os
+    import subprocess
+
+    T = __import__("ts_core_eval")
+    base = int(T.BARS_YEAR)
+    try:
+        # ① 1h 缺省必须仍是 0.10（历史逐位不变）
+        T.BARS_YEAR = 8760
+        chk("W22 1h（BARS_YEAR=8760）⇒ MAE 门 0.10", T.mae_gate() == 0.10, str(T.mae_gate()))
+        chk("W22 已无模块级 `MAE_GATE` 常量（分档只有一处定义，不随 import 顺序漂移）",
+            not hasattr(T, "MAE_GATE"))
+        # ② 4h 用 0.20
+        T.BARS_YEAR = 2190
+        chk("W22 4h（BARS_YEAR=2190）⇒ MAE 门 0.20", T.mae_gate() == 0.20, str(T.mae_gate()))
+        # ③ 表外频率回落 0.10（日频/未知不许意外放宽）
+        chk("W22 日频 365 / 未知 1234 ⇒ 回落 0.10",
+            T.mae_gate(365) == 0.10 and T.mae_gate(1234) == 0.10)
+    finally:
+        T.BARS_YEAR = base
+
+    # ④ 环境变量可覆盖（子进程验，避免污染本进程）
+    r = subprocess.run([sys.executable, "-c",
+                        "import sys; sys.path[:0]=[r'%s', r'%s']; import ts_core_eval as T; "
+                        "print(T.mae_gate(), T.mae_gate(2190))" % (str(APP), str(TS))],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       env=dict(os.environ, ADATA_TS_MAE_GATE="0.15"))
+    chk("W22 ADATA_TS_MAE_GATE=0.15 ⇒ 覆盖两档都是 0.15",
+        (r.stdout or "").strip() == "0.15 0.15", (r.stdout or "").strip()[-30:])
+
+    # ⑤ 分档只有一处定义：三个消费点都不许再读常量、不许写死数值
+    core = Path(T.__file__).read_text(encoding="utf-8")
+    chk("W22 分档表只有一处定义", core.count("MAE_GATE_BY_FREQ = {") == 1
+        and core.count('"1h": 0.10, "4h": 0.20') == 1)
+    for name, path in (("ts_evaluator", Path(TE.__file__)),
+                       ("ts_gate", TS / "ts_gate.py"),
+                       ("rd_loop", Path(R.__file__))):
+        src = path.read_text(encoding="utf-8")
+        chk(f"W22 {name} 不再直接读 `MAE_GATE` 常量（一律 mae_gate()）",
+            "MAE_GATE" not in src.replace("MAE_GATE_BY_FREQ", "").replace("mae_gate", "")
+            or ".MAE_GATE" not in src)
+    chk("W22 rd_loop 里 mae_gate() 只出现在两处口径自述（xs 分支不碰）",
+        Path(R.__file__).read_text(encoding="utf-8").count("mae_gate()") == 2)
+    chk("W22 白名单含 TS_mae_gate（回看时知道当时用哪档）", "TS_mae_gate" in TE.TS_MET_KEYS)
+
+
+def m_cs_guard(out: Path, panel: pd.DataFrame, pf: Path) -> None:
+    """W24：禁横截面静态检查（命中判废 / 不误伤 / 模板契约反馈 / 账上有痕）。
+
+    判据对应任务书 A1/A2/A3/B1/B2：
+      · A1 五条**真实** W22 违规写法（逐字取自 run 目录）全部命中；run 目录还在时做 24 文件全扫
+        （应正好 5 个、漏报 0、误报 0）。
+      · A2 三条**含 rank 但只对自身历史**的合法写法全部不命中。
+      · A3 违规因子 `ok=False`、`metrics` 为空 ⇒ 进不了 `ok_exps` / SOTA / 判档；干净因子不受影响。
+      · B1 模板 / 契约 / plan 段都含具体禁止清单 + 合法替代。
+      · B2 反馈点名违规因子 + 行号 + 改法。
+    """
+    import ts_cs_guard as CG
+
+    names = ("instrument", "datetime")
+    base = out / "w24"
+    base.mkdir(parents=True, exist_ok=True)
+
+    # ── A1：五条真实违规写法（与 W22 run 目录里那 5 个文件的写法逐字一致） ──────────
+    w22_bad = {
+        "r1_h1_fundcrowdequalrev":
+            'def _cs_rank01(x):\n'
+            '    r = x.groupby(level=-1, sort=False).rank(method="average", ascending=True, pct=False)\n'
+            '    n = x.groupby(level=-1, sort=False).transform("count")\n'
+            '    return (r - 1.0) / (n - 1.0)\n',
+        "r1_h3_fundcrowdquantileshiftre":
+            'def _rank_cs(s, datetime_level):\n'
+            '    grouped = s.groupby(level=datetime_level, sort=False)\n'
+            '    r = grouped.rank(method="average", ascending=True)\n'
+            '    return r\n\n'
+            'def calculate_factor(panel):\n'
+            '    dt_level = _get_index_level(panel.index, "datetime", 1)\n'
+            '    raw = -panel["$fund_pct"]\n'
+            '    return _rank_cs(raw, dt_level)\n',
+        "r7_h1_pos6rangecenterreversal":
+            'def _rank_cs(s):\n'
+            '    return s.groupby(level=1, sort=False).rank(pct=True, method="average")\n',
+        "r7_h2_pos6tailoccupancyfade":
+            'def calculate_factor(panel):\n'
+            '    low_eff = panel["$pos6"].clip(lower=0.0)\n'
+            '    low_rank = low_eff.groupby(level=1, sort=False).rank(\n'
+            '        pct=True, method="average", na_option="keep"\n'
+            '    )\n'
+            '    return -low_rank\n',
+        "r7_h3_pos6extrememeanreturn":
+            'def _level(index, name, pos):\n'
+            '    return index.names.index(name) if name in index.names else pos\n\n'
+            'def _cs_pct_rank(s, dt_level):\n'
+            '    return s.groupby(level=dt_level).rank(method="average", pct=True)\n\n'
+            'def calculate_factor(panel):\n'
+            '    dt_level = _level(panel.index, "datetime", 1)\n'
+            '    up = panel["$pos6"]\n'
+            '    return _cs_pct_rank(up, dt_level)\n',
+    }
+    missed = [k for k, src in w22_bad.items() if CG.check_source(src, names).clean]
+    chk("W24-A1 W22 的 5 条真实跨截面写法全部命中（漏报 0）", not missed, f"漏={missed}")
+    kinds = {k: [v.kind for v in CG.check_source(s, names).violations] for k, s in w22_bad.items()}
+    chk("W24-A1 五条都判成 groupby_time（按时刻分组=跨标的）",
+        all(v and set(v) == {"groupby_time"} for v in kinds.values()), str(kinds)[:160])
+
+    # W22 run 目录还在 ⇒ 24 文件全扫（应正好那 5 个：漏报 0、误报 0）
+    run22 = HERE.parents[2] / "工作区" / "研究工场_时序栈" / "runs" / "rd-ts-20261207-190101"
+    files22 = sorted(run22.glob("factor_*.py")) if run22.is_dir() else []
+    if files22:
+        hit = {p.name for p in files22 if not CG.check_file(p, names).clean}
+        want = {"factor_r1_h1_fundcrowdequalrev.py", "factor_r1_h3_fundcrowdquantileshiftre.py",
+                "factor_r7_h1_pos6rangecenterreversal.py", "factor_r7_h2_pos6tailoccupancyfade.py",
+                "factor_r7_h3_pos6extrememeanreturn.py"}
+        chk(f"W24-A1 W22 run 全扫 {len(files22)} 个文件：命中集合 = 已知 5 个（漏报0/误报0）",
+            hit == want, f"多={sorted(hit - want)} 少={sorted(want - hit)}")
+    else:
+        print(f"  SKIP  W24-A1 W22 run 目录不在（{run22}）—— 24 文件全扫只在报告里给证据")
+
+    # ── A2：合法写法（含 rank，但只对自身历史）不能误伤 ──────────────────────────
+    legal = {
+        "自身历史分位（groupby instrument + rolling.rank）":
+            'def calculate_factor(panel):\n'
+            '    s = panel["$pos6"]\n'
+            '    q = s.groupby(level=0).transform(\n'
+            '        lambda x: x.rolling(168, min_periods=168).rank(pct=True))\n'
+            '    return (q - 0.5) * 2\n',
+        "rolling.apply 里对单标的窗口排序（pd.Series(window).rank）":
+            'import pandas as pd\n\n'
+            'def _last_pct(w):\n'
+            '    return float(pd.Series(w).rank(pct=True).iloc[-1])\n\n'
+            'def calculate_factor(panel):\n'
+            '    return panel["$pos6"].groupby(level=0).transform(\n'
+            '        lambda s: s.rolling(24, min_periods=24).apply(_last_pct, raw=True))\n',
+        "groupby('instrument').shift + 自身历史分位（$*_pct 列）":
+            'def calculate_factor(panel):\n'
+            '    f = panel["$fund_pct"]\n'
+            '    lag = f.groupby(level="instrument").shift(1)\n'
+            '    own = f.groupby(level="instrument").transform(\n'
+            '        lambda x: x.rolling(24, min_periods=24).rank(pct=True))\n'
+            '    return (own - 0.5) + 0.001 * (f - lag)\n',
+    }
+    fp_hits = {k: CG.check_source(s, names).violations for k, s in legal.items()}
+    chk("W24-A2 三条合法写法（含 rank）零误报",
+        all(not v for v in fp_hits.values()),
+        str({k: [(x.lineno, x.kind) for x in v] for k, v in fp_hits.items()})[:200])
+
+    # A2b：轴/宽表那几类也得真的抓到（否则「按行排序」是空话）
+    extra_bad = {
+        's.unstack("instrument").rank(axis=1)':
+            'def calculate_factor(panel):\n'
+            '    return panel["$pos6"].unstack("instrument").rank(axis=1).stack()\n',
+        'groupby(level="datetime")':
+            'def calculate_factor(panel):\n'
+            '    return panel["$pos6"].groupby(level="datetime").rank(pct=True)\n',
+        'groupby(pd.Grouper(level="datetime"))':
+            'import pandas as pd\n\n'
+            'def calculate_factor(panel):\n'
+            '    return panel["$pos6"].groupby(pd.Grouper(level="datetime")).rank(pct=True)\n',
+        '宽表（行=时刻）上再 groupby':
+            'def calculate_factor(panel):\n'
+            '    w = panel["$pos6"].unstack("instrument")\n'
+            '    return w.groupby(level=0).mean().stack()\n',
+        '层列表 groupby(level=[1])':
+            'def calculate_factor(panel):\n'
+            '    return panel["$pos6"].groupby(level=[1]).rank(pct=True)\n',
+    }
+    miss2 = {k: CG.check_source(s, names).violations for k, s in extra_bad.items()}
+    chk("W24-A2 轴/宽表/Grouper 四类违规也都抓到",
+        all(bool(v) for v in miss2.values()),
+        str({k: [(x.lineno, x.kind) for x in v] for k, v in miss2.items()})[:200])
+    # 注释里出现 `groupby(level=1).rank` 不算（AST 只看调用 ⇒ 不把文档当代码）
+    cmt = ('# 注意：不要写 s.groupby(level=1).rank(pct=True)\n'
+           'def calculate_factor(panel):\n'
+           '    return panel["$close"].groupby(level=0).pct_change(3).fillna(0.0)\n')
+    chk("W24-A2 注释/字符串里的 rank 不误判（AST 只看调用）",
+        CG.check_source(cmt, names).clean)
+
+    # ── A3：违规因子被判废 ⇒ 不进 ok_exps / SOTA / 判档 ─────────────────────────
+    fake = FakeLLM(n_tasks=1)
+    loop = mk_ts_loop(base, panel, pf, fake)
+    ev = loop.ev
+    bad_path = base / "factor_ts_cs_bad.py"
+    bad_src = ('# -*- coding: utf-8 -*-\nMECHANISM = "cs_bad"\nHYPOTHESIS = "cs"\n'
+               'import pandas as pd\n\n'
+               'def _rank_cs(s):\n'
+               '    return s.groupby(level=1, sort=False).rank(pct=True)\n\n'
+               'def calculate_factor(panel):\n'
+               '    return 2.0 * _rank_cs(panel["$pos6"]) - 1.0\n')
+    bad_path.write_text(bad_src, encoding="utf-8")
+    hyp = R.Hypothesis(hypothesis="h", mechanism="cs_bad", parent="new")
+    task = R.Task(name="cs_bad", mechanism="cs_bad")
+    exp_bad = ev.run(loop, hyp, task, bad_src, 1, bad_path)
+    chk("W24-A3 违规因子：ok=False 且没有 metrics（进不了 ok_exps/判档）",
+        exp_bad.ok is False and not exp_bad.metrics and bool(exp_bad.cs_violations),
+        f"ok={exp_bad.ok} cs={len(exp_bad.cs_violations)} metrics={list(exp_bad.metrics)}")
+
+    good_path = base / "factor_ts_cs_good.py"
+    good_src = ('# -*- coding: utf-8 -*-\nMECHANISM = "ts_good"\nHYPOTHESIS = "ts"\n'
+                'import pandas as pd\n\n'
+                'def calculate_factor(panel):\n'
+                '    s = panel["$close"]\n'
+                '    q = s.groupby(level=0).transform(\n'
+                '        lambda x: x.rolling(24, min_periods=24).rank(pct=True))\n'
+                '    return (q - 0.5) * 2.0\n')
+    good_path.write_text(good_src, encoding="utf-8")
+    exp_good = ev.run(loop, R.Hypothesis(hypothesis="h", mechanism="ts_good", parent="new"),
+                      R.Task(name="ts_good", mechanism="ts_good"), good_src, 2, good_path)
+    chk("W24-A3 干净因子照常评价（检查不是一刀切）",
+        exp_good.ok is True and bool(exp_good.metrics) and not exp_good.cs_violations,
+        f"ok={exp_good.ok} err={exp_good.err[:80]}")
+    fb = ev.feedback(loop, hyp, [exp_bad])
+    chk("W24-A3 只有违规因子时 decision=False（且 trace 没有 SOTA）",
+        fb.decision is False and loop.trace.sota is None)
+    rec_bad = loop._factor_rec(exp_bad)
+    rec_good = loop._factor_rec(exp_good)
+    chk("W24-A3 账上：违规因子有 cs_violation、干净因子没有（老账键集不变）",
+        bool(rec_bad.get("cs_violation")) and "cs_violation" not in rec_good)
+
+    # code() 自愈：同一份违规代码重试 CODE_TRIES 次全被拦，错误文本里带改法
+    fake2 = FakeLLM(n_tasks=1, code_body=(
+        '    s = panel["$pos6"]\n'
+        '    return 2.0 * s.groupby(level=1).rank(pct=True) - 1.0\n'))
+    loop2 = mk_ts_loop(base / "retry", panel, pf, fake2)
+    h2 = loop2.propose(); t2 = loop2.plan(h2)[0]
+    code2, err2, path2 = loop2.code(h2, t2, 1)
+    chk("W24-A3 code() 三次自愈都被静态检查拦下（不是跑起来才判）",
+        fake2.n_code == 3 and code2 == "" and "CS_VIOLATION" in err2 and "改法" in err2,
+        f"n_code={fake2.n_code} err={err2[:60]!r}")
+
+    # ── B1：模板 / 契约 / plan 段都写清「具体禁止清单 + 合法替代」 ────────────────
+    sc = TE.TsEvaluator().scenario_block(loop)
+    ct = ev.contract(loop)
+    pl = ev.rules_block(loop)
+    keys = ("groupby(level=1)", 'unstack("instrument").rank(axis=1)', "$*_pct",
+            "rolling(W, min_periods=W).rank(pct=True)", "regime")
+    for nm, txt in (("模板", sc), ("契约", ct), ("plan 段", pl)):
+        chk(f"W24-B1 {nm}含具体禁止清单 + 合法替代（{len(keys)} 个关键词）",
+            all(k in txt for k in keys), str([k for k in keys if k not in txt]))
+    chk("W24-B1 模板两版口径一致（NOTOOLS 与 TOOLS 的禁横截面段逐字相同）",
+        ("groupby(level=1)" in sc)
+        and ("groupby(level=1)" in TE.TsEvaluator(tools=True).scenario_block(loop)))
+
+    # ── B2：反馈点名 + 行号 + 改法 ─────────────────────────────────────────────
+    ev.feedback(loop, hyp, [exp_bad])
+    last = loop.asks[-1] if getattr(loop, "asks", None) else fake.prompts[-1]
+    _ln = exp_bad.cs_violations[0].get("line") if exp_bad.cs_violations else None
+    chk("W24-B2 反馈点名违规因子 + 行号 + 改法",
+        "横截面违规" in last and "cs_bad" in last and "改法" in last
+        and f"第 {_ln} 行" in last,
+        last[last.find("横截面违规"):][:120] if "横截面违规" in last else "—")
 
 
 def main() -> int:
@@ -747,7 +1275,12 @@ def main() -> int:
                    lambda o: f_gate_mixed(o, panel, pf),
                    lambda o: g_feedback_iteration(o, panel, pf),
                    lambda o: g_best_and_history(o, panel, pf),
-                   lambda o: h_stall(o, panel, pf)):
+                   lambda o: h_stall(o, panel, pf),
+                   lambda o: i_gross_segments(o, panel, pf),
+                   lambda o: j_sota_and_margin(o, panel, pf),
+                   lambda o: k_freq_guard(o, panel, pf),
+                   lambda o: l_mae_tier(o, panel, pf),
+                   lambda o: m_cs_guard(o, panel, pf)):
             fn(root)
     print()
     if FAILS:

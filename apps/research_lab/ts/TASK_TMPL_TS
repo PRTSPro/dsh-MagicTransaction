@@ -9,7 +9,21 @@ panel: DataFrame，index=MultiIndex(instrument,datetime)，共 @@NCOLS@@ 列（@
 @@COLS@@
 
 ## 🔴 硬约束（违反即判废）
-1. 禁横截面：不得跨 instrument 做 rank / zscore / mean / sort / 分组比较 / 截面去均值。因子必须逐 instrument 独立计算（`groupby(level='instrument')` 或按标的循环），每个标的的信号只由它自己的历史决定。
+1. **禁横截面**（🔴 评价前会做**源码静态检查**，命中即判废 → 不评价、不进 SOTA/库/判档）：
+   本赛道只做**单标的时序**，每个标的的信号只能由它自己的历史决定。**以下写法禁止**：
+   - `s.groupby(level=1).rank(...)` / `level=-1` / `level="datetime"` / 变量形式的同一层
+     —— 我们的 index 是 `(instrument, datetime)`，**level 1 / -1 / "datetime" = 同一时刻 ⇒ 跨标的**；
+     `groupby(<时刻层>)` 后面接 rank / transform / agg **全部**算违规（分组本身就是跨标的），
+     连 `transform("count")` 这种也算。
+   - `s.unstack("instrument").rank(axis=1)`、`pivot(...).rank(axis=1)`、以及这类宽表（行=时刻、列=标的）
+     上的 groupby —— 按行排序/分组 = 同一时刻跨标的。
+   - `groupby(level="datetime")` / `groupby(pd.Grouper(level="datetime"))` / `reset_index().groupby("datetime")`。
+   **合法替代（推荐）**：自身历史分位
+   `s.groupby(level="instrument").transform(lambda x: x.rolling(W, min_periods=W).rank(pct=True))`、
+   自身 z-score（同款 transform，用 `x.rolling(W).mean()/std()`）、`groupby(level="instrument").shift(k)`，
+   或直接用面板现成的 `$*_pct` 列（建表时已按滚动窗口算好）。
+   **为什么**：跨标的分位会把仓位集中到极少数标的（2026-12-07 实测：10 个仓位实际只用中位 **2** 个标的，
+   费用 8.77% vs 纯时序 1.42%），那是 regime 赌注，不是本赛道的 alpha。
 2. 禁前视：第 t 根 bar 只能用 t 及之前的数据。分位/标准化/秩必须 rolling 计算（如 `s.rolling(N,min_periods=N//2).rank(pct=True)`），**严禁**对全样本直接用 `rank(pct=True)` / `qcut` / 整体 zscore（会偷看未来，已证伪的陷阱）。
 3. 面板里 `$lsr_pct / $oi_pct / $taker_ls_pct / $fund_pct / $crowd_pct / $lsr_tp_cnt_pct / $lsr_tp_pos_pct` 等带 `_pct` 的列是建表时已按滚动窗口算好的分位，可直接当合法分位用；不要自己再对全样本重排。
 4. exposure 必须落在 [-1,1]；score 越大越优先进仓。空仓给 0。

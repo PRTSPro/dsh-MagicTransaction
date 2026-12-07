@@ -102,12 +102,12 @@ def judge(met: dict) -> dict:
           and float(met["TS_blowups"]) == 0)
     segs = [seg for seg, _, _ in T.HOLDOUT_SEGMENTS]
     g2 = all(int(met[f"{s}_bars"]) >= 200 for s in segs)
-    health = (float(met["TS_mae_p95"]) <= T.MAE_GATE
+    health = (float(met["TS_mae_p95"]) <= T.mae_gate()
               and float(met["TS_fee_drag"]) <= T.FEE_CAP
               and float(met["TS_dd_ratio"]) >= T.DD_IMPROVE_GATE)
     for s in segs:
         if int(met[f"{s}_bars"]) >= 200:  # 有样本段才判健康，无样本由 G2 管
-            health = health and (float(met[f"{s}_mae_p95"]) <= T.MAE_GATE
+            health = health and (float(met[f"{s}_mae_p95"]) <= T.mae_gate()
                                  and float(met[f"{s}_fee"]) <= T.FEE_CAP
                                  and float(met[f"{s}_dd_ratio"]) >= T.DD_IMPROVE_GATE)
     g3 = bool(health)

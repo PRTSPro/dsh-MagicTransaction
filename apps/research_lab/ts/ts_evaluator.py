@@ -46,6 +46,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 
 import ts_core_eval as T  # noqa: E402
+import ts_cs_guard as CS  # noqa: E402  W24：禁横截面静态检查
 import ts_gate as G  # noqa: E402
 try:
     from evaluator import Evaluator  # noqa: E402
@@ -72,9 +73,18 @@ TS_MET_KEYS = (
     "TS_mae_p95", "TS_fee_drag", "TS_blowups", "TS_expo_mean",
     "TS_mdd", "TS_shp", "TS_turnover", "TS_win_rate", "TS_pl",
     "TS_qualified", "TS_fail_segs", "TS_holdout_pass", "TS_nhold_mean",
+    # W21：持有期（中位，**bar 数**）此前没进白名单 ⇒ 历史 run 读不出「持了多久」，
+    # 换频率时没法回答「MAX_HOLD=10 根 = 多少小时才合理」。补进白名单（只报不判）。
+    "TS_hold_med",
+    # W22：本次评价用的 MAE95 门（1h=0.10 / 4h=0.20）—— 落账，回看时不用猜当时用的哪档
+    "TS_mae_gate",
     # W15（C）：`TS_min_perm`（三段里最差的置换分位）漏了 ⇒ W14 只能算「过段 6 条件」里的 5 条，
     # `perm_pct>=90` 一项目瞪眼。补进白名单后 `rounds.jsonl` 可完整复算过段判据。
     "TS_min_perm",
+    # W19：「双正」目标的两个读数（只报不判 —— 不进四门、不改 ts_gate 计数）
+    "TS_gross_up", "TS_gross_dn", "TS_gross_note",
+    # W20：毛腿合计（全期零成本简单年化）—— 与 `TS_fee_drag` 同量纲，判「盖不盖得住费用」
+    "TS_gross_all",
 )
 
 #: W15（F2）：**best 选取规则**（`TS_score` 不再参与排序）。
@@ -111,6 +121,101 @@ def _best_key(m: dict, ok: bool) -> tuple:
 def pick_best_exps(exps: list) -> object:
     """按 `BEST_RULE` 选本轮最好的 `Experiment`（空列表会抛 `ValueError`，调用方先判空）。"""
     return max(exps, key=lambda e: _best_key(getattr(e, "metrics", {}) or {}, getattr(e, "ok", False)))
+
+
+#: W19：段毛腿 → 类型判定的口径（写死，反馈与报告共用）。
+BETA_RULE = ("双正 = 涨段>0 且 跌段>0；long-beta = 涨>0>跌（池子镜像）；"
+             "short-beta = 涨<0<跌（反向暴露）；双负 = 两段都<0")
+
+
+def beta_label(m: dict) -> str:
+    """按 `TS_gross_up` / `TS_gross_dn` 判类型。**只报不判** —— 不进四门、不改 `ts_gate` 计数。"""
+    u, d = (m or {}).get("TS_gross_up"), (m or {}).get("TS_gross_dn")
+    if u is None or d is None:
+        return "未知（缺段毛腿读数）"
+    try:
+        u, d = float(u), float(d)
+    except (TypeError, ValueError):
+        return "未知（段毛腿非数值）"
+    if u != u or d != d:                       # NaN
+        return "未知（段毛腿为 NaN）"
+    if u > 0 and d > 0:
+        return "双正 ✅（两段都赚）"
+    if u > 0 > d:
+        return "long-beta（涨赚跌亏 = 池子镜像）"
+    if u < 0 < d:
+        return "short-beta（跌赚涨亏 = 反向暴露）"
+    return "双负（两段都亏）"
+
+
+#: W20：`TS_gross_all` 与 `TS_fee_drag` 的可比口径（写死，模板/契约/反馈/报告共用）。
+MARGIN_RULE = ("余量 = 毛腿合计 TS_gross_all（全期零成本毛收益简单年化，分母=全部 dev bar）"
+               " − 费用 TS_fee_drag（年换手×单边成本，每净值每年）；两者同为「每净值每年」的简单比例，"
+               "可直减。判据：双正 且 余量 ≥ 0 ⇒ 「双正且盖费」；双正但余量 < 0 ⇒ 「双正但被费用吃光」")
+
+
+def gross_margin(m: dict) -> tuple[float | None, float | None, float | None]:
+    """返回 `(毛腿合计, 费用, 余量)`；缺键/非数值/NaN 一律 `None`（不猜、不用 0 顶）。"""
+    m = m or {}
+    out: list[float | None] = []
+    for k in ("TS_gross_all", "TS_fee_drag"):
+        v = m.get(k)
+        try:
+            v = float(v) if v is not None else None
+        except (TypeError, ValueError):
+            v = None
+        if v is not None and (v != v or v in (float("inf"), float("-inf"))):
+            v = None
+        out.append(v)
+    g, fee = out
+    return g, fee, (g - fee if (g is not None and fee is not None) else None)
+
+
+def margin_label(m: dict) -> str:
+    """W20：「双正 **且** 毛腿合计 ≥ 费用」的判定文案。**只报不判**（不是闸、不进 `ts_gate`）。
+
+    口径见 `MARGIN_RULE`：`余量 = TS_gross_all − TS_fee_drag`（两者同量纲，可直接减）。
+    四档：`双正且盖费 ✅` / `双正但被费用吃光` / `单边（…）` / `双负（…）`；缺读数给「未知」。
+    """
+    g, fee, margin = gross_margin(m)
+    kind = beta_label(m)
+    if kind.startswith("未知"):
+        return f"未知（{kind}）"
+    if margin is None:
+        return f"{kind}｜余量未知（缺 TS_gross_all 或 TS_fee_drag）"
+    if "双正" in kind:
+        return ("双正且盖费 ✅（毛腿合计 ≥ 费用）" if margin >= 0
+                else "双正但被费用吃光 ❌（毛腿合计 < 费用）")
+    if "long-beta" in kind or "short-beta" in kind:
+        return f"单边 —— {kind}（余量 {margin:+.4f}，方向一翻就整段亏）"
+    return f"双负 —— {kind}（余量 {margin:+.4f}）"
+
+
+def margin_text(m: dict) -> str:
+    """反馈里「毛腿 vs 费用」这一行的正文（含余量与四档判定；缺读数照实写「缺」）。"""
+    g, fee, margin = gross_margin(m)
+
+    def _f(v: float | None) -> str:
+        return "缺" if v is None else f"{v:+.4f}"
+
+    return (f"毛腿合计={_f(g)} · 费用={_f(fee)} · **余量={_f(margin)}**"
+            f" ⇒ **{margin_label(m)}**")
+
+
+#: W24：「禁横截面」的**具体禁止清单 + 合法替代 + 为什么**（模板 `TASK_TMPL_TS*` 与 `contract()` 共用一套口径；
+#: 静态检查器 `ts_cs_guard.py` 按同一口径判废 —— 改这段必须同步那边和模板，测试 W24-B1 钉住关键词）。
+CS_RULES = (
+    "**禁横截面（评价前做源码静态检查；命中的因子不评价、不进 SOTA/因子库/判档）**："
+    "面板 index=(instrument, datetime) ⇒ `groupby(level=1)` / `level=-1` / `level=\"datetime\"` 都是"
+    "「同一时刻跨标的」，其后接 rank / transform / agg **全部**判废（`groupby(<时刻层>)` 本身即违规）；"
+    "`unstack(\"instrument\").rank(axis=1)` / `pivot(...).rank(axis=1)` 以及这类宽表"
+    "（行=时刻、列=标的）上的 groupby 同样判废。"
+    "合法替代：`groupby(level=\"instrument\")`（或 `level=0`）内做 rolling —— "
+    "自身历史分位 `x.rolling(W, min_periods=W).rank(pct=True)`、自身 z-score、`shift(k)`，"
+    "或直接用面板现成的 `$*_pct` 列（建表时已按滚动窗口算好）。"
+    "**为什么**：跨标的分位会把仓位集中到极少数标的（W23 实测：10 个仓位实际只用中位 **2** 个标的，"
+    "费用 8.77% vs 纯时序 1.42%），那是 regime 赌注，不是本赛道的 alpha。")
+
 
 
 def _load_factor(path: Path):
@@ -166,6 +271,10 @@ class TsEvaluator(Evaluator):
         self._probe_cache: dict[tuple, tuple] = {}
         self._probe_calls = 0      # 真正执行因子的次数（D6 判据：同一文件只 1 次）
         self._probe_hits = 0       # 命中缓存的次数
+        #: W21：本面板生效的「一年多少根 bar」（`prepare()` 里按面板间隔自愈，1h=8760 / 4h=2190）
+        self.bars_year: int = int(T.BARS_YEAR)
+        #: W24：最近一次「禁横截面」静态检查的结果（via `cs_check`；判废文本给反馈点名用）
+        self.last_cs = None
 
     # ---------------------------------------------------------------- 准备/场景
     def prepare(self, loop) -> None:
@@ -174,6 +283,7 @@ class TsEvaluator(Evaluator):
         full = loop.panel
         if full is None:
             full = T.load_panel(str(loop.panel_path))
+        self.bars_year = self._apply_bars_year(full)
         self.full = full
         dev = full.loc[(slice(None), slice(DEV_START, DEV_END)), :]
         if dev.empty:
@@ -182,6 +292,37 @@ class TsEvaluator(Evaluator):
         loop.panel = dev
         self.dev = dev
         self.cols = [str(c) for c in full.columns]
+
+    @staticmethod
+    def _apply_bars_year(panel) -> int:
+        """面板频率自愈（W21）：把 `T.BARS_YEAR` 对齐到面板真实的 bar 间隔，返回生效值。
+
+        为什么必须有：`ts_core_eval.BARS_YEAR` 决定年化/费用/夏普的倍数。换成 4h 面板而没人
+        改它 ⇒ 年化**放大 4 倍**、`TS_fee_drag` 也放大 4 倍，四门会拿错数判红判绿 —— 「看起来正常、
+        其实全错」的静默腐烂（同 `eval_core` 2026-11-26 那个坑）。
+
+        为什么是**自愈**而不是抛错：`rd_loop` 在 import 期就会按 `argv --panel`（缺省=4h 横截面面板）
+        调 `freq_adapt.apply_env()`，所以「import 顺序」并不能保证 `ts_core_eval` 拿到的是**真正要跑那块**
+        面板的频率（单测与库调用尤其如此）。这里以**实际加载的面板**为准重算一次，既不会错，也不依赖调用顺序。
+        bar 间隔推不出（<100 个时刻 / 间隔为 0）⇒ 原样返回（合成小面板/单测不动它）。
+        """
+        try:
+            uniq = pd.Series(panel.index.get_level_values(1).unique()).sort_values()
+            if len(uniq) < 100:
+                return int(T.BARS_YEAR)
+            gap_h = float(uniq.diff().dt.total_seconds().dropna().median()) / 3600.0
+            if not gap_h or gap_h <= 0:
+                return int(T.BARS_YEAR)
+            want = max(1, int(round(8760.0 / gap_h)))
+        except Exception:                       # noqa: BLE001 —— 自检本身不许把正常跑批拖死
+            return int(T.BARS_YEAR)
+        if int(T.BARS_YEAR) != want:
+            old = int(T.BARS_YEAR)
+            T.BARS_YEAR = int(want)
+            print(f"⊙ 频率自检：面板 bar={gap_h:g}h ⇒ BARS_YEAR {old} → {want}"
+                  f"（年化/费用/夏普按新值算）；**MAE95 门 {T.mae_gate()}**"
+                  f"（1h=0.10 / 4h=0.20，见 MAE_GATE_BY_FREQ）", flush=True)
+        return int(T.BARS_YEAR)
 
     def scenario_block(self, loop) -> str:
         # D10：模型没有工具（本地 API）⇒ 用**无工具版**模板（删掉「必须运行 ts_oracle.py」的自验段）；
@@ -202,7 +343,25 @@ class TsEvaluator(Evaluator):
                 "（两列 `exposure`/`score`）；文件内必须有 `calculate_factor(panel)`；"
                 "顶部写 `MECHANISM = \"…\"` / `HYPOTHESIS = \"…\"`（供下一轮去重）。"
                 "**面板列名一律带 `$` 前缀**（`panel[\"$close\"]`；写裸列名 `\"close\"` 会 KeyError）。"
-                "**禁止横截面 rank/zscore、禁止前视**。")
+                + CS_RULES +
+                "**禁前视**：分位/标准化/秩必须 rolling 计算（第 t 根只能用 t 及之前），"
+                "严禁对全样本直接 `rank(pct=True)` / `qcut` / 整体 zscore。"
+                # W19/W20：优先目标（不是硬门）
+                "**优先目标**：`TS_gross_up` 与 `TS_gross_dn` **双正**，**且** 毛腿合计 "
+                "`TS_gross_all`（全期零成本简单年化）**≥** 费用 `TS_fee_drag`（年换手×单边成本）"
+                "⇒ 余量 = `TS_gross_all − TS_fee_drag` ≥ 0；"
+                "涨日赚跌日亏 = long-beta（池子的镜像，不是 alpha）。")
+
+    def rules_block(self, loop) -> str:
+        """W24：`plan()` 的赛道硬约束段（只 ts 有；xs 的 plan prompt 逐字不变）。
+
+        为什么放这里：W22 的 CS 违规是 **plan 阶段**就把「rank_cs」写进因子规格的
+        （代码里 `_cs_rank01` 还注明「规格指定的」）—— 只在 code 契约里写一句「禁横截面」不够，
+        假设→规格这一步也要把禁止清单和合法替代摆出来。
+        """
+        return ("# 🔴 赛道硬约束（拆出的每个因子规格都必须在这条线内，违反即判废）\n"
+                + CS_RULES + "\n")
+
 
     def fields_text(self, loop) -> str:
         return ("时序面板（1h，MultiIndex(instrument,datetime)）："
@@ -216,6 +375,23 @@ class TsEvaluator(Evaluator):
         st = p.stat()
         return (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size))
 
+    def _index_names(self) -> tuple:
+        """当前面板的 index 层名（静态检查按它把 `level=0/1` 翻成语义）。"""
+        pnl = self.dev if self.dev is not None else None
+        names = tuple(n for n in (getattr(getattr(pnl, "index", None), "names", None) or ()) if n)
+        return names or CS.DEFAULT_INDEX_NAMES
+
+    def cs_check(self, path: Path) -> str | None:
+        """W24：写码后、评价前的「禁横截面」静态检查；违规 ⇒ 返回判废文本（`None` = 通过）。
+
+        语法错不在这里拦（交给执行器报真实 traceback，避免两处各报一份把根因埋掉）。
+        """
+        v = CS.check_file(Path(path), self._index_names())
+        if v.parse_error or v.clean:
+            return None
+        self.last_cs = v
+        return v.message()
+
     def probe(self, path: Path, panel=None):
         """能否加载并对齐到 dev 面板；返回 (exposure Series | None, 错误文本)。
 
@@ -223,12 +399,24 @@ class TsEvaluator(Evaluator):
         · 真跑（loop 带 `ts_task_timeout`）⇒ 因子代码在**独立进程**里跑，到点 kill
           （`ts_task_runner.py`）—— 病态 `rolling.apply` 不会再把整批拖死；
         · 结果按 (路径, mtime, size) 缓存 ⇒ `code()` 验过的因子，`run()` **直接复用**，不再算第二遍。
+        W24：**执行前**先做「禁横截面」静态检查（命中即判废，不跑、不评价）。
         """
         key = self._key_of(Path(path))
         if key in self._probe_cache:
             self._probe_hits += 1
             return self._probe_cache[key]
         self._probe_calls += 1
+        cs_msg = self.cs_check(Path(path))
+        if cs_msg is not None:
+            # 每次「拦截」都打一行（probe 缓存键含 mtime ⇒ 模型重写后的新版本会再拦一次）：
+            # 真跑时这是「拦了几个 / 重写几次才过」的唯一证据来源。
+            _n = len(getattr(self.last_cs, "violations", []) or [])
+            _l = ", ".join(str(v.lineno) for v in (getattr(self.last_cs, "violations", []) or [])[:4])
+            print(f"⊙ CS 拦截（禁横截面）：{Path(path).name} 第 {_l} 行（{_n} 处）⇒ 判废、不评价",
+                  flush=True)
+            res = (None, cs_msg)
+            self._probe_cache[key] = res
+            return res
         loop = self.loop
         timeout = float(getattr(loop, "ts_task_timeout", 0) or 0) if loop is not None else 0.0
         res = None
@@ -299,7 +487,7 @@ class TsEvaluator(Evaluator):
         g1 = (int(met.get("TS_pass_seg", 0)) == 3
               and float(met.get("TS_expectancy", -1)) > 0
               and float(met.get("TS_blowups", 1)) == 0)
-        g3 = (float(met.get("TS_mae_p95", 9)) <= T.MAE_GATE
+        g3 = (float(met.get("TS_mae_p95", 9)) <= T.mae_gate()
               and float(met.get("TS_fee_drag", 9)) <= T.FEE_CAP
               and float(met.get("TS_dd_ratio", 0)) >= T.DD_IMPROVE_GATE)
         g = {"G1": bool(g1), "G3": bool(g3), "dev_pass": bool(g1 and g3)}
@@ -314,6 +502,14 @@ class TsEvaluator(Evaluator):
     def run(self, loop, hyp, task, code: str, idx: int, path: Path):
         from rd_loop import Experiment
         exp = Experiment(hypothesis=hyp, tasks=[task], code=code, path=str(path))
+        # W24：**兜底**（probe 已在 code() 阶段拦一次；这里再拦一次是因为 resume/旧 state
+        # 可能直接把因子文件塞进 run()，且 `ok=True` 会一路进 SOTA/库/判档）
+        v = CS.check_file(Path(path), self._index_names())
+        if v.violations:
+            exp.ok = False
+            exp.err = v.message()
+            exp.cs_violations = [x.to_dict() for x in v.violations]
+            return exp
         s, err = self.probe(Path(path))
         if s is None:
             exp.err = err
@@ -493,12 +689,41 @@ class TsEvaluator(Evaluator):
                       f"费={m.get('TS_fee_drag')} · DD改善={m.get('TS_dd_ratio')}",
                       f"- dev 判据：{m.get('gates')}｜{m.get('gates_reason')}",
                       f"- 换皮（只报不判）：{m.get('dup_like')}（dup_of={best.dup_of or '-'}, "
-                      f"ρ={best.dup_corr}）"]
+                      f"ρ={best.dup_corr}）",
+                      # W19：段毛腿 + 类型判定。**只报不判** —— 「双正」是优先目标，不是闸。
+                      f"- **段毛腿**（零成本简单年化）：上涨段={m.get('TS_gross_up')} · "
+                      f"下跌段={m.get('TS_gross_dn')} ⇒ **{beta_label(m)}**",
+                      # W20：毛腿合计 vs 费用（同量纲可直减）—— 「双正」只是必要条件，
+                      # 盖不住费用仍是要亏的（W19 实测 2 个双正的净年化都是负的）。
+                      f"- **毛腿 vs 费用**（同量纲：毛腿合计=全期零成本简单年化 ｜ 费用=年换手×单边成本）："
+                      f"{margin_text(m)}",
+                      "- 「双正」= 两段都赚（真 alpha 的**必要**形态），但**必要不等于充分** —— "
+                      "还要 `毛腿合计 ≥ 费用`（余量 ≥ 0）才算可交付。"
+                      "**long-beta = 涨赚跌亏 = 池子镜像**，毛收益再高也不是 alpha。"
+                      "下一轮优先往「对方向不敏感」的结构改（状态回归类）。"]
         # D9（W9）：ts 的反馈段必须**重贴赛道硬约束** —— 否则模型会在「下一轮方向」里提出
         # 横截面机制（W8 实测 R2 反馈原文：「转向横截面共同冲击下的分散化补偿机制…」）。
+        # W24：被静态检查判废的因子先**点名 + 给改哪一行**（它们不评价、不进 SOTA/库/判档）。
+        cs_hits = [e for e in exps if getattr(e, "cs_violations", None)]
+        if cs_hits:
+            lines += [f"# 🔴 本轮 {len(cs_hits)}/{len(exps)} 个因子因**横截面违规**被判废"
+                      f"（已拦在评价前：不评价、不进 SOTA/因子库/判档）"]
+            for e in cs_hits[:3]:
+                nm = (e.tasks[0].name if e.tasks else Path(e.path).stem)
+                for v in e.cs_violations[:2]:
+                    lines.append(f"- **{nm}** 第 {v.get('line')} 行 [{v.get('kind')}]："
+                                 f"`{v.get('snippet') or ''}`")
+                    if v.get("hint"):
+                        lines.append(f"  - 改法：{v['hint']}")
+            lines += ["- 下一轮**必须**用合法替代重写（自身历史分位/自身 z-score/`$*_pct` 列），"
+                      "别再换一个「按时刻分组」的写法。", ""]
         lines += ["# 🔴 赛道硬约束（违反即判废，**下面的「下一轮方向」也必须在这条线内**）",
-                  "1. **禁横截面**：不得跨 instrument 做 rank / zscore / mean / 排序 / 分组比较"
-                  "（本赛道是单标的时序，不是横截面选币）；每个标的的信号只能由它自己的历史决定。",
+                  "1. **禁横截面**（评价前有源码静态检查，命中即判废）：不得跨 instrument 做 "
+                  "rank / zscore / mean / sort / 分组比较。我们的 index 是 `(instrument, datetime)` ⇒ "
+                  "`groupby(level=1)` / `level=-1` / `level=\"datetime\"` 都是「同一时刻跨标的」；"
+                  "`unstack(\"instrument\").rank(axis=1)` 与这类宽表（行=时刻、列=标的）上的 groupby 同样违规。"
+                  "**合法**：`groupby(level=\"instrument\")` / `level=0` + "
+                  "`rolling(W).rank(pct=True)`（自身历史分位）、`shift`、自身 z-score、`$*_pct` 列。",
                   "2. **禁前视**：第 t 根 bar 只能用 t 及之前的数据；分位/标准化/秩必须 rolling 计算。",
                   ""]
         if must_change:
@@ -525,9 +750,23 @@ class TsEvaluator(Evaluator):
                   "**与上轮的量化对比**｜**下一轮方向建议**（只给方向，不写具体因子）。"]
         txt, _usage = loop._ask("\n".join(lines), max_tokens=4000)
         d = _sections(txt)
-        sota_m = loop.trace.sota_metric
+        # SOTA 判定（W20 修 W19 缺陷）：ts 的 `TS_score` 在 dev 全过时**仍是 −1000**（四门是复合分，
+        # 见 `dev_gates`），旧写法 `best.metric > sota_m` 因此**恒 False** ⇒ 过门也刷不了 SOTA、
+        # `stall` 还继续上涨（W19 实测 R6 净 +0.307 > R4 +0.210 却没成 SOTA）。
+        # 新口径：与 `best` 选取**同一把尺子** —— `BEST_RULE` 的排序键严格大于当前 SOTA 才算刷新。
+        #   ① 无 SOTA ⇒ 第一个过 `dev_pass` 的因子直接设 SOTA（`sota` 为 None 分支）；
+        #   ② 有 SOTA ⇒ 键严格变大才刷新（同键不刷，保证「没改善就不动 SOTA / stall」语义）；
+        #   ③ **换皮因子（`dup_of` 非空）不许刷新 SOTA** —— 这是 ★1 换皮闸的既有硬规则
+        #      （`rd_loop.py` 模块头 ★1：「不进 SOTA 候选」）：让 SOTA 的复制品替掉 SOTA 会让
+        #      「stall 归零」变成可刷的假改善，因子库也会堆满同一条信号。W19 的 R6 正是这种
+        #      （`dup_of=sota`、`dup_corr=1.0`）⇒ 它**不该**刷新，本口径下也不会。
+        # ⚠️ 只改 ts 这一处；xs 的 decision 在 `rd_loop.feedback()` 里走 `metric`/合成口径，逐字未动。
+        sota_prev = getattr(loop.trace, "sota", None)
         decision = bool(best is not None and best.gates.get("dev_pass")
-                        and (sota_m is None or best.metric > sota_m))
+                        and not getattr(best, "dup_of", "")
+                        and (sota_prev is None
+                             or _best_key(best.metrics or {}, True)
+                             > _best_key(getattr(sota_prev, "metrics", None) or {}, True)))
         return Feedback(observations=d.get("decision", ""),
                         hypothesis_evaluation=d.get("reason", ""),
                         new_hypothesis=d.get("next", ""),

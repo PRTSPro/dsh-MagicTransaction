@@ -23,7 +23,12 @@ import numpy as np
 import pandas as pd
 
 # ---------------------------------------------------------------- 常量（逐位对齐 multi_eval5）
-BARS_YEAR = 8760
+#: 一年多少根 bar。**必须随面板频率变**：1h=8760 / 4h=2190 / 日频=365。
+#: W21（2026-12-07）：原为硬编码 8760 —— 换成 4h 面板时年化、费用、夏普会**静默放大 4 倍**
+#: （同 `eval_core` 2026-11-26 踩过的那个坑）。现改为读 `freq_adapt.apply_env()` 写的环境变量，
+#: **缺省 8760 ⇒ 1h 与全部历史 run 逐位不变**；4h 跑批由 `freq_adapt` 自动写 2190。
+#: ⚠️ 频率写错的兜底不看这里 —— 见 `ts_evaluator.TsEvaluator.setup()` 的面板频率自检（fail-closed）。
+BARS_YEAR = int(os.environ.get("ADATA_RESEARCH_BARS_YEAR", "8760") or 8760)
 COST_MAKER = 0.0004
 COST_TAKER = 0.0010
 COST = COST_MAKER                      # V1 round_trips 默认费率
@@ -51,7 +56,36 @@ FEE_CAP = 0.30
 PERM_N = 30
 PERM_SEED = 20261122
 PERM_GATE = 90.0
-MAE_GATE = 0.10
+
+#: 🔴 **`MAE95` 门按频率分档（单一定义处，别处一律用 `mae_gate()`，不许再写死数值）**。
+#: 老板 2026-12-03 定「MAE_GATE 按频率分档（1h 保持 0.10，4h 值待基线实测后填）」；
+#: 2026-12-07 18:47 拍板 **4h = 0.20**（依据见 `.agents\docs\研究工场.md` §20.6.14：
+#: W21 基线 4h/1h 的 `TS_mae_p95` 中位比 **1.91×**、`≤0.20` 通过 **12/24** vs 1h 的 9/24）。
+#: 回滚：把本表 4h 项改回 0.10（或 `ADATA_TS_MAE_GATE=0.10` 临时覆盖），再跑 `tests\test_ts_migration_fixes.py`。
+MAE_GATE_BY_FREQ = {"1h": 0.10, "4h": 0.20}
+#: 表里查不到（日频/未知）时的兜底 = 历史值 0.10
+MAE_GATE_FALLBACK = 0.10
+#: `BARS_YEAR → 频率标签`（8760=1h / 2190=4h / 365=日频）
+FREQ_OF_BARS_YEAR = {8760: "1h", 2190: "4h", 365: "1d"}
+
+
+def mae_gate(bars_year: int | None = None) -> float:
+    """当前生效的 MAE95 门（**按频率分档**）。
+
+    - 频率由 `bars_year`（缺省取模块级 `BARS_YEAR`，它会由 `TsEvaluator._apply_bars_year()` 自愈）推出；
+    - `ADATA_TS_MAE_GATE` 可**显式覆盖**（只给实验用，覆盖会在 `evaluate_factor` 的 note 里留痕）；
+    - 表里查不到 ⇒ `MAE_GATE_FALLBACK`（0.10，与历史一致）。
+    """
+    env = os.environ.get("ADATA_TS_MAE_GATE", "").strip()
+    if env:
+        try:
+            return float(env)
+        except ValueError:
+            print(f"⚠ ADATA_TS_MAE_GATE={env!r} 不是数字 ⇒ 忽略，按分档表取", flush=True)
+    by = int(bars_year if bars_year is not None else BARS_YEAR)
+    return float(MAE_GATE_BY_FREQ.get(FREQ_OF_BARS_YEAR.get(by, ""), MAE_GATE_FALLBACK))
+
+
 MIN_TRADES = 60
 MIN_BARS = 5000
 
@@ -396,6 +430,94 @@ def bt_lev(W: pd.DataFrame, r: pd.DataFrame, cost: float = COST_MAKER,
 
 # ---------------------------------------------------------------- 基准回撤
 _BASE_CACHE: dict = {}
+#: W19：段毛腿的基准日集合缓存（key = (id(panel), seg)）—— 与因子无关，只算一次
+_BASE_SEG_CACHE: dict = {}
+
+
+def seg_baseline_days(panel: pd.DataFrame, seg: str = "is_all") -> tuple[set, set]:
+    """同池等权基准（1×、零成本、与 `baseline_mdd` 同源）按**自然日**切出的（上涨日, 下跌日）。
+
+    口径与 W18 `_h2_segment_gross.csv` 的 `gross_ann_lin` **逐位同源**（对拍 |Δ| ≤ 1e-6）：
+      ① 基准逐 bar 毛收益 = `(W_eq * 1.0 * r).clip(lower=-1/MAX_HOLD).sum(axis=1)`，`W_eq = live/n_live`；
+      ② 按 `index.normalize()`（自然日）聚合求和；
+      ③ 日收益 **> 0** ⇒ 上涨日；**< 0** ⇒ 下跌日；**= 0** ⇒ 两边都不算。
+
+    ⚠️ 这是**只报不判**的读数（W19）：不进四门、不改 `ts_gate` 计数。
+    """
+    key = (id(panel), seg)
+    if key in _BASE_SEG_CACHE:
+        return _BASE_SEG_CACHE[key]
+    lo = hi = None
+    for n, a, b in SCORE_SEGMENTS:
+        if n == seg:
+            lo, hi = a, b
+    r = forward_ret(panel)
+    m = _mask(r.index, lo, hi)
+    rr = r.loc[m]
+    live = rr.notna()
+    n_live = live.sum(axis=1).replace(0, np.nan)
+    Weq = live.div(n_live, axis=0).fillna(0.0)
+    bar = (Weq * 1.0 * rr.fillna(0.0)).clip(lower=-1.0 / MAX_HOLD).sum(axis=1)
+    day = pd.Series(bar.index.normalize(), index=bar.index)
+    bd = bar.groupby(day).sum()
+    out = (set(bd[bd > 0].index), set(bd[bd < 0].index))
+    _BASE_SEG_CACHE[key] = out
+    return out
+
+
+def gross_bar(W: pd.DataFrame, r: pd.DataFrame) -> pd.Series:
+    """逐 bar 的**零成本毛收益**（与 `bt_lev` 的 `pnl` 同式，**不减 cost**）。
+
+    单仓亏损裁剪到 `-1/MAX_HOLD`（与 `bt_lev` 的 `margin` 一致）；`seg_gross_pair` 与
+    `seg_gross_total` **共用这一份**，保证「分段毛腿」与「全期毛腿合计」逐位同源（W20）。
+    """
+    Wn = W * LEV
+    slot = (Wn * r.reindex_like(Wn).fillna(0.0)).clip(lower=-1.0 / MAX_HOLD)
+    return slot.sum(axis=1)
+
+
+def seg_gross_pair(W: pd.DataFrame, r: pd.DataFrame,
+                   up: set, dn: set) -> tuple[float, float]:
+    """该因子在「上涨日 / 下跌日」上的**零成本毛收益简单年化**（一次算完两段）。
+
+    - 毛收益 = `gross_bar(W, r)`（见上，与 `bt_lev` 的 `pnl` 同式，**不减 cost**）；
+    - 年化用 **简单收益**（`Σ / 该组 bar 数 × BARS_YEAR`）：多/空单腿会撞 `log1p(-0.9999)`，
+      复利会被顶到 `expm1(20)` 的假天花板（W18 实测，见研究工场.md §20.6.10）。
+    """
+    gross = gross_bar(W, r)
+    gv = gross.to_numpy()
+    day_of = pd.Series(gross.index.normalize(), index=gross.index)
+    out = []
+    for days in (up, dn):
+        if not days:
+            out.append(0.0)
+            continue
+        sel = day_of.isin(days).to_numpy()
+        n = int(sel.sum())
+        out.append(float(gv[sel].sum() / n * BARS_YEAR) if n > 0 else 0.0)
+    return out[0], out[1]
+
+
+def seg_gross_total(W: pd.DataFrame, r: pd.DataFrame) -> float:
+    """**毛腿合计**：全期零成本毛收益的**简单年化**（W20 新增读数）。
+
+    口径（写死，别再换）：
+      `Σ_t gross_bar(W, r)_t / N_bar × BARS_YEAR`，`gross_bar` 与 `TS_gross_up/dn` **同一份**；
+      分母 = **全部 dev bar**（不是「上涨段 bar 数」或「下跌段 bar 数」）。
+
+    🔴 **为什么不能用 `TS_gross_up + TS_gross_dn`**：那两个数各自除以**自己那段的 bar 数**再年化，
+    相加是两个不同分母的年化值之和，段越短越失真（极端情况：10 根 bar 的段也能年化出巨大数）。
+    改名「合计」但分母统一成 N_bar，才等于「全期零成本毛收益年化」。
+
+    🔴 **为什么它和 `TS_fee_drag` 可以相减**：`TS_fee_drag = 年换手 × 单边成本`（`fee = s["turn"] * cost`），
+    `s["turn"]` 是 `mean(|ΔWn|) × BARS_YEAR` —— 两者都是「**每净值每年**的年化比例」且都是简单量，
+    所以 `TS_gross_all - TS_fee_drag` 就是「毛利扣掉交易成本后的余量」。
+
+    ⚠️ **只报不判**：不进四门、不改 `ts_gate` 计数（W20 工单明令）。
+    """
+    gross = gross_bar(W, r)
+    n = int(len(gross))
+    return float(gross.to_numpy().sum() / n * BARS_YEAR) if n > 0 else 0.0
 
 
 def baseline_mdd(panel: pd.DataFrame, seg: str) -> float:
@@ -472,8 +594,11 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
     r = forward_ret(panel)
     hi, lo, cl = to_wide(panel, "$high"), to_wide(panel, "$low"), to_wide(panel, "$close")
     met = _empty_metrics()
+    # W22：MAE95 门按频率分档（1h=0.10 / 4h=0.20）⇒ 这里取**当前生效值**，不在下面写死。
+    mg = mae_gate()
     fund_w, fund_note = funding_cost_rate(panel)
     met["TS_fund_note"] = fund_note
+    met["TS_mae_gate"] = mg
 
     ev, sv = split_factor(f, panel.index)
     E = pd.Series(ev, index=panel.index).unstack("instrument").sort_index()
@@ -525,7 +650,7 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
         met[f"{pre}_excess_ann"] = s["ann"] - const["ann"]
         perms.append(p)
         fee = s["turn"] * cost
-        passed = (trip["expc"] > 0) and (p >= PERM_GATE) and (trip["mae_p95"] <= MAE_GATE) \
+        passed = (trip["expc"] > 0) and (p >= PERM_GATE) and (trip["mae_p95"] <= mg) \
             and (not s["blew"]) and (s["ann"] > 0) and (fee <= FEE_CAP)
         ok_segs += int(passed)
         if not passed:
@@ -545,6 +670,16 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
                         "TS_blowups": float(s["liq"]), "TS_eq_min": s["eq_min"],
                         "TS_first_liq": s["first_liq"] or ""})
             met["TS_cost_drag"] = max(0.0, bt_lev(w0, rr, cost=0.0)["ann"] - s["ann"])
+            # W19（只报不判）：上涨段 / 下跌段的零成本毛收益简单年化。
+            # 切段 = 同池等权 1× 的自然日涨跌（`seg_baseline_days`），与 W18 离线口径逐位同源。
+            # ⚠️ **不进四门、不改 ts_gate 计数** —— 它是「双正」这个优先目标的读数，不是闸。
+            _up, _dn = seg_baseline_days(panel, "is_all")
+            met["TS_gross_up"], met["TS_gross_dn"] = seg_gross_pair(w0, rr, _up, _dn)
+            # W20：毛腿合计（全期零成本简单年化）—— 与 `TS_fee_drag` 同量纲，用来回答
+            # 「双正的两段加起来盖不盖得住费用」。同样**只报不判**。
+            met["TS_gross_all"] = seg_gross_total(w0, rr)
+            met["TS_gross_note"] = ("零成本毛收益简单年化；上涨/下跌段按同池等权 1× 的自然日涨跌切；"
+                                    "all = 全期（分母 = 全部 dev bar，可直接减 TS_fee_drag）")
             base_m = baseline_mdd(panel, "is_all")
             met["TS_dd_base"] = base_m
             met["TS_dd_ratio"] = (abs(base_m) / abs(s["mdd"])) if s["mdd"] < 0 else 99.0
@@ -562,7 +697,7 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
                                     cl.loc[w0.index], rr, cost))
         ph = perm_pct(w0, S.loc[w0.index], rr, sh["ann"])
         good = (tr["expc"] > 0) and (sh["ann"] > 0) and (not sh["blew"]) \
-            and (tr["mae_p95"] <= MAE_GATE)
+            and (tr["mae_p95"] <= mg)
         hp = hp and good
         hnote.append(f"{name}:{'P' if good else 'F'}")
         _holdout_dump({"seg": name, "ann": sh["ann"], "ann_net": sh["ann_net"],
@@ -591,8 +726,8 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
         dead.append("每笔期望≤0")
     if met["TS_expo_mean"] < MIN_AVG_NOTIONAL:
         dead.append(f"资金利用率不足（平均名义 {met['TS_expo_mean']:.2f}× < {MIN_AVG_NOTIONAL:.1f}×）")
-    if met["TS_mae_p95"] > MAE_GATE:
-        dead.append(f"MAE95 {met['TS_mae_p95']:.1%} > {MAE_GATE:.0%}")
+    if met["TS_mae_p95"] > mg:
+        dead.append(f"MAE95 {met['TS_mae_p95']:.1%} > {mg:.0%}")
     if met["TS_fee_drag"] > FEE_CAP:
         dead.append(f"重费超限（年费用 {met['TS_fee_drag']:.0%} > {FEE_CAP:.0%}；"
                     f"年换手 {met['TS_turnover']:.0f}）")

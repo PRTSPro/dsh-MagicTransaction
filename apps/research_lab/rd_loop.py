@@ -216,6 +216,10 @@ def _err_hint(sig: str) -> str:
     """把签名翻成一句"下次怎么避免"。认不出来就老实说认不出来。"""
     low = sig.lower()
     table = (
+        # W24：禁横截面静态检查（ts）—— 这类错误会在 `err_kb.json` 里跨轮累积，提示必须给出改法
+        ("cs_violation", "横截面违规：`groupby(level=1/-1/\"datetime\")` = 同一时刻跨标的 ⇒ "
+                          "改成 `groupby(level=\"instrument\")` + 自身历史 rolling 分位；"
+                          "宽表上的 `rank(axis=1)` / groupby 同样判废。"),
         ("nameerror", "用到了没定义的变量/函数：先赋值再引用；`np`/`pd` 已注入，别自己 import。"),
         ("importerror", "受限命名空间不许 import：直接用注入的 `np`/`pd`。"),
         ("modulenotfound", "受限命名空间不许 import：直接用注入的 `np`/`pd`。"),
@@ -476,6 +480,9 @@ class Experiment:
     # （非空 = 能跑但质量不够，**仍然照常评价**；硬失败的 err 在 `err` 里）。
     variants: list[dict] = field(default_factory=list)   # [{path, issues, metric}]
     soft_issues: list[str] = field(default_factory=list)
+    #: W24（2026-12-07）：ts 赛道的「禁横截面」静态检查判废明细（[{line, kind, snippet}]）。
+    #: 非空 ⇒ `ok=False`、不评价、**不进 SOTA/因子库/判档**；反馈里据此点名并给「改哪一行」。
+    cs_violations: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -1248,6 +1255,10 @@ class RdLoop:
                  f"# 失败记录（跑不起来 / 被闸挡掉的；同名机制还能重试 {retry_left} 次）\n"
                  f"{self.trace.fail_text()}\n",
                  f"# 以前踩过的坑（同类错误别再犯）\n{self.trace.kb_text()}\n"]
+        # W24：ts 赛道把「禁横截面」的具体禁止清单摆到**拆解规格**这一步（xs 的 plan prompt 逐字不变）。
+        # 为什么：W22 的 CS 违规是 plan 阶段就把 `rank_cs` 写进规格的（代码注释写明「规格指定的」）。
+        if self.ev.kind != "xs" and hasattr(self.ev, "rules_block"):
+            parts.append(self.ev.rules_block(self) + "\n")
         if self.seed_text:
             parts.append(f"# 方向参考（种子，不是必须照做）\n{self.seed_text[:1500]}\n")
         parts.append(f"# 输出\n{PLAN_SCHEMA.replace('{n}', str(self.tasks_per_round))}")
@@ -1812,6 +1823,9 @@ class RdLoop:
              # 2026-11-27：评分分项（探索分 / 合格分）也入账，可追溯"为什么排这个序"
              "score_parts": dict(e.score_parts),
              "path": e.path}
+        # W24：只有真命中才加键（xs / 干净因子的账**逐字不变** ⇒ 老 run 可逐位对拍）
+        if getattr(e, "cs_violations", None):
+            d["cs_violation"] = [dict(v) for v in e.cs_violations]
         if self.rank_l1:
             d["l1"] = (e.metrics or {}).get("L1明细")
             d["l2"] = (e.metrics or {}).get("L2模板")
@@ -2265,7 +2279,7 @@ class RdLoop:
                 "gates": {
                     "G1": "样本内统计（pass_seg=3 / 期望>0 / 无强平）",
                     "G2": "held-out 有足够样本（≥200 根）",
-                    "G3": f"MAE95≤{_TS.MAE_GATE:.0%} · 年费用≤{_TS.FEE_CAP:.0%} · "
+                    "G3": f"MAE95≤{_TS.mae_gate():.0%} · 年费用≤{_TS.FEE_CAP:.0%} · "
                           f"回撤改善≥{_TS.DD_IMPROVE_GATE:.1f}×",
                     "G4": "held-out 净年化双正（含资金费）",
                 },
@@ -2449,7 +2463,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.path.insert(0, str(Path(__file__).resolve().parent / "ts"))
         import ts_core_eval as _TS
         import ts_evaluator as _TE
-        print(f"    时序四门：MAE95≤{_TS.MAE_GATE:.0%} · 年费用≤{_TS.FEE_CAP:.0%} · "
+        print(f"    时序四门：MAE95≤{_TS.mae_gate():.0%} · 年费用≤{_TS.FEE_CAP:.0%} · "
               f"回撤改善≥{_TS.DD_IMPROVE_GATE:.1f}× · held-out 净年化双正；"
               f"dev 窗 {_TE.DEV_START}~{_TE.DEV_END}（终验用全窗口 + held-out）· "
               f"单因子墙钟 {a.ts_task_timeout:g}s", flush=True)

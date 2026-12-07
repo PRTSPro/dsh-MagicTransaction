@@ -24,6 +24,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import ts_core_eval as T  # noqa: E402
+import ts_evaluator as TE  # noqa: E402  （W21：只为 `_apply_bars_year` 复用同一份频率自愈）
 import ts_gate as G  # noqa: E402
 
 
@@ -114,6 +115,8 @@ def select_factors(run_dir: Path) -> tuple[list[Path], list[dict], str]:
 
 def eval_all(run_dir: Path, panel_path: Path) -> int:
     panel = T.load_panel(str(panel_path))
+    # W21：终验也必须按**实际面板**定频率 —— 否则 4h run 的终验会按 8760 算年化/费用（放大 4 倍）。
+    TE.TsEvaluator._apply_bars_year(panel)
     factors, partials, note = select_factors(run_dir)
     print(f"[选因子] {note}")
     if partials:
