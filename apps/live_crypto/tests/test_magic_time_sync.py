@@ -93,6 +93,16 @@ def main() -> int:
     #   本用例钉的是「对时确实把偏移纠正」，不测 TTL（TTL 覆盖在下条的 _test_timesync.py）。
     #   所以这里用临时 state + TTL=0，并避免把缓存写进仓库。
     os.environ["ADATA_TIME_SYNC_TTL_S"] = "0"
+    # 🔴 2026-12-09（03:00 复盘轮实测，仓根洁净度 R3 反复 WARN 的根因）：
+    #   上面这句注释写了「用临时 state 避免写进仓库」，但**代码从没设过 ADATA_STATE_DIR**
+    #   ⇒ `magic._state()` 的缺省是 `.`（CWD），而门禁「加密实盘测试（快档）」在**仓根**跑
+    #   ⇒ 每跑一次就生成 `E:\A-data\time_sync.json`（内容 = 37.428s 的**假**偏移缓存）。
+    #   危害不止脏：同 CWD 下任何没设 state 的 magic 进程都会**读到这份假缓存**（TTL 300s）。
+    #   这里真的隔离；T6 用来钉住"隔离确实生效"（去掉 env ⇒ T6 必红）。
+    _old_state_env = os.environ.get("ADATA_STATE_DIR")
+    _state_dir = Path(tempfile.mkdtemp(prefix="ts_state_"))
+    os.environ["ADATA_STATE_DIR"] = str(_state_dir)
+    _root_before = (REPO / "time_sync.json").exists()
     print("=== T1 时钟偏 37.4s、未对时 ⇒ 签名时间偏 37s（bug 现场）===")
     fake = _FakeClient()
     chk("T1 未对时偏差 > 10s", _skew_ms(fake) > 10_000, f"{_skew_ms(fake)}ms")
@@ -127,6 +137,20 @@ def main() -> int:
             f"偏差仍 {_skew_ms(fake5)}ms")
     finally:
         MG._ensure_time_sync = orig
+
+    print("=== T6 缓存隔离：落在临时 state，不污染仓根 ===")
+    chk("T6 magic._state() 认 ADATA_STATE_DIR", MG._state() == _state_dir, str(MG._state()))
+    chk("T6 对时缓存写进临时 state（隔离生效）",
+        (_state_dir / "time_sync.json").exists(), f"{_state_dir} 下无 time_sync.json")
+    _root_after = (REPO / "time_sync.json").exists()
+    chk("T6 仓根没多出 time_sync.json（本轮跑前=%s）" % _root_before,
+        (not _root_after) or _root_before,
+        f"跑完仓根出现了 {REPO / 'time_sync.json'} ⇒ _state() 缺省 '.' 又落到 CWD 了")
+
+    if _old_state_env is None:
+        os.environ.pop("ADATA_STATE_DIR", None)
+    else:
+        os.environ["ADATA_STATE_DIR"] = _old_state_env
 
     print(f"\n合计：PASS={PASS} FAIL={FAIL}")
     return 0 if FAIL == 0 else 1
