@@ -235,8 +235,14 @@ def check_snapshots(snap_dest, expect_source, cutover="20261005"):
         except Exception:
             continue
         src = j.get("source")
+        # 🔴 2026-12-09（02:40 夜间轮实测假红）：比较必须**两侧同口径归一**。
+        #    调用侧已把期望值 `replace("\\", "/")`（见 main 的 `exp`），而这里原来拿**原始** src 直比
+        #    ⇒ 快照若写成 `E:\A-data`（反斜杠）就会被判「来源非活库根」，而它其实指向同一棵树。
+        #    现场：`20261209_033732` 记 `E:\\A-data`，`跨盘一致性` 判红；12-07 那份记 `E:/A-data` 则过。
+        #    修法 = 只对**比较**归一；报告里仍保留原始 src（要能看出生产侧到底写了什么）。
+        src_cmp = str(src or "").replace("\\", "/").rstrip("/")
         if str(d)[:8] >= str(cutover):
-            if src != expect_source:
+            if src_cmp != expect_source:
                 wrong.append({"stamp": d, "source": src})
         else:
             pre[src] = pre.get(src, 0) + 1
@@ -734,6 +740,29 @@ def _self_test(verbose=False):
     finally:
         import shutil as _sh
         _sh.rmtree(td2, ignore_errors=True)
+
+    # ⑧ 快照来源甄别：**两侧归一后比较**（2026-12-09 假红回归）
+    #    病灶：调用侧把期望值归一成 `E:/A-data`，而 check_snapshots 拿原始 `E:\A-data` 直比
+    #    ⇒ 生产侧换了个分隔符就判「来源非活库根」。这里钉三条：
+    #    ① 反斜杠写法**必须**通过（同一棵树）；② 真不同盘（F:/A-data）**必须**仍被点名；
+    #    ③ 切前快照（<cutover）不参与判红。
+    td3 = _P(os.path.join(_tf.gettempdir(), f"_xdisk_snap_{os.getpid()}"))
+    try:
+        for stamp, src in (("20261209_000000", _R.replace("/", "\\")),
+                           ("20261209_000001", "F:/A-data"),
+                           ("20261001_000000", "F:/A-data")):
+            d = td3 / stamp
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "_snapshot.json").write_text(
+                json.dumps({"schema": 1, "stamp": stamp, "source": src}), encoding="utf-8")
+        _total, _wrong, _pre = check_snapshots(str(td3), _R.replace("\\", "/").rstrip("/"))
+        _wrong_stamps = sorted(w["stamp"] for w in _wrong)
+        chk("⑧ 反斜杠来源（E:\\A-data）不算错、真不同盘（F:/A-data）仍点名、切前不判",
+            _wrong_stamps == ["20261209_000001"] and _pre.get("F:/A-data") == 1,
+            (_wrong_stamps, _pre))
+    finally:
+        import shutil as _sh2
+        _sh2.rmtree(td3, ignore_errors=True)
 
     if verbose:
         print(f"【{COMMAND} 判据自证】{total[0]} 例，失败 {len(fails)} 例")
