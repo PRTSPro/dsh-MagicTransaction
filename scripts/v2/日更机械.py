@@ -1349,6 +1349,17 @@ def _step_is_pending(s, rc) -> bool:
     return classify_pending(tail, rc)
 
 
+def ledger_path(phase: str, stamp: str) -> Path:
+    """本轮执行台账路径（**唯一真相**：写入与打印都必须调它）。
+
+    🔴 2026-12-09（02:40 夜间轮实测）：结尾 `print("台账：…")` 曾自己拼
+    `机械_<stamp>.json`（漏了 phase 段），而真正写入的是 `机械_<phase>_<stamp>.json`
+    —— 按打印出来的路径去打不开文件，现场白跑一步。两处各自拼串是根因，
+    故收敛成一个函数；自检 ⑦g-2 钉死「名字含 phase」。
+    """
+    return STATE / f"机械_{phase}_{stamp}.json"
+
+
 def _ledger_started(p: Path) -> str:
     """台账的**开始时刻** —— `--status` 的排序键（ISO 字符串，可直接字典序比较）。
 
@@ -8201,6 +8212,17 @@ def _selftest() -> int:
                      "机械_with-lock_20990101-000000.json"], _got)
 
         # ══════════════════════════════════════════════════════════════════════
+        # ⑦g-2 台账路径**唯一真相**（2026-12-09，02:40 夜间轮实测 bug 的回归）
+        #   病灶：结尾 `print("台账：…")` 自己拼 `机械_<stamp>.json`（漏 phase），
+        #   与写入的 `机械_<phase>_<stamp>.json` 不一致 ⇒ 按打印路径打不开文件。
+        #   修法 = 写入与打印都调 `ledger_path()`；这里钉死「名字必须含 phase」，
+        #   把 `ledger_path` 改回不带 phase ⇒ 断言必红。
+        # ══════════════════════════════════════════════════════════════════════
+        _lp = ledger_path("derive", "20990104-000000")
+        chk("⑦g-2 台账路径含 phase 段（写入/打印同一函数；漏 phase ⇒ 按打印路径打不开文件）",
+            _lp.name == "机械_derive_20990104-000000.json", _lp.name)
+
+        # ══════════════════════════════════════════════════════════════════════
         # ⑦h **phase 暂停硬闸**（2026-10-28，加密业务层重建 P-1）
         #   为什么这组必须存在：冷冻期的唯一失效形态是"**闸没生效而没人知道**"——
         #   ① 忘了关 ⇒ 永久静默停写（技术债 1）；② 该停没停 ⇒ 写进正在重建的旧库（污染）。
@@ -9394,8 +9416,8 @@ def main() -> int:
         doc["alerts"] = list(_PROBE_ALERTS)
         print(f"  ⚠️ 本轮探测失败 {len(_PROBE_ALERTS)} 次 ⇒ 已 fail-open 照跑，"
               f"但台账 `alerts` 与 `告警.jsonl` 已留痕（`--alarms` 可查；体检 ㉜ 会 WARN）")
-    (STATE / f"机械_{a.phase}_{stamp}.json").write_text(json.dumps(doc, ensure_ascii=False, indent=1),
-                                                        encoding="utf-8")
+    (ledger_path(a.phase, stamp)).write_text(json.dumps(doc, ensure_ascii=False, indent=1),
+                                             encoding="utf-8")
 
     # 🆕 2026-10-18（包 B / D-02）：**月度池刷新成功 ⇒ 记台账**（守卫②靠它闭锁，避免同月重复刷）。
     #    只在"真跑成功"时记：verdict=PASS（无 failed/pending/busy + 没让路失败）**且**刷池那一步
@@ -9465,7 +9487,7 @@ def main() -> int:
     if yields:
         print("让路记录：" + "; ".join(f"{y['at_step']}→{y['to']}(prio={y['to_priority']}) "
                                        f"{y['seconds']}s {'OK' if y['ok'] else '失败'}" for y in yields))
-    print(f"台账：{STATE / ('机械_' + stamp + '.json')}")
+    print(f"台账：{ledger_path(a.phase, stamp)}")
     print("查日志：%PY% scripts\\v2\\日志.py list --command 日更机械 --limit 5")
     print("        %PY% scripts\\v2\\日志.py grep --days 1 \"日更机械.step\" --limit 30")
     # 🆕 2026-11-23（WAIT-20261119-11 ②）：**真失败域点名** + **给调度器的终态行**。
