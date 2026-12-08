@@ -1,0 +1,72 @@
+# 加密实盘 · 新策略容器（crypto_magic_isoI_momo_v1）—— 2026-12-07 老板令「换策略」
+#
+# 与 docker/compose.yml **并列**，不覆盖旧的（旧 compose 仍能起 lsr4h，作回滚）。
+#
+# 用法：
+#   cd E:\A-data
+#   docker compose -f docker/compose.momo.yml -p adata-momo up -d
+#   docker logs -f adata-momo
+#
+# 🔴 与旧容器（adata-lsr4h）的差别：
+#   1. 镜像换成今天重建的 `adata-live-magic-momo:20261207`（含 5 列数据面 / SEEDING 修复 /
+#      跳过粒度 / 增量取数 / 提速，都是 12-07 的代码）
+#   2. 策略 = 注册件 `crypto_magic_isoI_momo_v1`（**自包含**，不读 signal_path）
+#      ⇒ `ADATA_CRYPTO_STRATEGY_PARAMS` 整项**不设**（旧的 lsr4h 靠它注入外置信号表）
+#   3. **新卷** `adata-momo_state`，不复用 lsr4h 的卷（那里面是旧策略的台账与 signal.parquet，
+#      混用会污染对账）
+#   4. 第一轮 `ADATA_CRYPTO_EXEC=off`（只出目标不下单），验证通过后由老板一句话再改 on
+#
+# 🔴 数据面：`<state>/metrics_seed.parquet`（430 天历史段）**必须在卷里**，否则窗口起点
+#    早于 REST 30 天源限 ⇒ `FUNDING_UNAVAILABLE`。它由部署步骤拷进卷（见交付摘要），
+#    不进镜像层（377MB，且它是数据不是代码）。
+
+name: adata-momo
+
+services:
+  crypto:
+    image: adata-live-magic-momo:20261207
+    container_name: adata-momo
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false            # 本机没有 .env 时不阻断 `config` 校验
+    environment:
+      ADATA_LIVE_ROLE: crypto
+      ADATA_ROOT: /opt/adata
+      ADATA_STATE_DIR: /state
+      ADATA_VERSION: "20261207"
+      ADATA_IMAGE: adata-live-magic-momo:20261207
+      ADATA_GIT_SHA: ${ADATA_GIT_SHA:-unknown}
+      ADATA_GIT_DIRTY: ${ADATA_GIT_DIRTY:-true}
+      ADATA_BUILT_AT: ${ADATA_BUILT_AT:-}
+      TZ: UTC                      # 加密域口径 = UTC
+      # 引擎：magic（5m 目标权重）—— 新策略就是这一族
+      ADATA_CRYPTO_MODE: magic
+      # 执行层：第一轮 off（只出目标、不下单）；验证通过后改 on
+      ADATA_CRYPTO_EXEC: ${ADATA_CRYPTO_EXEC:-off}
+      BINANCE_ENV: testnet
+      # 策略文件：注册件在镜像里（Dockerfile `COPY apps/strategy`），**原字节、sha 不变**
+      ADATA_CRYPTO_STRATEGY_FILE: /opt/adata/apps/strategy/examples/crypto/magic_isoI_momo/crypto_magic_isoI_momo_v1.py
+      # 数据陈旧策略：只停新开仓、不平仓（老板 2026-12-03 口径）
+      ADATA_MAGIC_STALE_POLICY: hold
+      # 增量取数（12-07 默认开启；这里显式写出来，便于回滚时一眼看到）
+      ADATA_BARS_INCR: "1"
+      # 代理：容器内访问币安的唯一出路（宿主 mihomo）；值来自 .env 的 ADATA_CRYPTO_PROXY
+      # 🔴 2026-12-07 事故：宿主 shell 里设着 ADATA_CRYPTO_PROXY=http://127.0.0.1:7897，
+      #    会把 ${...:-默认值} 覆盖掉 ⇒ 容器内 127.0.0.1 是容器自己 ⇒ 出网被拒、首轮 300s 超时。
+      #    所以这里**写死**，不给 shell 变量覆盖的机会（变严，非放宽）。
+      ADATA_CRYPTO_PROXY: http://host.docker.internal:7897
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - adata-momo_state:/state
+    healthcheck:
+      test: ["CMD", "python", "-m", "live_core.health", "--role", "crypto"]
+      interval: 5m
+      timeout: 60s
+      retries: 3
+      start_period: 2m
+
+volumes:
+  adata-momo_state:
+    name: adata-momo_state

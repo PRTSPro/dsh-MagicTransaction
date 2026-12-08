@@ -1,0 +1,677 @@
+{
+  "schema": 1,
+  "kind": "p3_sizing_ledger",
+  "defect": "DEF-20261110-94",
+  "generated_at": "2026-12-01T02:20:17+08:00",
+  "source_of_truth": "工作区/功能与实现盘点_20261110/_工具/scan_p4_sizing.py（行为分类）",
+  "denominator": {
+    "examples_py": 71,
+    "retired": 21,
+    "active": 50,
+    "active_excl_snapshots": 34,
+    "snapshots_in_examples": 16,
+    "ticket_baseline": {
+      "examples_py": 60,
+      "active": 49,
+      "note": "出单 2026-11-10 的读数；此后 examples 新增，分母已漂到本文件实测值 —— acceptance 文字不改（D6），读数以本文件为准"
+    }
+  },
+  "counts": {
+    "pending_signature": 9,
+    "kept_qty": 2,
+    "migrated": 20,
+    "retired": 21,
+    "kept_frac": 1,
+    "version_snapshot": 16,
+    "p3_not_migrate": 2
+  },
+  "active_weight_migrated": 29,
+  "active_by_class": {
+    "weight": 29,
+    "fallback": 17,
+    "frac": 2,
+    "qty": 2
+  },
+  "active_excl_snapshots_weight_migrated": 20,
+  "entries": [
+    {
+      "path": "ashare/b2_foundation.py",
+      "class": "fallback",
+      "decision": "pending_signature",
+      "decision_label": "待签（迁移候选）",
+      "reason": "迁移会把「逐笔 size_fraction 扣减」换成「权益×target_weight」⇒ **全部历史读数改变**（含 A 股三大生产策略）⇒ 属口径变更，须老板签字后才动；未签前保持原样，且不得再用 size_fraction 读数做跨口径比较",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "ashare/b2_lowvol.py",
+      "class": "fallback",
+      "decision": "pending_signature",
+      "decision_label": "待签（迁移候选）",
+      "reason": "迁移会把「逐笔 size_fraction 扣减」换成「权益×target_weight」⇒ **全部历史读数改变**（含 A 股三大生产策略）⇒ 属口径变更，须老板签字后才动；未签前保持原样，且不得再用 size_fraction 读数做跨口径比较",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "ashare/b2_managed.py",
+      "class": "fallback",
+      "decision": "pending_signature",
+      "decision_label": "待签（迁移候选）",
+      "reason": "迁移会把「逐笔 size_fraction 扣减」换成「权益×target_weight」⇒ **全部历史读数改变**（含 A 股三大生产策略）⇒ 属口径变更，须老板签字后才动；未签前保持原样，且不得再用 size_fraction 读数做跨口径比较",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "ashare/etf_asset_trend.py",
+      "class": "qty",
+      "decision": "kept_qty",
+      "decision_label": "保留 qty",
+      "reason": "显式 qty（整手/股数）——P4 允许 qty 优先，不是吃缺省 size_fraction",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "ashare/etf_asset_trend_mw.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "ashare/etf_multifactor.py",
+      "class": "fallback",
+      "decision": "pending_signature",
+      "decision_label": "待签（迁移候选）",
+      "reason": "迁移会把「逐笔 size_fraction 扣减」换成「权益×target_weight」⇒ **全部历史读数改变**（含 A 股三大生产策略）⇒ 属口径变更，须老板签字后才动；未签前保持原样，且不得再用 size_fraction 读数做跨口径比较",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "ashare/etf_risk_parity.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "ashare/etf_rotation.py",
+      "class": "fallback",
+      "decision": "pending_signature",
+      "decision_label": "待签（迁移候选）",
+      "reason": "迁移会把「逐笔 size_fraction 扣减」换成「权益×target_weight」⇒ **全部历史读数改变**（含 A 股三大生产策略）⇒ 属口径变更，须老板签字后才动；未签前保持原样，且不得再用 size_fraction 读数做跨口径比较",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "ashare/macd_csi1000.py",
+      "class": "qty",
+      "decision": "kept_qty",
+      "decision_label": "保留 qty",
+      "reason": "显式 qty（整手/股数）——P4 允许 qty 优先，不是吃缺省 size_fraction",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "ashare/payoff_short_ashare.py",
+      "class": "fallback",
+      "decision": "pending_signature",
+      "decision_label": "待签（迁移候选）",
+      "reason": "迁移会把「逐笔 size_fraction 扣减」换成「权益×target_weight」⇒ **全部历史读数改变**（含 A 股三大生产策略）⇒ 属口径变更，须老板签字后才动；未签前保持原样，且不得再用 size_fraction 读数做跨口径比较",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "ashare/pe_gap_np_growth2.py",
+      "class": "fallback",
+      "decision": "pending_signature",
+      "decision_label": "待签（迁移候选）",
+      "reason": "迁移会把「逐笔 size_fraction 扣减」换成「权益×target_weight」⇒ **全部历史读数改变**（含 A 股三大生产策略）⇒ 属口径变更，须老板签字后才动；未签前保持原样，且不得再用 size_fraction 读数做跨口径比较",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "ashare/pe_gap_reversion.py",
+      "class": "fallback",
+      "decision": "pending_signature",
+      "decision_label": "待签（迁移候选）",
+      "reason": "迁移会把「逐笔 size_fraction 扣减」换成「权益×target_weight」⇒ **全部历史读数改变**（含 A 股三大生产策略）⇒ 属口径变更，须老板签字后才动；未签前保持原样，且不得再用 size_fraction 读数做跨口径比较",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "ashare/t_weight_demo.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_b2_dual_5m.py",
+      "class": "fallback",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_b2_reversal.py",
+      "class": "fallback",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_bear_rally_fade_4h_d1_2x.py",
+      "class": "frac",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_bear_rally_fade_d1.py",
+      "class": "frac",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_boll_ub_4h.py",
+      "class": "weight",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_funding_carry_1h.py",
+      "class": "fallback",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_funding_neutral.py",
+      "class": "fallback",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_funding_short.py",
+      "class": "fallback",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_magic_r1.py",
+      "class": "weight",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_magic_r5c.py",
+      "class": "weight",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_magic_r5f.py",
+      "class": "weight",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_panic_rev_5m_2layer.py",
+      "class": "weight",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_rev_dual_5m.py",
+      "class": "fallback",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_scalp_bracket_5m.py",
+      "class": "fallback",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_scalp_bracket_wide_5m.py",
+      "class": "fallback",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_scalp_dip_bounce.py",
+      "class": "fallback",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_scalp_dual_lev_1m.py",
+      "class": "fallback",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_scalp_dual_lev_5m.py",
+      "class": "fallback",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_short_vol15m.py",
+      "class": "qty",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_sw_prio1.py",
+      "class": "fallback",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/_retired/crypto_trend_daily_v3.py",
+      "class": "weight",
+      "decision": "retired",
+      "decision_label": "归档不迁",
+      "reason": "位于 `_retired\\`，只作历史留存，不再运行",
+      "active": false,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/bear_rally_fade/crypto_bear_rally_fade_4h.py",
+      "class": "frac",
+      "decision": "kept_frac",
+      "decision_label": "保留 frac",
+      "reason": "frac = 现金比例，是有意的定仓语义（按可用现金买），不是吃缺省 size_fraction",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/bear_rally_fade/versions/crypto_bear_rally_fade_1h.py",
+      "class": "frac",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/boll/crypto_boll_lb_4h.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/boll/crypto_boll_ub_4h_v2.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/demo/versions/crypto_manage_demo.py",
+      "class": "fallback",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/demo/versions/crypto_momentum.py",
+      "class": "fallback",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/funding_carry/crypto_carry_dwell_4h.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/hw/versions/crypto_hw15_surge_mom.py",
+      "class": "weight",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/hw/versions/crypto_hw15_surge_mom_p102.py",
+      "class": "weight",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/hw/versions/crypto_hw15_tod_session.py",
+      "class": "weight",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/hw/versions/crypto_hw1m_tp.py",
+      "class": "weight",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/intraday/versions/crypto_btc_intraday_5m.py",
+      "class": "fallback",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/lsr/crypto_lsr_acd_1h.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/lsr/crypto_lsr_hyst_pnl_exit_1h.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/lsr/crypto_lsr_step_reversal_1h.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/lsr/crypto_lsr_step_wide_stop_1h.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/lsr/versions/crypto_lsr_acd_4h.py",
+      "class": "weight",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/lsr/versions/crypto_lsr_k1e_1h.py",
+      "class": "weight",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/magic/crypto_magic_r1_b.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/magic/crypto_magic_r3.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/magic/crypto_magic_r4b.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/magic/crypto_magic_r5.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/magic/crypto_magic_r5d.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/magic/crypto_magic_r5e.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/magic/versions/20261109/crypto_magic_r5d.py",
+      "class": "weight",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/magic/versions/crypto_magic_r2.py",
+      "class": "weight",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/magic/versions/crypto_magic_r4.py",
+      "class": "weight",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/panic_rev/crypto_panic_4h.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/panic_rev/crypto_panic_rev_1m_2layer.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/panic_rev/crypto_panic_rev_5m.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/rev/versions/crypto_rev_sig_5m.py",
+      "class": "fallback",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/top_lsr/crypto_funding_toplsr_4h.py",
+      "class": "weight",
+      "decision": "migrated",
+      "decision_label": "已迁 weight",
+      "reason": "已按 P4 口径表达：signals/decisions 产出 weight 列，或 manage 调 target_weight()",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/trend_daily/crypto_trend_daily.py",
+      "class": "fallback",
+      "decision": "pending_signature",
+      "decision_label": "待签（迁移候选）",
+      "reason": "迁移会把「逐笔 size_fraction 扣减」换成「权益×target_weight」⇒ **全部历史读数改变**（含 A 股三大生产策略）⇒ 属口径变更，须老板签字后才动；未签前保持原样，且不得再用 size_fraction 读数做跨口径比较",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "crypto/trend_daily/versions/crypto_sw_prio0.py",
+      "class": "fallback",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "crypto/trend_daily/versions/crypto_trend_daily_v2.py",
+      "class": "fallback",
+      "decision": "version_snapshot",
+      "decision_label": "版本快照不迁",
+      "reason": "位于 `versions\\`，是历史版本快照，不随主文件迁移",
+      "active": true,
+      "snapshot": true
+    },
+    {
+      "path": "fut/fut_manage_demo.py",
+      "class": "fallback",
+      "decision": "p3_not_migrate",
+      "decision_label": "P3 不迁",
+      "reason": "本域无 weight 能力（期货引擎 `FutDecision` 5 字段；DEF-20261110-95 已登记不做），继续用 qty/frac",
+      "active": true,
+      "snapshot": false
+    },
+    {
+      "path": "fut/fut_trend_ma.py",
+      "class": "fallback",
+      "decision": "p3_not_migrate",
+      "decision_label": "P3 不迁",
+      "reason": "本域无 weight 能力（期货引擎 `FutDecision` 5 字段；DEF-20261110-95 已登记不做），继续用 qty/frac",
+      "active": true,
+      "snapshot": false
+    }
+  ]
+}
