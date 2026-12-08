@@ -483,6 +483,9 @@ class Experiment:
     #: W24（2026-12-07）：ts 赛道的「禁横截面」静态检查判废明细（[{line, kind, snippet}]）。
     #: 非空 ⇒ `ok=False`、不评价、**不进 SOTA/因子库/判档**；反馈里据此点名并给「改哪一行」。
     cs_violations: list[dict] = field(default_factory=list)
+    #: W26（2026-12-08）：ts 的**逐仓强平点名**（{n, worst:[{instrument, datetime, side, loss, bar_ret}]}）。
+    #: 只有 `TS_blowups>0` 才填；进 rounds.jsonl 与下一轮反馈（把「计数」变成「改哪」）。
+    liq_details: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1826,6 +1829,9 @@ class RdLoop:
         # W24：只有真命中才加键（xs / 干净因子的账**逐字不变** ⇒ 老 run 可逐位对拍）
         if getattr(e, "cs_violations", None):
             d["cs_violation"] = [dict(v) for v in e.cs_violations]
+        # W26：强平点名同理（只在真强平时加键）
+        if getattr(e, "liq_details", None):
+            d["liq_details"] = dict(e.liq_details)
         if self.rank_l1:
             d["l1"] = (e.metrics or {}).get("L1明细")
             d["l2"] = (e.metrics or {}).get("L2模板")

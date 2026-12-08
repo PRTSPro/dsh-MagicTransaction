@@ -784,7 +784,7 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
     lines.append("")
     lines.append(f"回合：{met['TS_trades']} 笔 / 胜率 {met['TS_win_rate']:.1%} / "
                  f"盈亏比 {met['TS_pl']:.2f} / 期望 {met['TS_expectancy']:+.3%} / "
-                 f"中位持有 {met['TS_hold_med']:.0f}h / 年换手 {met['TS_turnover']:.0f}")
+                 f"中位持有 {met['TS_hold_med']:.0f} 根 / 年换手 {met['TS_turnover']:.0f}")
     lines.append(f"费用：{met['TS_fee_drag']:.1%} 净值/年（上限 {FEE_CAP:.0%}）"
                  f" · MAE95 {met['TS_mae_p95']:.2%}")
     lines.append(f"资金费：{met['TS_fund_ann']:+.1%}/年（负=支出）· 含资金费净年化 "

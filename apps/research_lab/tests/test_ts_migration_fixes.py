@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import json
 import sys
@@ -1256,6 +1257,341 @@ def m_cs_guard(out: Path, panel: pd.DataFrame, pf: Path) -> None:
         last[last.find("横截面违规"):][:120] if "横截面违规" in last else "—")
 
 
+def n_hold_goal(out: Path, panel: pd.DataFrame, pf: Path) -> None:
+    """W26：**强平点名**（标的/时点/方向/亏损）+ 四门常量一字未变。
+
+    ⚠️ W28 起「持有中位 ≤8 根」目标已被换掉（→ `o_turnover_goal` 的换手/持有区间），
+    本组只保留与目标无关的两块：liq 点名 + 四门常量。
+    """
+    base = out / "w26"
+    base.mkdir(parents=True, exist_ok=True)
+    fake = FakeLLM(n_tasks=1)
+    loop = mk_ts_loop(base, panel, pf, fake)
+    ev = loop.ev
+
+    from rd_loop import Experiment as _Exp
+    m = {"TS_hold_med": 24.0, "TS_mae_p95": 0.2734, "TS_fee_drag": 0.17, "TS_net_ann": 0.2,
+         "TS_ann": 0.1, "TS_fund_ann": 0.1, "TS_pass_seg": 0, "TS_trades": 1000,
+         "TS_expectancy": 0.001, "TS_dd_ratio": 1.2, "TS_blowups": 0.0,
+         "gates": {"G1": False, "G3": False, "dev_pass": False}}
+
+    # ---------- B1：强平点名（合成面板：一根 −60% 的长仓必然打穿 10% 保证金） ----------
+    idx = pd.date_range("2024-01-01", periods=120, freq="4h")
+    close = np.full((120, 2), 100.0)
+    close[61:, 0] = 40.0                      # A 在第 61 根 −60%
+    liq_panel = pd.DataFrame(
+        {"instrument": np.repeat(["AUSDT", "BUSDT"], 120),
+         "datetime": np.tile(idx, 2),
+         "$close": close.T.reshape(-1),
+         "$high": close.T.reshape(-1), "$low": close.T.reshape(-1)})
+    liq_panel = liq_panel.set_index(["instrument", "datetime"]).sort_index()
+    # 前 70 根一直满仓做多 A
+    expo = pd.Series(0.0, index=liq_panel.index)
+    expo.loc[(slice("AUSDT", "AUSDT"), slice(None))] = 1.0
+    expo.loc[(slice("AUSDT", "AUSDT"), slice(idx[70], None))] = 0.0
+    ev2 = TE.TsEvaluator()
+    ev2.dev = liq_panel
+    d = ev2.liq_details(expo)
+    chk("W26-B1 强平点名：拿到次数 + 最差样本（标的/时点/方向/亏损）",
+        bool(d.get("n")) and bool(d.get("worst"))
+        and d["worst"][0]["instrument"] == "AUSDT"
+        and d["worst"][0]["side"] == 1
+        and float(d["worst"][0]["loss"]) <= -0.1,
+        str(d)[:180])
+    chk("W26-B1 点名时点落在 −60% 那根附近（不是随便一个 bar）",
+        abs(idx.get_loc(pd.Timestamp(d["worst"][0]["datetime"])) - 61) <= 1,
+        d["worst"][0]["datetime"])
+
+    e2 = _Exp(hypothesis=R.Hypothesis(hypothesis="h", mechanism="m2"), tasks=[R.Task(name="m2")],
+              ok=True, metric=-1000.0, metrics={**m, "TS_blowups": 1.0}, path=str(base / "y.py"))
+    e2.liq_details = d
+    ev.feedback(loop, R.Hypothesis(hypothesis="h", mechanism="m2"), [e2])
+    last2 = fake.prompts[-1]
+    chk("W26-B1 反馈点名：标的 + 时点 + 方向 + 亏损 + 「个别币还是结构问题」",
+        "AUSDT" in last2 and "多头" in last2 and "次强平" in last2
+        and "个别币的单根极端行情" in last2, last2[:0] or "")
+
+    # 接线：`run()` 在 TS_blowups>0 时真的挂上 liq_details（monkeypatch evaluate_factor）
+    orig = T.evaluate_factor
+    try:
+        def _fake_eval(s, pnl, cost=None):
+            met = {k: 0.0 for k in TE.TS_MET_KEYS}
+            met.update({"TS_blowups": 1.0, "TS_hold_med": 24.0, "TS_mae_p95": 0.27,
+                        "TS_trades": 10.0, "TS_expectancy": 0.001, "TS_net_ann": 0.1,
+                        "TS_ann": 0.1, "TS_fee_drag": 0.1, "TS_dd_ratio": 1.0,
+                        "TS_pass_seg": 0.0, "TS_score": -1000.0})
+            return pd.Series(met, name="0"), ""
+        T.evaluate_factor = _fake_eval
+        ev2.dev = liq_panel
+        fp = base / "factor_liq.py"
+        fp.write_text('MECHANISM = "liq"\nHYPOTHESIS = "h"\n'
+                      'import pandas as pd\n'
+                      'def calculate_factor(panel):\n'
+                      '    return pd.Series(1.0, index=panel.index)\n',
+                      encoding="utf-8")
+        s_liq = pd.Series(0.0, index=liq_panel.index)
+        s_liq.loc[(slice("AUSDT", "AUSDT"), slice(None))] = 1.0
+        s_liq.loc[(slice("AUSDT", "AUSDT"), slice(idx[70], None))] = 0.0
+        exp_liq = ev2.run(loop, R.Hypothesis(hypothesis="h", mechanism="liq"),
+                          R.Task(name="liq", mechanism="liq"), fp.read_text(encoding="utf-8"), 1, fp)
+    finally:
+        T.evaluate_factor = orig
+    chk("W26-B1 run() 在 TS_blowups>0 时挂上 liq_details（接线不是空转）",
+        bool(getattr(exp_liq, "liq_details", None)), str(getattr(exp_liq, "liq_details", {}))[:120])
+
+    # ---------- C2：四门常量一字未变 ----------
+    chk("W26-C2 MAE 分档表未变（1h=0.10 / 4h=0.20）",
+        dict(T.MAE_GATE_BY_FREQ) == {"1h": 0.10, "4h": 0.20}, str(T.MAE_GATE_BY_FREQ))
+    chk("W26-C2 FEE_CAP/DD_IMPROVE_GATE/PERM_GATE 未变",
+        (T.FEE_CAP, T.DD_IMPROVE_GATE, T.PERM_GATE) == (0.30, 1.6, 90.0),
+        f"{T.FEE_CAP}/{T.DD_IMPROVE_GATE}/{T.PERM_GATE}")
+    chk("W26-C2 「持有/换手」没有变成闸（G1/G3 的判据里不含 hold/turnover）",
+        "hold" not in inspect.getsource(TE.TsEvaluator.dev_gates).lower()
+        and "turnover" not in inspect.getsource(TE.TsEvaluator.dev_gates).lower())
+
+
+def o_turnover_goal(out: Path, panel: pd.DataFrame, pf: Path) -> None:
+    """W28：「年换手 ≤700」+「持有中位 9~12 根」优先目标 + 五数反馈（含 dd_ratio 与距门差距）。
+
+    判据：A1 三处（模板两版/契约/plan）都注入换手目标；A2 持有区间 + 与换手的关系说明；
+    B1 反馈含五数（换手/费用/dd/MAE/持有）+ 每个的差距；B2 `dd<1.6` 时给因子 MDD vs 基准 MDD；
+    C2 四门常量一字未变、「换手 ≤700」不是闸。
+    """
+    base = out / "w28"
+    base.mkdir(parents=True, exist_ok=True)
+    fake = FakeLLM(n_tasks=1)
+    loop = mk_ts_loop(base, panel, pf, fake)
+    ev = loop.ev
+
+    # ---------- A1/A2：模板两版 / 契约 / plan 四段 ----------
+    sc = TE.TsEvaluator().scenario_block(loop)
+    sc_tools = TE.TsEvaluator(tools=True).scenario_block(loop)
+    ct = ev.contract(loop)
+    pl = ev.rules_block(loop)
+    keys = ("年换手 ≤ 700", "TS_turnover", "9~12", "TS_hold_med")
+    for nm, txt in (("模板", sc), ("模板(有工具版)", sc_tools), ("契约", ct), ("plan 段", pl)):
+        chk(f"W28-A1 {nm}含「年换手 ≤700」+ 持有 9~12 根区间 + 两个读数名",
+            all(k in txt for k in keys), str([k for k in keys if k not in txt]))
+    chk("W28-A2 写清「换手是主目标、持有只是代理」+ 关系（同一 H 份额差 2.4 倍 / fee = 3.504/H）",
+        "代理" in ct and "2.4 倍" in ct and "3.504" in ct, ct[:0] or "")
+    chk("W28-A2 冲突规则写死为「以 ③ 为准」+「② 不能为 ① 牺牲」+ 换机制",
+        "以 ③ 为准" in ct and "② 不能为 ① 牺牲" in ct and "换机制" in ct)
+    chk("W28-A2 明写「换手不是越低越好 / 0 成交垫底」（防止用空仓凑低换手）",
+        "0 成交" in sc and "垫底" in sc)
+    chk("W28-A2 旧目标「持有 ≤8 根」已从四处移除（不许两个目标并存打架）",
+        all(("持有中位 ≤ 8 根" not in t) and ("≤8 根" not in t) for t in (sc, sc_tools, ct, pl)))
+
+    # ---------- B1/B2：五数 + 距门差距（差 → 给 MDD） ----------
+    from rd_loop import Experiment as _Exp
+    m = {"TS_turnover": 1499.0, "TS_fee_drag": 0.5998, "TS_dd_ratio": 1.19,
+         "TS_dd_base": -0.62, "TS_mdd": -0.52, "TS_mae_p95": 0.0874, "TS_hold_med": 3.0,
+         "TS_net_ann": -0.58, "TS_ann": -0.63, "TS_fund_ann": 0.1, "TS_pass_seg": 0,
+         "TS_trades": 6000, "TS_expectancy": -0.001, "TS_blowups": 0.0,
+         "gates": {"G1": False, "G3": False, "dev_pass": False}}
+    e1 = _Exp(hypothesis=R.Hypothesis(hypothesis="h", mechanism="m"), tasks=[R.Task(name="m")],
+              ok=True, metric=-1000.0, metrics=m, path=str(base / "x.py"))
+    ev.feedback(loop, R.Hypothesis(hypothesis="h", mechanism="m"), [e1])
+    last = fake.prompts[-1] if fake.prompts else ""
+    chk("W28-B1 反馈含五数：换手 / 费用 / dd / MAE / 持有",
+        all(k in last for k in ("年换手=1,499", "费用=0.5998", "DD改善=1.19",
+                                "MAE95=0.0874", "持有中位=3 根")),
+        str([k for k in ("年换手=1,499", "费用=0.5998", "DD改善=1.19", "MAE95=0.0874",
+                          "持有中位=3 根") if k not in last]))
+    chk("W28-B1 换手带距目标差距（超 799）", "超 799" in last)
+    chk("W28-B1 dd 带距门差距（差 0.41）", "差 0.41" in last)
+    chk("W28-B2 dd<1.6 时给具体 MDD（因子 / 基准 / 要 ≤ 多少才够 1.6×）",
+        "因子 MDD -52.00%" in last and "等权买入持有 -62.00%" in last
+        and "要 ≤ -38.75%" in last)
+    chk("W28-A2 持有偏短给「只要换手达标就不必为凑③拖长」",
+        "偏短" in last and "不必为凑 ③ 拖长持有" in last)
+
+    # 合格路径：五条都打 ✅（不是只会报差）
+    _mg = T.mae_gate()            # 合成面板是 1h ⇒ 门 0.10，别把 4h 的 0.20 写死进断言
+    _m_ok = round(_mg / 2, 4)
+    m2 = {**m, "TS_turnover": 650.0, "TS_fee_drag": 0.26, "TS_dd_ratio": 2.0,
+          "TS_mae_p95": _m_ok, "TS_hold_med": 10.0}
+    e2 = _Exp(hypothesis=R.Hypothesis(hypothesis="h2", mechanism="m2"), tasks=[R.Task(name="m2")],
+              ok=True, metric=-1000.0, metrics=m2, path=str(base / "y2.py"))
+    ev.feedback(loop, R.Hypothesis(hypothesis="h2", mechanism="m2"), [e2])
+    last2 = fake.prompts[-1]
+    _want = ("年换手=650 ✅", "费用=0.2600 ✅", "DD改善=2.00× ✅",
+             f"MAE95={_m_ok:.4f} ✅", "持有中位=10 根 ✅")
+    chk("W28-B1 全部达标时五条都打 ✅", all(k in last2 for k in _want),
+        f"门={_mg} " + str([k for k in _want if k not in last2]))
+
+    # ---------- C2：四门常量 + 不是闸 ----------
+    chk("W28-C2 MAE 分档表未变（1h=0.10 / 4h=0.20）",
+        dict(T.MAE_GATE_BY_FREQ) == {"1h": 0.10, "4h": 0.20}, str(T.MAE_GATE_BY_FREQ))
+    chk("W28-C2 FEE_CAP/DD_IMPROVE_GATE/PERM_GATE 未变",
+        (T.FEE_CAP, T.DD_IMPROVE_GATE, T.PERM_GATE) == (0.30, 1.6, 90.0),
+        f"{T.FEE_CAP}/{T.DD_IMPROVE_GATE}/{T.PERM_GATE}")
+    chk("W28-C2 目标没进判据侧（ts_core_eval 里没有 TURNOVER_TARGET / 换手目标常量）",
+        "TURNOVER_TARGET" not in inspect.getsource(T),
+        "ts_core_eval 出现 TURNOVER_TARGET 说明目标被写成闸了")
+    import ts_gate as TG
+    chk("W28-C2 目标没进 ts_gate（四门计数不含换手/持有）",
+        "TURNOVER_TARGET" not in inspect.getsource(TG)
+        and "hold_med" not in inspect.getsource(TG))
+    chk("W28-C2 dev_gates 源码不含 turnover/hold（G1/G3 一字未动）",
+        "turnover" not in inspect.getsource(TE.TsEvaluator.dev_gates).lower()
+        and "hold" not in inspect.getsource(TE.TsEvaluator.dev_gates).lower())
+
+
+def p_drawdown_goal(out: Path, panel: pd.DataFrame, pf: Path) -> None:
+    """W29：控回撤目标（因子 MDD ≤60%）+ **允许空仓/降敞口** + 反馈给 MDD/基准/需要压到多少。
+
+    判据：A1 三处注入 MDD 目标 + 换算；A2 优先级与冲突规则写死；B1 模板含「允许空仓/降敞口」且 `MAX_HOLD` 未改；
+    B2 反馈每轮给 因子 MDD/基准 MDD/dd/差距/需要 ≤ 多少 + 敞口与空仓占比；C2 四门常量未变、MDD 目标不是闸。
+    """
+    base = out / "w29"
+    base.mkdir(parents=True, exist_ok=True)
+    fake = FakeLLM(n_tasks=1)
+    loop = mk_ts_loop(base, panel, pf, fake)
+    ev = loop.ev
+
+    # ---------- A1/A2：模板两版 / 契约 / plan ----------
+    sc = TE.TsEvaluator().scenario_block(loop)
+    sc_tools = TE.TsEvaluator(tools=True).scenario_block(loop)
+    ct = ev.contract(loop)
+    pl = ev.rules_block(loop)
+    keys = ("因子 MDD ≤ 60%", "59.7", "dd_ratio = |基准 MDD| / |因子 MDD|")
+    for nm, txt in (("模板", sc), ("模板(有工具版)", sc_tools), ("契约", ct), ("plan 段", pl)):
+        chk(f"W29-A1 {nm}含「因子 MDD ≤60%」+ 换算（59.7%）",
+            all(k in txt for k in keys), str([k for k in keys if k not in txt]))
+    chk("W29-A2 优先级写死：控回撤与双正并列第一、缺一不可 + 「为什么正交（ρ=+0.16）」",
+        "并列第一" in ct and "缺一不可" in ct and "+0.16" in ct, ct[:0] or "")
+    chk("W29-A2 说明「降换手/缩持有不会改善 dd」（正交）并给做法",
+        "不会改善" in ct and "清仓" in ct)
+
+    # ---------- B1：允许空仓/降敞口 + MAX_HOLD 未改 ----------
+    for nm, txt in (("模板", sc), ("模板(有工具版)", sc_tools), ("契约", ct), ("plan 段", pl)):
+        chk(f"W29-B1 {nm}含「允许空仓/降敞口」原文",
+            ("允许空仓" in txt) and ("exposure = 0" in txt or "exposure=0" in txt), txt[:0] or "")
+    chk("W29-B1 `MAX_HOLD` 未被改（仓位上限仍是 10）", T.MAX_HOLD == 10, str(T.MAX_HOLD))
+    chk("W29-B1 老口径「必须有仓位」已放宽为「必须有回合（空仓可以有）」",
+        "必须有**回合**" in sc and "空仓可以有" in sc)
+    chk("W29-B1 写了空仓的代价与评分下限（空仓期间不赚钱 / 1.2× 是评分不是判据）",
+        "空仓期间不赚钱" in sc and "评分" in sc and "1.2×" in sc)
+
+    # ---------- B2：反馈（差 / 合格 两种都带 MDD 具体数） ----------
+    from rd_loop import Experiment as _Exp
+    m_bad = {"TS_turnover": 482.0, "TS_fee_drag": 0.1928, "TS_dd_ratio": 1.08,
+             "TS_dd_base": -0.9552, "TS_mdd": -0.884, "TS_mae_p95": 0.1598, "TS_hold_med": 11.0,
+             "TS_expo_mean": 1.93, "TS_flat_bar": 0.12, "TS_flat_frac": 0.31,
+             "TS_net_ann": -0.37, "TS_ann": -0.35, "TS_fund_ann": 0.08, "TS_pass_seg": 0,
+             "TS_trades": 900, "TS_expectancy": -0.001, "TS_blowups": 0.0,
+             "gates": {"G1": False, "G3": False, "dev_pass": False}}
+    e_bad = _Exp(hypothesis=R.Hypothesis(hypothesis="h", mechanism="mdd"),
+                 tasks=[R.Task(name="mdd")], ok=True, metric=-1000.0, metrics=m_bad,
+                 path=str(base / "x.py"))
+    ev.feedback(loop, R.Hypothesis(hypothesis="h", mechanism="mdd"), [e_bad])
+    last = fake.prompts[-1] if fake.prompts else ""
+    chk("W29-B2 反馈含 dd_ratio + 差距 + 因子 MDD + 基准 MDD + 「要 ≤ 多少」",
+        "DD改善=1.08×" in last and "差 0.52" in last and "因子 MDD -88.40%" in last
+        and "等权买入持有 -95.52%" in last and "要 ≤ -59.70%" in last,
+        str([k for k in ("DD改善=1.08×", "差 0.52", "因子 MDD -88.40%", "等权买入持有 -95.52%",
+                          "要 ≤ -59.70%") if k not in last]))
+    chk("W29-B2 反馈含敞口与空仓占比（空仓到底被用了多少）",
+        "平均名义敞口=1.93×" in last and "空仓 bar 12%" in last and "空仓格 31%" in last,
+        last[:0] or "")
+
+    # 合格路径也带 MDD 具体数（不是只在 ❌ 时才给）
+    m_ok = {**m_bad, "TS_dd_ratio": 2.05, "TS_mdd": -0.466}
+    e_ok = _Exp(hypothesis=R.Hypothesis(hypothesis="h2", mechanism="mdd2"),
+                tasks=[R.Task(name="mdd2")], ok=True, metric=-1000.0, metrics=m_ok,
+                path=str(base / "y.py"))
+    ev.feedback(loop, R.Hypothesis(hypothesis="h2", mechanism="mdd2"), [e_ok])
+    last2 = fake.prompts[-1]
+    chk("W29-B2 dd 达标时**也**给因子 MDD / 基准（每轮都给，不只在失败时）",
+        "DD改善=2.05× ✅" in last2 and "因子 MDD -46.60%" in last2 and "-95.52%" in last2,
+        last2[:0] or "")
+
+    # ---------- B1 接线：run() 真的算空仓占比（前半段空仓 ⇒ flat_bar≈0.5） ----------
+    orig = T.evaluate_factor
+    try:
+        def _fake_eval(s, pnl, cost=None):
+            met = {k: 0.0 for k in TE.TS_MET_KEYS}
+            met.update({"TS_trades": 10.0, "TS_expectancy": 0.001, "TS_score": 0.0,
+                        "TS_hold_med": 5.0})
+            return pd.Series(met, name="0"), ""
+        T.evaluate_factor = _fake_eval
+        fp = base / "factor_flat.py"
+        fp.write_text('MECHANISM = "flat"\nHYPOTHESIS = "h"\n'
+                      'import pandas as pd\n'
+                      'def calculate_factor(panel):\n'
+                      '    idx = panel.index\n'
+                      '    dt = idx.get_level_values(1)\n'
+                      '    cut = dt.min() + (dt.max() - dt.min()) / 2\n'
+                      '    return pd.Series((dt > cut).astype(float), index=idx)\n',
+                      encoding="utf-8")
+        exp_flat = ev.run(loop, R.Hypothesis(hypothesis="h", mechanism="flat"),
+                          R.Task(name="flat", mechanism="flat"),
+                          fp.read_text(encoding="utf-8"), 1, fp)
+    finally:
+        T.evaluate_factor = orig
+    _fb = (exp_flat.metrics or {}).get("TS_flat_bar")
+    _ff = (exp_flat.metrics or {}).get("TS_flat_frac")
+    chk("W29-B1 run() 真算空仓占比（前半段空仓 ⇒ flat_bar≈0.5、flat_frac≈0.5）",
+        _fb is not None and _ff is not None and 0.4 <= float(_fb) <= 0.6 and 0.4 <= float(_ff) <= 0.6,
+        f"flat_bar={_fb} flat_frac={_ff}")
+    chk("W29-B1 空仓占比进 rounds.jsonl 白名单（TS_flat_bar/TS_flat_frac）",
+        "TS_flat_bar" in TE.TS_MET_KEYS and "TS_flat_frac" in TE.TS_MET_KEYS)
+
+    # ---------- C2：四门常量 + MDD 目标不是闸 ----------
+    import ts_gate as TG
+    chk("W29-C2 MAE 分档表未变（1h=0.10 / 4h=0.20）",
+        dict(T.MAE_GATE_BY_FREQ) == {"1h": 0.10, "4h": 0.20}, str(T.MAE_GATE_BY_FREQ))
+    chk("W29-C2 FEE_CAP/DD_IMPROVE_GATE/PERM_GATE 未变",
+        (T.FEE_CAP, T.DD_IMPROVE_GATE, T.PERM_GATE) == (0.30, 1.6, 90.0),
+        f"{T.FEE_CAP}/{T.DD_IMPROVE_GATE}/{T.PERM_GATE}")
+    chk("W29-C2 「MDD ≤60%」不是闸（ts_core_eval / ts_gate / dev_gates 源码不含 MDD_TARGET）",
+        "MDD_TARGET" not in inspect.getsource(T)
+        and "MDD_TARGET" not in inspect.getsource(TE.TsEvaluator.dev_gates)
+        and "MDD_TARGET" not in inspect.getsource(TG))
+    chk("W29-C2 MIN_AVG_NOTIONAL（评分下限）一字未变 —— 没借「允许空仓」偷偷放宽评分口径",
+        float(T.MIN_AVG_NOTIONAL) == 1.2, str(T.MIN_AVG_NOTIONAL))
+
+
+def q_resid_fields(out: Path, panel: pd.DataFrame, pf: Path) -> None:
+    """W32：残差化两列进字段卡/模板 —— **数据层算好，模型直接用**（不许模型自己再残差化一遍）。
+
+    判据：B1 字段卡列出两列 + 用途 + 「当一维用」+ 列清单 = 面板真实列（评价器不自己造列）；
+          B1 两版模板都有「优先用 `$*_resid`」、都写明两列互为镜像、都保留「给维度、不给答案」（不写死假设）；
+          B1 残差化算法不在评价器里（只在面板构建脚本 ⇒ 模型看不到也改不了口径）。
+    """
+    base = out / "w32"
+    base.mkdir(parents=True, exist_ok=True)
+    fake = FakeLLM(n_tasks=1)
+    p2 = panel.copy()                       # 模拟 W32 新面板（补上两列）
+    p2["$trades_resid"] = np.sin(np.arange(len(p2)) / 7.0)
+    p2["$sz_resid"] = np.cos(np.arange(len(p2)) / 11.0)
+    pf2 = base / "panel32.parquet"
+    p2.to_parquet(pf2)
+    loop = mk_ts_loop(base, p2, pf2, fake)
+
+    ft = loop.fields_text_for
+    for k in ("$trades_resid", "$sz_resid", "当一维用", "对 `$qv` 的"):
+        chk(f"W32-B1 字段卡含「{k}」", k in ft, "" if k in ft else ft[-260:])
+    chk("W32-B1 字段卡列清单 = 面板真实列（两列自动进清单，评价器不造列）",
+        set(loop.ev.cols) == set(p2.columns),
+        str(sorted(set(p2.columns) ^ set(loop.ev.cols))))
+
+    sc = TE.TsEvaluator().scenario_block(loop)
+    sc_tools = TE.TsEvaluator(tools=True).scenario_block(loop)
+    for nm, txt in (("模板", sc), ("模板(有工具版)", sc_tools)):
+        chk(f"W32-B1 {nm}含「优先用 `$*_resid`」与两列名",
+            "优先用 `$*_resid`" in txt and "$trades_resid" in txt and "$sz_resid" in txt,
+            str([k for k in ("优先用 `$*_resid`", "$trades_resid", "$sz_resid") if k not in txt]))
+        chk(f"W32-B1 {nm}写明两列互为镜像、当一维用", "镜像" in txt and "一维" in txt)
+        chk(f"W32-B1 {nm}仍不写死假设（给维度、不给答案 / 不要为了用而硬加）",
+            "给维度、不给答案" in txt and "不要为了用而硬加" in txt)
+        chk(f"W32-B1 {nm}写明残差化的口径（60 天窗口 / 只用 t 之前）",
+            "60 天" in txt and "t 之前" in txt)
+    chk("W32-B1 残差化算法不在评价器里（口径只在构建脚本，模型改不到）",
+        "log1p" not in inspect.getsource(TE.TsEvaluator.fields_text)
+        and "rolling" not in inspect.getsource(TE.TsEvaluator.fields_text))
+
+
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     T.PERM_N = 3                     # 测试降置换次数（两侧同口径，只影响耗时）
@@ -1280,7 +1616,11 @@ def main() -> int:
                    lambda o: j_sota_and_margin(o, panel, pf),
                    lambda o: k_freq_guard(o, panel, pf),
                    lambda o: l_mae_tier(o, panel, pf),
-                   lambda o: m_cs_guard(o, panel, pf)):
+                   lambda o: m_cs_guard(o, panel, pf),
+                   lambda o: n_hold_goal(o, panel, pf),
+                   lambda o: o_turnover_goal(o, panel, pf),
+                   lambda o: p_drawdown_goal(o, panel, pf),
+                   lambda o: q_resid_fields(o, panel, pf)):
             fn(root)
     print()
     if FAILS:

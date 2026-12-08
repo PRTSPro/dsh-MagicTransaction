@@ -76,6 +76,9 @@ TS_MET_KEYS = (
     # W21：持有期（中位，**bar 数**）此前没进白名单 ⇒ 历史 run 读不出「持了多久」，
     # 换频率时没法回答「MAX_HOLD=10 根 = 多少小时才合理」。补进白名单（只报不判）。
     "TS_hold_med",
+    # W28：基准 MDD（同 2× 敞口等权买入持有）落账 —— 反馈要报「因子 MDD vs 基准 MDD」，
+    # 报告也要能复算 dd_ratio 与「因子 MDD 要 ≤ 多少才够 1.6×」。只报不判。
+    "TS_dd_base",
     # W22：本次评价用的 MAE95 门（1h=0.10 / 4h=0.20）—— 落账，回看时不用猜当时用的哪档
     "TS_mae_gate",
     # W15（C）：`TS_min_perm`（三段里最差的置换分位）漏了 ⇒ W14 只能算「过段 6 条件」里的 5 条，
@@ -85,6 +88,8 @@ TS_MET_KEYS = (
     "TS_gross_up", "TS_gross_dn", "TS_gross_note",
     # W20：毛腿合计（全期零成本简单年化）—— 与 `TS_fee_drag` 同量纲，判「盖不盖得住费用」
     "TS_gross_all",
+    # W29：空仓/降敞口的实际使用量（控回撤的唯一抓手）—— 只报不判
+    "TS_flat_bar", "TS_flat_frac",
 )
 
 #: W15（F2）：**best 选取规则**（`TS_score` 不再参与排序）。
@@ -216,6 +221,182 @@ CS_RULES = (
     "**为什么**：跨标的分位会把仓位集中到极少数标的（W23 实测：10 个仓位实际只用中位 **2** 个标的，"
     "费用 8.77% vs 纯时序 1.42%），那是 regime 赌注，不是本赛道的 alpha。")
 
+#: W28：「年换手 ≤ 700」+「持有中位 9~12 根」优先目标 —— **只报不判**（不是闸；要变成闸得老板拍板）。
+#: 依据（W27 受控扫描，2026-12-08）：`fee = 3.504 / H`（全换手，H=1..20 实测最大误差 0.2%）⇒
+#: 费用只由**换手**决定；「持有几根」只是换手的**代理**，同一个 H 在**不同等效翻转份额**下费用差 2.4 倍
+#: （W21 0.42 / W24 0.58 / W26 0.69）—— 所以把目标钉在**与份额无关的可判数字**上：年换手 ≤700
+#: （`fee_drag = 年换手 × 单边成本 4bp` ⇒ 0.28，对 0.30 的费用门留 0.02 余量）。
+#: ⚠️ 「持有 ≤8 根」（W26）**已废**：W27 实测它偏左 2~4 根（W26 那批份额 0.69，H=8 时 fee≈0.302 正好擦线）。
+TURNOVER_TARGET = 700.0        # 年换手（净值倍数/年）；700 × 0.0004 = 0.28 = fee_drag
+HOLD_LO, HOLD_HI = 9.0, 12.0   # 根（4h ⇒ 36~48 小时）；换手目标的**代理**，冲突时以换手为准
+TURNOVER_GOAL = (
+    "**成本侧目标（优先级见上：③ 换手 → ④ 持有）**："
+    "③ **年换手 ≤ 700**（`TS_turnover`；⇒ `fee_drag ≈ 0.28`，对 0.30 的费用门留 0.02 余量）；"
+    "④ **持有中位 9~12 根**（4h = 36~48 小时；`TS_hold_med`）—— ③ 的**代理**，不是独立目标。"
+    "**为什么以 ③ 为主目标**：费用只由换手决定（`fee_drag = 年换手 × 单边成本 4bp`），"
+    "而「持有几根」只是它的代理 —— 2026-12-08 受控扫描实测 `fee = 3.504 / H`（全换手 20 档、误差 ≤0.2%），"
+    "但同一 H 在不同「等效翻转份额」下差 **2.4 倍**（W21 0.42 / W24 0.58 / W26 0.69）"
+    "⇒ 上一批的「6~8 根」**偏左 2~4 根**（那批份额 0.69，H=8 时 fee≈0.302 正好擦线）。"
+    "**④ 的由来**：份额 0.69 时 700 换手 ≈ 8.6 根、留 20% 余量 ⇒ **9 根起**；"
+    "MAE 侧要到 12.5~16.2 根才顶 0.20 的门（随信号浮动）⇒ 取交集 **9~12 根**。"
+    "若你的份额天然更低（换手小），5~6 根也能过 ③ —— **以 ③ 的实际读数为准，别为凑 ④ 把回合拖长**。"
+    "**冲突时怎么办**（写死，与上面的四条并用）：③ 与 ④ 冲突 **以 ③ 为准**（例：持有 5 根但换手 650 合格 ⇒ 合格，"
+    "不许为了落进 9~12 把持有拖到 MAE 顶门）；但 **② 不能为 ① 牺牲**：不许砍到 0 成交或一直空仓来凑低费用。"
+    "⚠️ 换手不是越低越好：0 成交的 `fee=0` 但会被判垫底 —— 必须有回合。")
+
+
+#: W29：「控回撤（因子 MDD ≤60%）」优先目标 + **明确允许空仓/降敞口** —— 只报不判（不是闸）。
+#: 依据（W28 实测，2026-12-08）：`fee` 15/24、`MAE` 13/24 **已经可解**，只有 **`dd_ratio≥1.6` 是 0/24**
+#: （中位 0.99、最大 1.088）；而三批 69 因子秩相关显示 **持有↔dd 只有 +0.16**（几乎正交）
+#: ⇒ 降换手/缩持有**不会**改善回撤，必须单独打（状态不利时清仓/降敞口）。
+#: 换算：`dd_ratio = |基准 MDD| / |因子 MDD|`，基准 ≈ −95.5% ⇒ 1.6 ⇔ |因子 MDD| ≤ 59.7%（取整 **60%**）。
+MDD_TARGET = 0.60             # |因子 MDD| ≤ 60%（≈ dd_ratio ≥ 1.6；基准每轮反馈给实际值）
+MDD_GOAL = (
+    "**优先目标（四条，按优先级；都不是硬门）**："
+    "① **控回撤：因子 MDD ≤ 60%**（等价 `dd_ratio ≥ 1.6`）。"
+    "换算写死：`dd_ratio = |基准 MDD| / |因子 MDD|`，基准（同 2× 敞口等权买入持有）≈ **−95.5%** "
+    "⇒ 要 1.6 就得 |因子 MDD| ≤ 95.5/1.6 = **59.7%**，取整 **60%**；每轮反馈会给**当轮实际基准 MDD**与"
+    "「因子 MDD 要 ≤ 多少才够」，按实际值算。"
+    "**为什么它排第一**：G3 三门里 `fee≤0.30`（62%）与 `mae≤0.20`（54%）**已经可解**，"
+    "**只有 `dd≥1.6` 是 0/24**（2026-12-08 实测）；而且它**与持有期几乎正交**"
+    "（三批 69 因子秩相关 ρ=**+0.16**）—— 降换手/缩持有 **不会改善** 它，必须单独打。"
+    "② **双正且盖费**：涨段/跌段都赚，且毛腿合计 ≥ 费用（余量 ≥ 0）；"
+    "③ **年换手 ≤ 700**（`TS_turnover`；⇒ `fee_drag ≈ 0.28`，对 0.30 留 0.02 余量）；"
+    "④ **持有中位 9~12 根**（`TS_hold_med`）—— ③ 的**代理**。"
+    "**🔴 允许空仓 / 降敞口（本批关键）**：为了控回撤，**允许 `exposure = 0`（空仓）或整体降敞口** —— "
+    "例如「波动分位 > 0.9 时清仓」「趋势破位才做、趋势内空仓」「`exposure = exposure * 0.5`」。"
+    "代价要认：**空仓期间不赚钱**，所以只在**不利状态**用，别长期躺平。"
+    "评分口径会给 `平均名义敞口`（满仓 = 2.0×，低于 **1.2×** 会被标「资金利用率不足」——"
+    "那是**评分**不是判据）⇒ 空仓 bar 大致别超 **40%**。"
+    "⚠️ **空仓 ≠ 不交易**：仍必须有回合（0 成交的因子垫底）。"
+    "**冲突时怎么办**（写死）：① 与 ② **并列第一、缺一不可**（只控回撤会变成躺平；只双正过不了 dd）；"
+    "③ 与 ④ 冲突 **以 ③ 为准**；**② 不能为 ① 牺牲**（不许用「一直空仓」换低 MDD，那 gross=0、回合=0）；"
+    "两步都不成立就**换机制**。")
+
+
+def hold_text(m: dict) -> str:
+    """反馈里「持有 vs 目标区间 9~12 根」这一行（含差距；缺读数照实写「缺」）。"""
+    h = (m or {}).get("TS_hold_med")
+    tgt = f"{HOLD_LO:g}~{HOLD_HI:g} 根"
+    miss = f"持有中位=缺（目标 {tgt}；③ 是换手代理）"
+    if h is None or (isinstance(h, float) and h != h):
+        return miss
+    try:
+        hv = float(h)
+    except (TypeError, ValueError):
+        return miss
+    if HOLD_LO <= hv <= HOLD_HI:
+        return f"持有中位={hv:g} 根 ✅（目标 {tgt}）"
+    if hv < HOLD_LO:
+        return (f"持有中位={hv:g} 根 ⚠️偏短（目标 {tgt}，少 {HOLD_LO - hv:g} 根；"
+                f"③ 只是换手代理 —— 只要 ② 换手达标就不必为凑 ③ 拖长持有）")
+    return (f"持有中位={hv:g} 根 ❌偏长（目标 {tgt}，**多 {hv - HOLD_HI:g} 根**；"
+            f"持有越长 MAE 越高 ⇒ 会顶 0.20 的门）")
+
+
+def turnover_text(m: dict) -> str:
+    """反馈里「年换手 vs 目标 700」这一行（`fee_drag = 换手 × 4bp` 同源，与份额无关）。"""
+    v = (m or {}).get("TS_turnover")
+    tgt = TURNOVER_TARGET
+    if v is None or (isinstance(v, float) and v != v):
+        return f"年换手=缺（目标 ≤{tgt:,.0f}，≈fee {tgt * T.COST_MAKER:.2f}）"
+    try:
+        vv = float(v)
+    except (TypeError, ValueError):
+        return f"年换手=缺（目标 ≤{tgt:,.0f}，≈fee {tgt * T.COST_MAKER:.2f}）"
+    if vv <= tgt:
+        return f"年换手={vv:,.0f} ✅（目标 ≤{tgt:,.0f}，余量 {tgt - vv:,.0f}）"
+    return (f"年换手={vv:,.0f} ❌（目标 ≤{tgt:,.0f}，**超 {vv - tgt:,.0f}**；"
+            f"≈fee {vv * T.COST_MAKER:.2f} vs 门 {T.FEE_CAP:.2f}）")
+
+
+def fee_text(m: dict) -> str:
+    """反馈里「费用 vs 门 0.30」这一行（门值用运行时 `T.FEE_CAP`，不写死）。"""
+    gate = T.FEE_CAP
+    v = (m or {}).get("TS_fee_drag")
+    if v is None or (isinstance(v, float) and v != v):
+        return f"费用=缺（门 {gate:.2f}）"
+    try:
+        vv = float(v)
+    except (TypeError, ValueError):
+        return f"费用=缺（门 {gate:.2f}）"
+    if vv <= gate:
+        return f"费用={vv:.4f} ✅（门 {gate:.2f}，余量 {gate - vv:.4f}）"
+    return f"费用={vv:.4f} ❌（门 {gate:.2f}，**超 {vv - gate:.4f}**）"
+
+
+def dd_text(m: dict) -> str:
+    """W28/W29：反馈里「dd_ratio vs 门 1.6」**每一轮都给**因子 MDD / 基准 MDD / 差距 / 需要压到多少。
+
+    为什么必须给具体 MDD：G3 的第三门是「相对同 2× 敞口等权买入持有的回撤改善」——
+    模型只看到「1.19 < 1.6」时无从下手（W27 实测：合成换手机器 80 个点全档 0.96~1.19，
+    换手率再怎么调也凑不出来；W28 实测 24 个因子 dd 全在 0.96~1.09）。
+    给出「因子 MDD 要 ≤ X%」它才知道该压回撤（W29 的第一步）。
+    """
+    gate = T.DD_IMPROVE_GATE
+    dd = (m or {}).get("TS_dd_ratio")
+    base, mdd = (m or {}).get("TS_dd_base"), (m or {}).get("TS_mdd")
+    tail = ""
+    try:
+        if base is not None and mdd is not None and float(base) < 0:
+            tail = (f" —— 因子 MDD {float(mdd):.2%} vs 同 2× 敞口等权买入持有 {float(base):.2%}"
+                    f"（因子 MDD 要 ≤ {float(base) / gate:.2%} 才够 {gate:.1f}×）")
+    except (TypeError, ValueError):
+        tail = ""
+    if dd is None or (isinstance(dd, float) and dd != dd):
+        return f"DD改善=缺（门 {gate:.1f}×）" + tail
+    try:
+        dv = float(dd)
+    except (TypeError, ValueError):
+        return f"DD改善=缺（门 {gate:.1f}×）" + tail
+    if dv >= gate:
+        return f"DD改善={dv:.2f}× ✅（门 {gate:.1f}×，余量 {dv - gate:.2f}×）" + tail
+    return f"DD改善={dv:.2f}× ❌（门 {gate:.1f}×，**差 {gate - dv:.2f}×**）" + tail
+
+
+def expo_text(m: dict) -> str:
+    """W29：反馈里「敞口 / 空仓」这一行 —— 空仓与降敞口到底被用了多少（只报不判）。
+
+    `TS_expo_mean` = 平均名义敞口（满仓 = `MAX_HOLD × 0.1 × LEV` = 2.0×）；评分口径（**不是判据**）
+    在 < `MIN_AVG_NOTIONAL`(1.2×) 时标「资金利用率不足」。`TS_flat_bar` = 完全空仓的 bar 占比，
+    `TS_flat_frac` = 空仓的 (标的,bar) 格占比。
+    """
+    floor = float(T.MIN_AVG_NOTIONAL)
+    e = (m or {}).get("TS_expo_mean")
+    fb, ff = (m or {}).get("TS_flat_bar"), (m or {}).get("TS_flat_frac")
+    if e is None or (isinstance(e, float) and e != e):
+        return f"敞口=缺（满仓 2.0×；评分下限 {floor:.1f}×）"
+    try:
+        ev = float(e)
+    except (TypeError, ValueError):
+        return f"敞口=缺（满仓 2.0×；评分下限 {floor:.1f}×）"
+    s = (f"平均名义敞口={ev:.2f}×（满仓 2.0×；评分下限 {floor:.1f}×，"
+         + (f"余量 {ev - floor:.2f}×）" if ev >= floor else f"**低 {floor - ev:.2f}×**——评分口径不是闸）"))
+    try:
+        if fb is not None:
+            s += f" · 空仓 bar {float(fb):.0%}"
+        if ff is not None:
+            s += f" · 空仓格 {float(ff):.0%}"
+    except (TypeError, ValueError):
+        pass
+    return s
+
+
+def mae_text(m: dict) -> str:
+    """反馈里「MAE vs 门」这一行（距门差距 + 是否过关）。门值用运行时 `T.mae_gate()`，不写死。"""
+    gate = T.mae_gate()
+    v = (m or {}).get("TS_mae_p95")
+    if v is None or (isinstance(v, float) and v != v):
+        return f"MAE95=缺（门 {gate:.2f}）"
+    try:
+        vv = float(v)
+    except (TypeError, ValueError):
+        return f"MAE95=缺（门 {gate:.2f}）"
+    if vv <= gate:
+        return f"MAE95={vv:.4f} ✅（门 {gate:.2f}，余量 {gate - vv:.4f}）"
+    return f"MAE95={vv:.4f} ❌（门 {gate:.2f}，**超 {vv - gate:.4f}**）"
+
+
 
 
 def _load_factor(path: Path):
@@ -346,11 +527,13 @@ class TsEvaluator(Evaluator):
                 + CS_RULES +
                 "**禁前视**：分位/标准化/秩必须 rolling 计算（第 t 根只能用 t 及之前），"
                 "严禁对全样本直接 `rank(pct=True)` / `qcut` / 整体 zscore。"
-                # W19/W20：优先目标（不是硬门）
+                # W19/W20：优先目标（不是硬门）；W26 追加「持有 ≤8 根」与冲突规则
                 "**优先目标**：`TS_gross_up` 与 `TS_gross_dn` **双正**，**且** 毛腿合计 "
                 "`TS_gross_all`（全期零成本简单年化）**≥** 费用 `TS_fee_drag`（年换手×单边成本）"
                 "⇒ 余量 = `TS_gross_all − TS_fee_drag` ≥ 0；"
-                "涨日赚跌日亏 = long-beta（池子的镜像，不是 alpha）。")
+                "涨日赚跌日亏 = long-beta（池子的镜像，不是 alpha）。"
+                # W28：持有 ≤8 根 → 年换手 ≤700 + 持有 9~12 根；W29：再叠「控回撤 MDD ≤60% + 允许空仓」
+                + MDD_GOAL + TURNOVER_GOAL)
 
     def rules_block(self, loop) -> str:
         """W24：`plan()` 的赛道硬约束段（只 ts 有；xs 的 plan prompt 逐字不变）。
@@ -360,12 +543,25 @@ class TsEvaluator(Evaluator):
         假设→规格这一步也要把禁止清单和合法替代摆出来。
         """
         return ("# 🔴 赛道硬约束（拆出的每个因子规格都必须在这条线内，违反即判废）\n"
-                + CS_RULES + "\n")
+                + CS_RULES + "\n"
+                # W26/W28/W29：目标也要在「拆规格」这一步摆出来 —— 否则规格里根本没有「回撤/换手/持有几根」的约束
+                + "# 🎯 优先目标（规格里要能看出这四条怎么落地：**回撤怎么控**、换手怎么压、持有几根）\n"
+                + MDD_GOAL + "\n" + TURNOVER_GOAL + "\n")
 
 
     def fields_text(self, loop) -> str:
-        return ("时序面板（1h，MultiIndex(instrument,datetime)）："
-                + " ".join(self.cols) + "\n（完整硬约束见上面的「时序多空因子」场景段）")
+        return ("时序面板（4h，MultiIndex(instrument,datetime)）："
+                + " ".join(self.cols) + "\n"
+                # W31：新列给一句用途（字段卡里就能看到，免得模型不知道它们是什么）
+                "🆕 W31 新维度（与价格派生列**不是同一批信息**）："
+                "`$trades`=4h 成交笔数 · `$sz`=均笔规模（USD/笔；与成交额 ρ=0.947/0.799，**直接用会退化成成交量**）· "
+                "`$mk_prem`=标记价溢价（标记价/最新价−1，**滞后 ≤8h**、缺口留空）· "
+                "`$taker_ls`=**量加权**主动买占比（0~1，0.5=平衡；W31 起换了口径）。"
+                # W32：残差化列（数据层已算好，模型不该自己再残差化一遍）
+                "🆕 W32 残差化（**优先用这两列**）：`$trades_resid` / `$sz_resid` = 笔数 / 均笔规模对 `$qv` 的"
+                "**逐标的滚动回归残差** z（60 天窗口、只用 t 之前的历史；正 = 比同成交额下的历史水平更多/更大）。"
+                "与 `$qv` 的 |ρ| < 0.04 ⇒ 真独立；⚠️ 两列**近乎互为镜像**（log(额/笔数)=log(额)−log(笔数)，|ρ|≈1）⇒ **当一维用**。"
+                "\n（完整硬约束见上面的「时序多空因子」场景段）")
 
     # ---------------------------------------------------------------- 加载/探针
     @staticmethod
@@ -391,6 +587,40 @@ class TsEvaluator(Evaluator):
             return None
         self.last_cs = v
         return v.message()
+
+    def liq_details(self, s, top: int = 3) -> dict:
+        """W26：逐仓强平**点名** —— 哪只标的、哪根 bar、哪个方向、单根亏多少（占净值）。
+
+        为什么要有：`TS_blowups` 只是个计数，模型看到「1」不知道是自己的方向错了、仓位结构错了，
+        还是某只币的单根极端行情。点名后它才改得动（是「个别币」还是「系统性」一眼可判）。
+
+        口径与 `bt_lev` 逐字一致：`slot = (W × LEV) × forward_ret`，`margin = 1/MAX_HOLD`，
+        `liq = slot <= -margin`（亏光一仓保证金）。亏多少 = 该格 slot 值（未截断的真实亏损）。
+        """
+        if s is None or self.dev is None:
+            return {}
+        try:
+            ev, sv = T.split_factor(s, self.dev.index)
+            E = pd.Series(ev, index=self.dev.index).unstack("instrument").sort_index()
+            S = pd.Series(sv, index=self.dev.index).unstack("instrument").sort_index()
+            S = S.reindex(index=E.index, columns=E.columns)
+            EC = T.cap_slots(E.to_numpy(dtype="float64"), S.to_numpy(dtype="float64"))
+            W = pd.DataFrame(EC / T.MAX_HOLD, index=E.index, columns=E.columns)
+            r = T.forward_ret(self.dev).reindex_like(W).fillna(0.0)
+            slot = (W * T.LEV) * r
+            margin = 1.0 / T.MAX_HOLD
+            hit = slot.to_numpy() <= -margin
+            if not bool(hit.any()):
+                return {}
+            rows = []
+            for t, j in zip(*np.where(hit)):
+                rows.append({"instrument": str(W.columns[j]), "datetime": str(W.index[t]),
+                             "side": int(np.sign(W.iat[t, j])) or 0,
+                             "loss": float(slot.iat[t, j]), "bar_ret": float(r.iat[t, j])})
+            rows.sort(key=lambda d: d["loss"])
+            return {"n": int(hit.sum()), "worst": rows[:max(1, int(top))]}
+        except Exception as e:                                     # noqa: BLE001 - 点名失败不许打断评价
+            return {"err": f"{type(e).__name__}: {e}"}
 
     def probe(self, path: Path, panel=None):
         """能否加载并对齐到 dev 面板；返回 (exposure Series | None, 错误文本)。
@@ -516,6 +746,15 @@ class TsEvaluator(Evaluator):
             return exp
         met_s, _text = T.evaluate_factor(s, self.dev)
         met = {k: (v.item() if hasattr(v, "item") else v) for k, v in met_s.items()}
+        # W29：空仓/降敞口用量（只报不判）—— 「允许空仓」是不是真被用上，看这两个数
+        try:
+            _ev, _sv = T.split_factor(s, self.dev.index)
+            _A = np.abs(np.asarray(_ev, dtype="float64"))
+            met["TS_flat_frac"] = float((_A <= 1e-12).mean())
+            _bar = pd.Series(_A, index=self.dev.index).groupby(level=1).sum()
+            met["TS_flat_bar"] = float((_bar.to_numpy() <= 1e-12).mean())
+        except Exception:                                      # noqa: BLE001 - 统计失败不许打断评价
+            pass
         g, why = self.dev_gates(met)
         sha = hashlib.sha256(Path(path).read_bytes()).hexdigest()
         dup_of, corr = self.dup_check(loop, s, sha=sha)
@@ -540,6 +779,14 @@ class TsEvaluator(Evaluator):
             "hypothesis_text": _meta_of(Path(path), "HYPOTHESIS"),
             "sha256": sha, "dup_like": bool(dup_of), "dev_window": f"{DEV_START}~{DEV_END}",
         }
+        # W26：强平点名（只对 TS_blowups>0 的因子算一次；既进 rounds.jsonl 也进下一轮反馈）
+        try:
+            if float(met.get("TS_blowups", 0) or 0) > 0:
+                _ld = self.liq_details(s)
+                if _ld:
+                    exp.liq_details = _ld
+        except Exception:                                      # noqa: BLE001 - 点名失败不许打断评价
+            pass
         # W15（F1）：`history` 原先只记 path/sha/mechanism ⇒ feedback 无法回答「上一轮最好的是哪个」，
         # 只能用 `history[-2]`（逐因子 append ⇒ 那是**本轮倒数第二个**）。这里补记 metric/ok/关键读数，
         # 让 `_prev_best()` 能按「轮」+ `BEST_RULE` 选出真正的上轮 best。
@@ -550,6 +797,7 @@ class TsEvaluator(Evaluator):
                              "metrics": {k: exp.metrics.get(k) for k in
                                          ("TS_net_ann", "TS_ann", "TS_fund_ann", "TS_pass_seg",
                                           "TS_expectancy", "TS_fee_drag", "TS_dd_ratio",
+                                          "TS_turnover", "TS_hold_med", "TS_dd_base",
                                           "TS_mae_p95", "TS_blowups", "TS_trades", "gates")}})
         self.seen_sha.setdefault(sha, getattr(loop, "loop_no", 0))
         return exp
@@ -665,6 +913,7 @@ class TsEvaluator(Evaluator):
                       f"资金费腿={pm.get('TS_fund_ann')} · 过段={pm.get('TS_pass_seg')}/3 · "
                       f"期望={pm.get('TS_expectancy')} · 回合={pm.get('TS_trades')} · "
                       f"MAE95={pm.get('TS_mae_p95')} · 费={pm.get('TS_fee_drag')} · "
+                      f"换手={pm.get('TS_turnover')} · 持有={pm.get('TS_hold_med')} 根 · "
                       f"DD改善={pm.get('TS_dd_ratio')} · 强平={pm.get('TS_blowups')}",
                       f"- 已探索：{', '.join(h.get('mechanism') or '?' for h in self.history)}",
                       "```python", src, "```"]
@@ -697,10 +946,39 @@ class TsEvaluator(Evaluator):
                       # 盖不住费用仍是要亏的（W19 实测 2 个双正的净年化都是负的）。
                       f"- **毛腿 vs 费用**（同量纲：毛腿合计=全期零成本简单年化 ｜ 费用=年换手×单边成本）："
                       f"{margin_text(m)}",
+                      # W28：**五数 + 每个的距门/距目标差距**（换手/费用/dd/MAE/持有）。
+                      # 为什么全给：G3 三门里 fee 只由换手决定、dd 是换手凑不出来的第三道墙
+                      # （W27：合成机器 80 点全档 0.96~1.19 < 1.6）—— 模型看不到 dd 就永远不知道怎么改。
+                      "- **五数 vs 门/目标（每条带差距）**：",
+                      f"  - {turnover_text(m)}",
+                      f"  - {fee_text(m)}",
+                      f"  - {dd_text(m)}",
+                      f"  - {mae_text(m)}",
+                      f"  - {hold_text(m)}",
+                      # W29：空仓/降敞口用没用上（只报不判）—— 控回撤的唯一抓手，模型必须看到自己用了几分
+                      f"  - {expo_text(m)}",
                       "- 「双正」= 两段都赚（真 alpha 的**必要**形态），但**必要不等于充分** —— "
                       "还要 `毛腿合计 ≥ 费用`（余量 ≥ 0）才算可交付。"
                       "**long-beta = 涨赚跌亏 = 池子镜像**，毛收益再高也不是 alpha。"
                       "下一轮优先往「对方向不敏感」的结构改（状态回归类）。"]
+        # W26：强平点名 —— 把「TS_blowups=1」变成「哪只币 / 哪根 / 哪个方向 / 亏多少」
+        liq_hits = [e for e in exps if getattr(e, "liq_details", None)]
+        if liq_hits:
+            lines += [f"# 🔴 本轮 {len(liq_hits)}/{len(exps)} 个因子出现**逐仓强平**"
+                      f"（G1 的 `TS_blowups==0` 直接挂）"]
+            for e in liq_hits[:3]:
+                nm = (e.tasks[0].name if e.tasks else Path(e.path).stem)
+                d = e.liq_details or {}
+                lines.append(f"- **{nm}**：{int(d.get('n') or 0)} 次强平；最差 "
+                             f"{len(d.get('worst') or [])} 个 ——")
+                for w in (d.get("worst") or [])[:3]:
+                    side = int(w.get("side") or 0)
+                    sd = "多" if side > 0 else "空"
+                    lines.append(f"  - `{w.get('instrument')}` {w.get('datetime')} {sd}头"
+                                 f"（side={side:+d}）单根亏 **{float(w.get('loss') or 0):+.3f}**（占净值；"
+                                 f"该 bar 收益 {float(w.get('bar_ret') or 0):+.2%}）")
+            lines += ["- 判断：是**个别币的单根极端行情**，还是**你的方向/仓位结构**有问题；"
+                      "下一轮针对性修（别只改阈值）。", ""]
         # D9（W9）：ts 的反馈段必须**重贴赛道硬约束** —— 否则模型会在「下一轮方向」里提出
         # 横截面机制（W8 实测 R2 反馈原文：「转向横截面共同冲击下的分散化补偿机制…」）。
         # W24：被静态检查判废的因子先**点名 + 给改哪一行**（它们不评价、不进 SOTA/库/判档）。
