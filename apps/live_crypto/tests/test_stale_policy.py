@@ -100,7 +100,10 @@ def main() -> int:
     price_of = {"AAAUSDT": 1000.0, "CCCUSDT": 500.0}
 
     # ── S1 改前（expire，缺省）：48h 前的持仓权重 ⇒ 产出平仓单 ──
-    r_exp = M.targets_from_decisions(dec, as_of_ms=None)
+    # 🔴 2026-12-09：**显式 edge 语义** —— 新鲜度/陈旧处置只在 `edge` 下适用；
+    #    `state`（缺省 = 回测口径「每只取最近一次声明」）没有"权重过期"这个概念
+    #    （`strategy_rs/src/main.rs:3383`），本文件钉的这条闸一个字没放宽。
+    r_exp = M.targets_from_decisions(dec, as_of_ms=None, semantics="edge")
     print(f"  [取证] expire: targets={r_exp['targets']} expired={ {k: v.get('action') for k, v in r_exp['expired'].items()} }")
     chk(abs(float(r_exp["targets"].get("AAAUSDT", 9)) - 0.0) < 1e-9,
         "S1a expire ⇒ AAA 目标被置 0", r_exp["targets"])
@@ -114,7 +117,8 @@ def main() -> int:
     print(f"  [取证] expire 实际下单清单：{[(o.get('symbol'), o.get('side'), o.get('notional'), o.get('reduce_only')) for o in o_exp]}")
 
     # ── S2 改后（hold）：同一份数据 ⇒ 一张 AAA 单都不许有 ──
-    r_hold = M.targets_from_decisions(dec, as_of_ms=None, stale_policy="hold")
+    r_hold = M.targets_from_decisions(dec, as_of_ms=None, stale_policy="hold",
+                                      semantics="edge")
     print(f"  [取证] hold:   targets={r_hold['targets']} stale={ {k: v.get('action') for k, v in r_hold['stale'].items()} } absent={r_hold['absent']}")
     chk("AAAUSDT" not in r_hold["targets"], "S2a hold ⇒ AAA 不在 targets（不置 0）", r_hold["targets"])
     chk("AAAUSDT" in (r_hold["absent"] or []), "S2b hold ⇒ AAA 进 absent（执行层跳过）", r_hold["absent"])

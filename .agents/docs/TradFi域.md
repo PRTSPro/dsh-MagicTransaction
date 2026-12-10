@@ -148,3 +148,17 @@ crypto 侧 `DELISTED_ARCHIVED`，源侧 `TRADIFI_PERPETUAL/EQUITY/TRADING`）。
   QQQ 2026-04-06 / CL 2026-04-01 / SPY 2026-04-06 / TSLA 2026-01-28 / AAPL 2026-04-06 /
   NATGAS 2026-04-01 / MSFT 2026-04-20 / COPPER 2026-03-06 / OPENAI 2026-05-26 /
   TENCENT 2026-07-22 / ANTHROPIC 2026-06-02。
+
+## 9. 2026-12-08 新标的与 `-1122` 事件（2026-12-10 记）
+
+- 源侧 2026-12-08 新增/转 `TRADING` 四只：`ANDDUSDT` / `ANUUUSDT` / `DAMDUSDT` / `NVDUSDT`，
+  `onboard_date=2026-12-08`，当前 `status=TRADING`（`tradfi_symbol_meta`，snapshot 2026-12-09）。
+- 2026-12-08 17:00 ingest ⑥e 曾因 `ANDDUSDT` / `ANUUUSDT` 返回
+  `HTTP 400 {"code":-1122,"msg":"Invalid symbol status."}` 整步 rc=1（`DEF-20261209-01`：
+  `if errs: return 1` 把任意单只错误判死 ⇒ 整域停更一天）。
+- 2026-12-09 17:00 起源侧已恢复：四只均落 12-08/12-09 两日日线；`TradFi质检` 2026-12-10 02:50 复跑
+  T1/T3 `errors=[]`、T2 首根 256 只全过 ⇒ **数据侧自愈**。
+- ⚠️ **代码加固仍未做**：单只 `-1122` 与网络超时仍不可区分、仍会整步 rc=1（`DEF-20261209-01` 继续 open）；
+  源侧再出现同类标的会复现「整域停更」。
+- 读数（2026-12-10 02:50）：`tradfi_symbol_meta` 256 行（TRADING 255）；四只 `tradfi_kline_1d`
+  各 2 行（2026-12-08~09）。

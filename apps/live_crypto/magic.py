@@ -1748,10 +1748,49 @@ def _size_basis(con, dec_pq: str) -> dict:
             "note": note, "cols": sorted(cols)}
 
 
+#: ── 目标提取语义（2026-12-09 老板令：「容器/虚拟账户尽量接近回测」）──────────────
+#:
+#: 背景（2026-12-08 实测）：这套 magic 家族策略的决策表是**边沿式**的 —— 策略只在
+#: 「开仓那根 / 平仓那根」出 `signal`（`crypto_magic_isoI_momo_v1.py:800-809` 的
+#: `edges ... WHERE signal IS NOT NULL`），没有「每根 bar 每只标的都给一份目标」。
+#: 而回测引擎的口径是**每只标的取最近一次声明**（`apps/strategy_rs/src/main.rs:3383`：
+#: 「`target_exposure` = `Σ|w|`（每个标的取**最近一次声明**的 weight）」，
+#: 同文件 `:512-514`：「动作只在信号边沿产生」）。
+#:
+#: 旧实现（`cur` = `time = max(time)` 那一批）把边沿式决策表当成再平衡表读 ⇒
+#: 每轮只认领「最后一根 bar 上有边沿」的那 1~2 只，其余全成 `held_absent`
+#: ⇒ 敞口/保证金/风控/C4/虚拟账户读数全部只反映一个边沿，不是真实组合。
+SEMANTICS_STATE = "state"
+SEMANTICS_EDGE = "edge"
+SEMANTICS = (SEMANTICS_STATE, SEMANTICS_EDGE)
+SEMANTICS_ENV = "ADATA_MAGIC_SIGNAL_SEMANTICS"
+#: 进 `_dec_cache_key`：语义一变，同窗口的旧结果**必须作废**（否则缓存会继续供旧语义）。
+SEMANTICS_CACHE_VERSION = "sem2"
+
+
+def signal_semantics(explicit: str | None = None) -> str:
+    """解析目标提取语义：**显式参数 > env > 缺省 `state`**。
+
+    * `state`（缺省）= 每只标的取 `time <= as_of` 的**最近一次声明**（= 回测口径）；
+    * `edge` = 只取 `time = max(time)` 那一批（= 「本 bar 的边沿」，信号扫描口径）。
+
+    非法值 ⇒ **抛错**，不静默退化成缺省 —— 否则一个拼写错误就会让实盘从「整本组合」
+    悄悄退回「只认一个边沿」，而读数上完全看不出来。
+    """
+    raw = explicit if explicit is not None else os.environ.get(SEMANTICS_ENV)
+    v = str(raw or "").strip().lower()
+    if not v:
+        return SEMANTICS_STATE
+    if v not in SEMANTICS:
+        raise ValueError(f"signal_semantics 非法：{raw!r}（可选 {SEMANTICS}）")
+    return v
+
+
 def targets_from_decisions(dec_pq: str, *,
                            max_age_s: float | None = None,
                            as_of_ms: int | None = None,
-                           stale_policy: str | None = None) -> dict:
+                           stale_policy: str | None = None,
+                           semantics: str | None = None) -> dict:
     """**决策 parquet（策略输出）→ 目标权重**（纯读盘；不跑策略、不联网 ⇒ 可离线测）。
 
     DEF-20261102-10 的修复面就在这里（2026-11-04）：
@@ -1776,6 +1815,7 @@ def targets_from_decisions(dec_pq: str, *,
     """
     import duckdb                                       # noqa: PLC0415
 
+    sem = signal_semantics(semantics)
     import pandas as _pd_asof                                  # noqa: PLC0415
     asof_ts = None
     if as_of_ms is not None:
@@ -1812,10 +1852,24 @@ def targets_from_decisions(dec_pq: str, *,
             [dec_pq, *_asof_params]).fetchone()[0])
         # 每行取"该标的在 <= 本 bar 的最近一次真实尺寸"，**连同它的来源时刻与杠杆**
         # （一次窗口函数扫完，不用三个相关子查询）。
+        # 🔴 2026-12-09（老板令「容器/虚拟账户尽量接近回测」）：`cur` 按语义分岔 ——
+        #    · state（缺省）：每只标的取 `time <= as_of` 的**最近一次声明**（= 回测口径，
+        #      `strategy_rs/src/main.rs:3383`「每个标的取最近一次声明的 weight」）；
+        #    · edge：只取 `time = max(time)` 那一批（= 本 bar 的边沿，信号扫描口径）。
+        #    两种语义下 `signal` 与 `w` 都来自**同一行**（`real` 的 `r.time <= c.time`），
+        #    不会出现"signal 取最近、weight 取更早"的错配。
+        if sem == SEMANTICS_EDGE:
+            _cur_cte = ("     cur AS (SELECT ts_code, time, signal FROM d\n"
+                        "             WHERE time = (SELECT max(time) FROM d)),\n")
+        else:
+            _cur_cte = ("     cur AS (SELECT ts_code, time, signal FROM (\n"
+                        "               SELECT ts_code, time, signal,\n"
+                        "                      row_number() OVER (PARTITION BY ts_code\n"
+                        "                                         ORDER BY time DESC) AS rn\n"
+                        "               FROM d) WHERE rn = 1),\n")
         rows = con.execute(
             "WITH d AS (SELECT * FROM read_parquet(?)" + _asof_cond + "),\n"
-            "     cur AS (SELECT ts_code, time, signal FROM d\n"
-            "             WHERE time = (SELECT max(time) FROM d)),\n"
+            + _cur_cte +
             f"    real AS (SELECT ts_code, time, {size_col} AS w, {lev_expr} AS lev,\n"
             f"                      {stop_expr} AS sp FROM d\n"
             f"             WHERE abs({size_col}) > {PLACEHOLDER}),\n"
@@ -1859,6 +1913,16 @@ def targets_from_decisions(dec_pq: str, *,
     if latest is None:
         # as_of 之前**一条决策都没有** ⇒ 目标必须为空（fail-closed），且显式标记原因。
         targets, expired = {}, {}
+    elif sem == SEMANTICS_STATE:
+        # 🔴 2026-12-09（老板令「尽量接近回测」）：**每标的的权重年龄闸在 state 语义下不适用**。
+        #    回测里没有"权重过期"这个概念 —— 只要策略没平仓，那个权重就一直有效
+        #    （`strategy_rs/src/main.rs:3383`「每个标的取最近一次声明」）；而这里的锚点是
+        #    「权重来源 bar」，在 state 语义下它天然就是**开仓那根 bar** ⇒ 持有越久越"陈旧"
+        #    ⇒ 24h 闸会把正常持仓判过期（实测 momo 3 只里 2 只 32h/28h 会被误平）。
+        #    ⚠️ 这不是"把闸关掉"：**喂数停摆闸**（下面 `feed_stale`，按最新决策 vs 最后一根 bar）
+        #       在 `stale_policy=hold` 下原样保留；数据面真停摆时仍会整批不动。
+        #    同一形态的既有先例见 `frac_stale` 那段注释（DEF-20261116-03：frac 口径只在开仓行给值）。
+        expired = {}
     else:
         targets, expired = apply_freshness(targets, w_times, as_of=latest,
                                            max_age_s=max_age, policy=_pol)
@@ -1908,6 +1972,8 @@ def targets_from_decisions(dec_pq: str, *,
             "expired": expired, "stale": stale, "stale_policy": _pol,
             "feed_lag_s": feed_lag_s, "feed_stale": feed_stale,
             "max_weight_age_s": max_age,
+            # 🔴 2026-12-09：本轮用的是哪种目标提取语义（`state` = 回测口径 / `edge` = 只认本 bar 边沿）
+            "semantics": sem,
             "sizing": SIZING_WEIGHT if size_col == "weight" else SIZING_FRAC_X_LEV,
             "size_basis": basis,
             "gross": round(sum(abs(v) for v in targets.values()), 6),
@@ -2236,11 +2302,15 @@ def _signal_cols(strat, bars_pq: str) -> list[str]:
 
 
 def _dec_cache_key(bars_df, strategy_path: str, params: "dict | None",
-                   allow_short: bool) -> str:
-    """决策复用的**唯一键**：窗口内容指纹 + 策略文件 + 参数 + allow_short。
+                   allow_short: bool, semantics: str | None = None) -> str:
+    """决策复用的**唯一键**：窗口内容指纹 + 策略文件 + 参数 + allow_short + **语义版本**。
 
     🔴 为什么用「窗口内容」而不是"文件 mtime"：同一根 bar 上，缓存可能因补历史/换源变内容，
        只看 mtime 会漏。`hash_pandas_object` 对整帧（全部列）取指纹，实测 225,698 行 ~40ms。
+
+    🔴 2026-12-09：**必须并入目标提取语义**（`SEMANTICS_CACHE_VERSION` + 实际语义）——
+       缓存里存的是 `targets_from_decisions` 的**最终结果**，键里不含语义的话，
+       改语义后同一个窗口会继续复用**旧语义**算出的 targets（我自己的诊断里点出的坑）。
     """
     import hashlib                                          # noqa: PLC0415
     import json as _json                                    # noqa: PLC0415
@@ -2255,8 +2325,10 @@ def _dec_cache_key(bars_df, strategy_path: str, params: "dict | None",
     except OSError:
         s_fp = "0:0"
     p_json = _json.dumps(params or {}, sort_keys=True, ensure_ascii=False, default=str)
+    _sem = signal_semantics(semantics)
     return hashlib.sha256(
-        f"{fp}|{s_fp}|{p_json}|{int(bool(allow_short))}".encode("utf-8")).hexdigest()
+        f"{fp}|{s_fp}|{p_json}|{int(bool(allow_short))}|{SEMANTICS_CACHE_VERSION}:{_sem}"
+        .encode("utf-8")).hexdigest()
 
 
 def _dec_cache_enabled() -> bool:
@@ -2266,7 +2338,8 @@ def _dec_cache_enabled() -> bool:
 def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
                       allow_short: bool = True,
                       params: "dict | None" = None,
-                      stale_policy: str | None = None) -> dict:
+                      stale_policy: str | None = None,
+                      semantics: str | None = None) -> dict:
     """bars → `run_to_parquet` → 最新 time 那批目标权重。
 
     `params`：**参数注入通道**（2026-12-03）。走 `strategy.loader.apply_params_override`
@@ -2300,7 +2373,7 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
     _dkey = None
     if _dec_cache_enabled():
         try:
-            _dkey = _dec_cache_key(bars_df, str(strategy_path), params, allow_short)
+            _dkey = _dec_cache_key(bars_df, str(strategy_path), params, allow_short, semantics)
             if Path(dec_pq).exists():
                 _dm = _read_json(dec_meta) or {}
                 if _dm.get("key") == _dkey and isinstance(_dm.get("res"), dict):
@@ -2358,7 +2431,8 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
         # 不许静默：拿不到 as_of 就显式告警（此时退化为旧口径，但**会留下可见痕迹**）
         print(f"⚠ as_of 取不到（{type(_e).__name__}: {_e}）⇒ 本轮按旧口径取 max(time)，"
               f"未来戳决策**可能被执行**（DEF-20261117-02）", file=sys.stderr)
-    out = targets_from_decisions(dec_pq, as_of_ms=_asof_ms, stale_policy=stale_policy)
+    out = targets_from_decisions(dec_pq, as_of_ms=_asof_ms, stale_policy=stale_policy,
+                                 semantics=semantics)
     # 诊断键（只加不改）：本轮到底用了哪种开关、信号 SQL 有哪些列。
     out["weight_rebalance"] = bool(_weight_rebalance)
     # 🔴 2026-11-11 老板令（实盘=回测同语义）：`stop_px` **与目标权重同一行同源**取出
@@ -2724,7 +2798,8 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
               dry_run: bool = False, limit: int = DEFAULT_LIMIT,
               now_ms: int | None = None,
               params: "dict | None" = None,
-              stale_policy: str | None = None) -> dict:
+              stale_policy: str | None = None,
+              signal_semantics: str | None = None) -> dict:
     """一轮完整执行：拉 bars → 算目标 → 差额下单 → 台账 → 对账。
 
     与 `tick.run_round` 的分工：**目标来源不同**（这里调策略自己的 `signals()`，
@@ -3083,7 +3158,8 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     try:
         res = targets_from_bars(win, str(spec["path"]), st / "magic_work",
                                 params=params,
-                                stale_policy=stale_policy or spec.get("stale_policy"))
+                                stale_policy=stale_policy or spec.get("stale_policy"),
+                                semantics=signal_semantics)
     except BadArgs as e:
         # 参数注入非法（未知键／类型不对）：**本轮不算目标、不下单**，以 rc≠0 让调度器看见。
         # 不在这里吞掉 —— 静默用默认参数跑 = "注入拼错了却按另一套参数交易"。
@@ -3104,6 +3180,8 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         return out
     out.update({"targets": res["targets"], "as_of": res["as_of"],
                 "gross": res["gross"], "targets_seconds": res["seconds"],
+                # 🔴 2026-12-09：目标提取语义进轮明细（state=回测口径 / edge=只认本 bar 边沿）
+                "semantics": res.get("semantics"),
                 # 🔴 尺寸口径必须进轮明细（2026-11-04）：`frac_x_lev` = frac 已乘杠杆，
                 #    与 `weight` 不通用；`size_basis` 给"为什么选这一列"（两列都有真值时可见）。
                 "sizing": res.get("sizing"), "size_basis": res.get("size_basis"),
@@ -3605,6 +3683,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--params", default=None,
                     help="参数覆盖 JSON（例：'{\"signal_path\": \"/data/signal.parquet\"}'）；"
                          "缺省读 ADATA_CRYPTO_STRATEGY_PARAMS；未知键 ⇒ bad_args rc=2")
+    # 🔴 2026-12-09（老板令「容器/虚拟账户尽量接近回测；信号扫描要每个边沿都触发」）：
+    #    `state`（缺省）= 每只标的取最近一次声明（回测口径）；`edge` = 只认本 bar 的边沿。
+    ap.add_argument("--signal-semantics", default=None, choices=list(SEMANTICS),
+                    help="目标提取语义：state=每只取最近一次声明（缺省，回测口径）｜"
+                         "edge=只取本 bar 边沿（信号扫描）；缺省读 ADATA_MAGIC_SIGNAL_SEMANTICS")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
@@ -3621,7 +3704,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     res = run_round(env=a.env, strategy_path=a.strategy,
-                    dry_run=a.dry_run, limit=a.limit, params=_params)
+                    dry_run=a.dry_run, limit=a.limit, params=_params,
+                    signal_semantics=a.signal_semantics)
     if a.json:
         print(json.dumps(res, ensure_ascii=False, default=str))
     else:

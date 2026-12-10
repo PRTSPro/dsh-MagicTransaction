@@ -1,10 +1,13 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""预设体检 —— DSH 三模式预设（dev 开发模式 / prod 生产模式 / staff 幕僚模式）的机械判据。
+"""预设体检 —— DSH 三模式预设（dev 开发模式 / prod 生产模式 / staff 助理模式）的机械判据。
 
-> 2026-10-12 新增（预设分成「开发模式 / 生产模式」同日）；**2026-11-02 老板令加第三个
-> `staff` 幕僚模式**（老板的唯一接口：问清需求 → 派单给 dev/prod 队友 → 验收汇报；自身不做
-> 具体开发/生产，靠**物理砍工具**保证：tool-fs 只读、无 delegation/planning/goal/plugin-manager）。
+> 2026-10-12 新增（预设分成「开发模式 / 生产模式」同日）；2026-11-02 加第三个 `staff` 幕僚模式
+> （老板的唯一接口，靠**物理砍工具**保证「不做具体工作」：tool-fs 只读、无 delegation/planning/goal）；
+> 🔴 **2026-12-10 老板令重做为 `staff` 助理模式**（老板原话：「对幕僚模式的预设进行修改，强化它，
+> 基于开发模式重做为助理模式，赋予它更多的能力，简单事情自己就做掉」）—— 能力面对齐 prod 的 32 行、
+> `tool-fs` **可写**、仍不给 `tool-cordis`、装插件两行**在册但禁用**；「不做具体工作」由
+> **能力面保证**改为 **persona 分界线 + 台账 + 汇报留痕**（护栏变化，已在交付报告里单列）。
 > 为什么需要它：**预设是"声明即真相"的资产** —— 改错了不会报错，只会静默地少一个工具/多一个
 > 能力（例如生产模式被顺手打开 `tool-plugin-manager`，或开发模式忘了挂 `tool-cordis`），
 > 而 Loader 照样 active、用户照样能选中它。这里把"预设的工具矩阵只允许差在声明过的
@@ -16,7 +19,7 @@
 >              （逐行值级比对；`disabled: !!js` 归一化为 JS 表达式）
 >   C 语义 —— 生产模式必须**没有**装插件能力（disabled）；开发模式必须**有**；
 >              dev 必须挂 tool-cordis + 预设作者技能目录；prod 必须有 tool-presentation；
->              **staff 的 tool-fs 必须只读（write/edit=false）且无 delegation/planning/goal/plugin-manager**
+>              **staff 的 tool-fs 必须可写、无 tool-cordis、装插件两行必须在册且 disabled**
 >   D persona —— 三个前缀互不相同且各含本模式关键词；含硬边界关键词；无未注册 {{…}} 插值
 >              （白名单**从已装 DSH 探出**，不硬编码 —— 2026-10-18 事故）+ **真渲染**
 >              （把 prefix/suffix/各 section 文本喂给**本机 DSH 自己的渲染器**跑一遍）
@@ -77,10 +80,14 @@ VALUE_DIFF_EXEMPT = {"persona", "skill-filesystem"}
 # 第一版把差异表写成"dev 独有"是错的，是 --self-test 的 `good` 用例把它揪出来的
 # （所以负例自证不是形式主义）。
 #
-# ── 2026-11-02 老板令：第三个预设 `staff` 幕僚模式（老板的唯一接口：沟通/派单/验收/汇报）──
-# 它**物理砍工具**（"不做具体工作"由能力面保证，不靠自觉）：无 delegation（不能拉子代理）、
-# 无 planning/goal/workflow、无 plugin-manager/cordis/presentation；`tool-fs` 只读。
-# ⇒ 与 dev/prod 的差异主要是**整行不存在**（不是配置漂移），故按「预设对」逐对比对。
+# ── 2026-11-02 加第三个预设 `staff`；2026-12-10 老板令**重做为「助理模式」**──
+# 旧版：物理砍工具（tool-fs 只读、无 delegation/planning/goal/workflow/plugin-manager）。
+# 新版：**能力面 = prod 的 32 行逐行同构**（助理要能自己把小事做掉）——
+#   · `tool-fs` 可写（默认值，不写 config ⇒ 与 dev/prod 逐字相同，值比对仍然有效）
+#   · 装插件两行 `tool-plugin-manager` / `tool-plugin-market` **在册但 `disabled: true`**
+#     （「装/卸 bundle = 改预设的闸门」**不交给助理**，与 prod 同款）
+#   · `tool-cordis` 仍**不给**（插件作者-验证循环 = dev 独有）
+# ⇒ dev↔staff 只差 `tool-cordis` 的存在性 + 4 行的启用差异；prod↔staff 只差 persona。
 _DELEGATION_CHILDREN = {
     "delegation/tool-subagent-control",
     "delegation/tool-subagent", "delegation/tool-subagent-fork",
@@ -88,40 +95,46 @@ _DELEGATION_CHILDREN = {
 }
 # 2026-11-10 DSH 0.2.2 重同步：删掉已从原生预设移除的 tool-subagent-list-agents /
 # -codex / -claude-code / tool-ralph（旧版遗留；现行能力由官方 bundle 提供）。
-# prod 比 staff 多出来的行（staff 是 prod 的子集：去掉 goal/plan-mode/delegation/装插件/长输出压缩）
-PROD_STAFF_ONLY = ({"command-goal", "tool-goal", "planning", "planning/plan-mode",
-                    "delegation", "tool-executor-ptc", "tool-plugin-manager",
-                    "tool-plugin-market"}
-                   | _DELEGATION_CHILDREN)
-# dev 比 staff 多出来的行 = prod 那批（去掉 prod 独有的 PTC executor）+ dev 独有的 cordis
-DEV_STAFF_ONLY = (PROD_STAFF_ONLY - {"tool-executor-ptc"}) | {"tool-cordis"}
+# prod 与 staff **行集合完全相同**（2026-12-10 起助理对齐 prod 的 32 行）
+PROD_STAFF_ONLY: set = set()
+# dev 比 staff 多出来的行 = 只剩 dev 独有的 cordis
+DEV_STAFF_ONLY = {"tool-cordis"}
 # 每个预设对：(a, b) → a 独有 / b 独有 / 值比对豁免 / 允许的启用差异
 PAIR_DIFF = {
     ("dev", "prod"): dict(a_only=PRESENCE_DEV_ONLY, b_only=PRESENCE_PROD_ONLY,
                           value_exempt=VALUE_DIFF_EXEMPT, enable_diff=ENABLE_DIFF),
-    ("dev", "staff"): dict(a_only=DEV_STAFF_ONLY, b_only=set(),
-                           value_exempt={"persona", "skill-filesystem", "tool-fs"},
-                           enable_diff=set()),
+    # dev 比 staff 多 cordis；4 行（编排 ×2 + 装插件 ×2）dev 开 / staff 禁 ⇒ 启用差异
+    ("dev", "staff"): dict(a_only=DEV_STAFF_ONLY, b_only={"tool-executor-ptc"},
+                           value_exempt={"persona", "skill-filesystem"},
+                           enable_diff=ENABLE_DIFF),
+    # prod 与 staff 行集合相同、4 行同禁 ⇒ 只差 persona 文本
     ("prod", "staff"): dict(a_only=PROD_STAFF_ONLY, b_only=set(),
-                            value_exempt={"persona", "tool-fs"}, enable_diff=set()),
+                            value_exempt={"persona"}, enable_diff=set()),
 }
-# 幕僚模式**必须**有的行（沟通/派单/验收底座；少一行就干不了活）
+# 助理模式**必须**有的行 = 32 行全集（沟通/派单/验收底座 + 自己动手的能力面）
 STAFF_REQUIRED = {"persona", "agent-instructions", "time-context",
-                  "tool-bash", "tool-pwsh", "tool-fs",
-                  "tool-fs-search", "tool-jobs", "skill-filesystem", "tool-skill",
-                  "tool-schedule", "compaction", "tool-ask-user", "tool-todo", "tool-web",
-                  "present"}
-# 幕僚模式**必须没有**的行（"自己干活 / 自己改系统"的能力面）
-STAFF_FORBIDDEN = ({"tool-cordis", "tool-plugin-manager", "tool-plugin-market",
-                    "planning", "delegation", "tool-executor-ptc",
-                    "command-goal", "tool-goal"}
-                   | _DELEGATION_CHILDREN)
-SHARED_EXPECTED_LEN = {"dev": 32, "prod": 32, "staff": 19}
+                  "tool-bash", "tool-pwsh", "tool-fs", "tool-fs-search", "tool-jobs",
+                  "skill-filesystem", "tool-skill",
+                  "command-goal", "tool-goal", "tool-schedule",
+                  "planning", "planning/plan-mode",
+                  "compaction", "compaction/compaction-basic", "compaction/command-compact",
+                  "compaction/tool-result-pruner",
+                  "delegation", "delegation/tool-subagent-control", "delegation/tool-subagent",
+                  "delegation/tool-subagent-fork", "delegation/workflow-ptc",
+                  "delegation/tool-workflow",
+                  "tool-ask-user", "tool-todo", "tool-web", "present",
+                  "tool-executor-ptc", "tool-plugin-manager", "tool-plugin-market"}
+# 助理模式**必须没有**的行 —— 只剩 dev 独有的插件作者-验证循环
+STAFF_FORBIDDEN = {"tool-cordis"}
+# 装插件两行**必须在册但禁用**（"改预设的闸门不交给助理"）
+STAFF_PLUGIN_ROWS_OFF = ("tool-plugin-manager", "tool-plugin-market")
+SHARED_EXPECTED_LEN = {"dev": 32, "prod": 32, "staff": 32}
 # ⚠️ 2026-11-10 DSH 升级 0.2.2-rc.1 重同步：行集对齐**新版原生 cordis/ptc**（各 32 行）。
 #    dev/prod 32 的算法：源 33 − 旧版遗留 3 行（tool-subagent-codex / -claude-code /
 #    tool-ralph，0.2.2 已从原生预设移除）+ time-context + tool-plugin-market = 32；
 #    prod 另把 tool-presentation(mode:ptc) 换成官方 tool-executor-ptc（一进一出）。
-#    staff 18 → 19：补 time-context（三条预设以前都漏挂 ⇒ 会话拿不到"当前日期"）。
+#    staff 18 → 19：补 time-context（三条预设以前都漏挂 ⇒ 会话拿不到"当前日期"）；
+#    🔴 2026-12-10 staff 19 → 32：重做为「助理模式」，能力面对齐 prod（老板令"简单事情自己就做掉"）。
 # ⚠️ 2026-10-30（历史）33 → 34：两个预设各加一行 tool-schedule
 #    （`@local/dsh-schedule-tools-plus`，「自动化任务」页的模型侧四个工具）；
 #    老板明确表态「dev + prod 都加」⇒ 属已授权的 prod 能力面扩展（红线③）。
@@ -137,8 +150,8 @@ PERSONA_KEYWORDS = {
             "team-collab", "Agent team 协作"],
     "prod": ["生产模式", "信号=建议", "数据不新鲜", "只读系统", "开发模式",
              "team-collab", "Agent team 协作"],
-    # 2026-11-02 老板令加 staff：身份 + 三件正事 + 派单/汇报 + 红线 + 台账，缺一条就说明人格被改坏
-    "staff": ["幕僚模式", "幕僚长", "派单", "汇报", "开发模式", "生产模式",
+    # 2026-12-10 重做为助理模式：身份 + **小事自办分界线** + 派单/汇报 + 红线 + 台账
+    "staff": ["助理模式", "小事自办", "派单", "汇报", "开发模式", "生产模式",
               "台账", "三类红线", "验收", "team-collab"],
 }
 # 2026-10-16（Agent team 协作能力）加：两个 persona 里各有一段同一份「协作协议短纪律」，
@@ -418,17 +431,28 @@ def check_structure(text: str, problems: list[str]) -> None:
         want_rows = SHARED_EXPECTED_LEN.get(pid)
         if want_rows is not None and len(b.rows) != want_rows:
             problems.append(f"`{pid}` 子行数 = {len(b.rows)}（期望 {want_rows}）")
-        # 共用行清单只对正式的两个模式判；临时诊断预设刻意精简
-        if pid in ("dev", "prod"):
+        # 共用行清单对三个正式模式都判（2026-12-10 起 staff 也必须是 32 行全集）
+        if pid in ("dev", "prod", "staff"):
             for key in CONSTANT_KEYS:
                 if key not in b.rows:
                     problems.append(f"`{pid}` 缺共用行 `{key}`")
-        # 幕僚模式：底座行必须齐（缺一行就干不了活）+ 危险行必须没有（不做具体工作靠能力面）
+        # 助理模式：底座行必须齐 + 必须可写 + 闸门行必须在册但禁用 + 危险行必须没有
         if pid == "staff":
             for key in sorted(STAFF_REQUIRED - set(b.rows)):
-                problems.append(f"🔴 `staff` 缺必备行 `{key}`（幕僚模式的沟通/派单/验收底座）")
+                problems.append(f"🔴 `staff` 缺必备行 `{key}`（助理模式的接口/自办/派单/验收底座）")
             for key in sorted(set(b.rows) & STAFF_FORBIDDEN):
-                problems.append(f"🔴 `staff` 不该有行 `{key}`（幕僚模式不做具体工作/不改系统）")
+                problems.append(f"🔴 `staff` 不该有行 `{key}`（只归开发模式的插件作者-验证循环）")
+            fs = b.rows.get("tool-fs", "")
+            if "write: false" in fs or "edit: false" in fs:
+                problems.append("🔴 `staff` 的 `tool-fs` 不能只读 —— 助理模式要能自己把小事做掉"
+                                "（写 `工作区\\` / `报告\\` / 台账）")
+            for key in STAFF_PLUGIN_ROWS_OFF:
+                v = b.rows.get(key, "")
+                if not v:
+                    problems.append(f"🔴 `staff` 缺行 `{key}`（与 prod 同构：在册但禁用）")
+                elif "disabled: true" not in v:
+                    problems.append(f"🔴 `staff` 的 `{key}` 必须 `disabled: true` —— "
+                                    "装/卸 bundle 是改预设的闸门，不交给助理")
         for rid, val in b.rows.items():
             if rid.startswith("group:") or re.match(r"^(true|false)$", val):
                 problems.append(f"`{pid}` 行 `{rid}` 值可疑（疑似 YAML 被压平）：{val[:60]}")
@@ -453,8 +477,9 @@ def check_diff(blocks: dict, problems: list[str]) -> tuple[set, set]:
     口径（2026-10-12 定 dev↔prod；2026-11-02 扩到三个）：
       · dev↔prod：行集相同，差异只允许 `tool-cordis` / `tool-presentation` 的存在性
         与三行 `disabled`（编排 ×2 + 装插件）；
-      · dev↔staff / prod↔staff：staff 是 prod 的子集（去掉 goal/plan-mode/delegation/装插件/
-        长输出压缩）+ `tool-fs` 只读 —— 差异必须**恰好**等于 PAIR_DIFF 声明；
+      · dev↔staff：staff = dev 去掉 `tool-cordis` + 4 行禁用（编排 ×2 / 装插件 ×2）；
+      · prod↔staff：**行集合完全相同**，只差 persona 文本（2026-12-10 起）；
+        —— 差异必须**恰好**等于 PAIR_DIFF 声明；
       · 除声明外，任何共有行的值不一致都是**漂移**（含配置值、provider 结构）。
     """
     if not {"dev", "prod", "staff"} <= set(blocks):
@@ -532,17 +557,17 @@ def check_semantics(blocks: dict, problems: list[str]) -> None:
         problems.append("开发模式不该有 `tool-executor-ptc`（差异表里没声明）")
     if "disabled: true" not in prod.rows.get("delegation/tool-workflow", "disabled: true"):
         problems.append("生产模式的 `delegation/tool-workflow` 应为禁用（重编排只归开发模式）")
-    # ── 幕僚模式（2026-11-02 老板令）：不做具体工作 = **能力面砍掉**，不是 persona 里写一句 ──
+    # ── 助理模式（2026-12-10 老板令重做）：可写 + 闸门关闭 + 无 cordis ──
     staff = blocks.get("staff")
     if staff is not None:
         fs = staff.rows.get("tool-fs", "")
-        if "write: false" not in fs or "edit: false" not in fs:
-            problems.append("🔴 幕僚模式的 `tool-fs` 必须 `write: false` + `edit: false`"
-                            "（不做具体工作靠能力面砍掉写权，不靠自觉）")
         if "read: false" in fs:
-            problems.append("🔴 幕僚模式的 `tool-fs` 不该关读（验收必须能读队友的证据）")
+            problems.append("🔴 助理模式的 `tool-fs` 不该关读（查证/验收都要读）")
+        for key in STAFF_PLUGIN_ROWS_OFF:
+            if "disabled: true" not in staff.rows.get(key, ""):
+                problems.append(f"🔴 助理模式的 `{key}` 必须禁用（改预设的闸门只归开发模式）")
         for key in sorted(set(staff.rows) & STAFF_FORBIDDEN):
-            problems.append(f"🔴 幕僚模式带有 `{key}` —— 这是「自己干活/自己改系统」的能力面")
+            problems.append(f"🔴 助理模式带有 `{key}` —— 只归开发模式的插件作者-验证循环")
 
 
 def check_team_protocol(blocks: dict, problems: list[str]) -> tuple[int, int]:
@@ -595,7 +620,7 @@ def check_personas(blocks: dict, problems: list[str]) -> tuple[int, int]:
         problems.append("两个 persona 完全相同（身份没分开）")
     if "staff" in blocks and (blocks["staff"].persona == dev.persona
                               or blocks["staff"].persona == prod.persona):
-        problems.append("幕僚 persona 与 dev/prod 完全相同（身份没分开）")
+        problems.append("助理 persona 与 dev/prod 完全相同（身份没分开）")
     for pid, b in blocks.items():
         if pid in PERSONA_MIN_EXEMPT:
             continue
@@ -755,7 +780,7 @@ def probe_items(blocks: dict) -> list[tuple[str, str]]:
 
 
 # 预设 id → 显示名。**未登记的 id 一律判红**（临时诊断预设也要登记）—— 2026-10-13 口径。
-PID_NAMES = {"dev": "开发模式", "prod": "生产模式", "staff": "幕僚模式"}
+PID_NAMES = {"dev": "开发模式", "prod": "生产模式", "staff": "助理模式"}
 
 
 def self_test() -> int:
@@ -849,10 +874,9 @@ def self_test() -> int:
         "              prefix: |\n"
         "                临时预设，用来证明「未登记会被判红」。\n")))
 
-    # ── 2026-11-02 老板令加 staff（幕僚模式）后的负例 ──
-    # 判据口径：幕僚的"不做具体工作"靠**能力面**保证 ⇒ 给它写权/装插件能力/子代理必须判红；
-    # 缺 ask-user（问不清需求）或身份关键词被改掉（人格坏）也必须判红。
-    # ⚠️ 只改 staff 那一段（前两段是 dev/prod，改错段就不是"幕僚漂移"了）。
+    # ── staff（助理模式，2026-12-10 重做）的负例 ──
+    # 判据口径：助理**可写**但**不能**拿到插件闸门 / cordis；缺底座行、人格坏、值漂移也必须判红。
+    # ⚠️ 只改 staff 那一段（前两段是 dev/prod，改错段就不是"staff 漂移"了）。
     idx = real.index("    - id: preset-staff")
     staff_head, staff_tail = real[:idx], real[idx:]
 
@@ -860,17 +884,33 @@ def self_test() -> int:
         assert old in staff_tail, f"staff 负例 {label} 锚点失效（mutation 会是空操作）"
         return staff_head + staff_tail.replace(old, new, 1)
 
-    cases.append(("staff-gains-plugin-manager", _staff_mut(
-        "          - id: present\n",
+    # ① 闸门被打开（把 disabled 去掉）⇒ 必红
+    cases.append(("staff-plugin-manager-enabled", _staff_mut(
         "          - id: tool-plugin-manager\n"
         "            name: '@deepseek-ai/dsh-plugin-manager/tools'\n"
-        "          - id: present\n", "plugin-manager")))
-    cases.append(("staff-fs-writable", _staff_mut(
-        "              write: false\n", "              write: true\n", "fs-writable")))
+        "            disabled: true\n",
+        "          - id: tool-plugin-manager\n"
+        "            name: '@deepseek-ai/dsh-plugin-manager/tools'\n", "plugin-gate")))
+    # ② 助理被改回只读（违背"简单事情自己就做掉"）⇒ 必红
+    cases.append(("staff-fs-readonly", _staff_mut(
+        "          - id: tool-fs\n            name: '@deepseek-ai/dsh-tool-fs'\n",
+        "          - id: tool-fs\n            name: '@deepseek-ai/dsh-tool-fs'\n"
+        "            config:\n              read: true\n              write: false\n"
+        "              edit: false\n", "fs-readonly")))
+    # ③ 拿到 dev 独有的 cordis ⇒ 必红
+    cases.append(("staff-gains-cordis", _staff_mut(
+        "          - id: present\n",
+        "          - id: tool-cordis\n"
+        "            name: '@deepseek-ai/dsh-tool-cordis'\n"
+        "          - id: present\n", "cordis")))
+    # ④ 丢掉自办能力面（子代理）⇒ 必红
+    cases.append(("staff-loses-subagent", _staff_mut(
+        "              - id: tool-subagent\n", "              - id: tool-subagent-x\n",
+        "subagent")))
     cases.append(("staff-loses-ask-user", _staff_mut(
         "          - id: tool-ask-user\n            name: '@deepseek-ai/dsh-tool-ask-user'\n",
         "", "ask-user")))
-    cases.append(("staff-persona-broken", _staff_mut("幕僚长", "助手", "persona-keyword")))
+    cases.append(("staff-persona-broken", _staff_mut("小事自办", "随便做", "persona-keyword")))
     cases.append(("staff-shared-row-drift", _staff_mut(
         "              allowParallelInProgress: true\n",
         "              allowParallelInProgress: false\n", "shared-row-drift")))
@@ -1203,7 +1243,7 @@ def main() -> int:
     _rv, _rv_src = registered_vars()
     facts["registered_vars"] = {"set": sorted(_rv), "source": _rv_src}
 
-    print("== 预设体检（dev 开发模式 / prod 生产模式 / staff 幕僚模式）==")
+    print("== 预设体检（dev 开发模式 / prod 生产模式 / staff 助理模式）==")
     for pid, b in sorted(blocks.items()):
         print(f"  {pid:5s} name={b.name} order={b.order} 子行={len(b.rows)} persona={len(b.persona)} 字符")
     if {"dev", "prod"} <= set(blocks):
@@ -1214,8 +1254,9 @@ def main() -> int:
     if "staff" in blocks:
         st = blocks["staff"]
         fs_ro = "write: false" in st.rows.get("tool-fs", "")
-        print(f"  幕僚：行={len(st.rows)}；tool-fs 只读={fs_ro}；"
-              f"无 delegation/planning/goal/workflow/plugin-manager={not (set(st.rows) & STAFF_FORBIDDEN)}")
+        gates_off = all("disabled: true" in st.rows.get(k, "") for k in STAFF_PLUGIN_ROWS_OFF)
+        print(f"  助理：行={len(st.rows)}；tool-fs 只读={fs_ro}；装插件闸门关={gates_off}；"
+              f"无 cordis={not (set(st.rows) & STAFF_FORBIDDEN)}")
         if {"dev", "prod"} <= set(blocks):
             print(f"  差异：dev−staff = {len(set(blocks['dev'].rows) - set(st.rows))} 行 / "
                   f"prod−staff = {len(set(blocks['prod'].rows) - set(st.rows))} 行（须等于 PAIR_DIFF 声明）")

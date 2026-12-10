@@ -1998,16 +1998,40 @@ def _looks_like_params_error(res: dict[str, Any] | None) -> bool:
     return ("param" in txt) or ("signal_path" in txt)
 
 
+def semantics_for_mode(mode: str) -> str:
+    """三层口径（2026-12-09 老板令）：**虚拟账户 = 回测口径，信号扫描 = 每个边沿都触发**。
+
+    | mode | 交给 magic 的语义 | 依据 |
+    |:--|:--|:--|
+    | `virtual` | `state`（每只取最近一次声明） | 「实盘检测的虚拟账户的要求也和模拟盘容器类似」 |
+    | `signal` | `edge`（只取本 bar 的边沿） | 「信号扫描则是要求只要满足策略逻辑的信号都要触发」 |
+
+    容器（真单）不走这里 —— 它用 compose 里的 `ADATA_MAGIC_SIGNAL_SEMANTICS`，缺省 `state`。
+    """
+    return 'edge' if str(mode) == 'signal' else 'state'
+
+
 def run_round(*, engine: str, strategy_path: Path, state_dir: Path, engine_env: str,
               limit: int, timeout_s: int, seed_budget_s: float = 240.0,
               allow_seed: bool = True, prev_targets: dict[str, float] | None = None,
               prev_record: dict[str, Any] | None = None,
               params: dict[str, Any] | None = None,
-              allow_last_run_params: bool = True) -> dict[str, Any]:
+              allow_last_run_params: bool = True,
+              mode: str = "signal") -> dict[str, Any]:
     """跑**一轮**：先保证 bars 缓存够（不够就自动 seed），再子进程调引擎 dry 路径 -> 解析 -> record。
 
     缓存不足时**不跑引擎**（跑了也是 BARS_UNAVAILABLE 的无用功）：本轮记 code=SEEDING +
     seed 进度、computed=False；补满后下一轮自然转为正常计算。
+
+    🔴 `mode`（2026-12-09，老板令「三层口径」）决定传给引擎的目标提取语义：
+
+    | mode | 语义 | 理由 |
+    |:--|:--|:--|
+    | `virtual`（虚拟账户） | `state` = 每只标的取**最近一次声明** | 老板原话「实盘检测的虚拟账户的要求也和模拟盘容器类似」 |
+    | `signal`（信号扫描） | `edge` = **每个满足策略逻辑的边沿都触发** | 老板原话「信号扫描则是要求只要满足策略逻辑的信号都要触发」 |
+
+    ⚠️ 容器（真单）走 `docker/compose*.yml` 里的 `ADATA_MAGIC_SIGNAL_SEMANTICS`，缺省 `state`
+    —— 与虚拟账户同口径，见 `magic.signal_semantics()`。
     """
     seed_info = None
     if allow_seed and engine == 'magic':
@@ -2037,8 +2061,12 @@ def run_round(*, engine: str, strategy_path: Path, state_dir: Path, engine_env: 
 
     py = sys.executable
     if engine == 'magic':
+        # 🔴 2026-12-09：按 mode 显式给语义（不靠 env 猜）——
+        #    虚拟账户 = 回测口径（state）；信号扫描 = 每个边沿都触发（edge）。
+        _sem = semantics_for_mode(mode)
         base_cmd = [py, '-m', 'live_crypto.magic', '--strategy', str(strategy_path),
-                    '--env', engine_env, '--limit', str(limit), '--dry-run', '--json']
+                    '--env', engine_env, '--limit', str(limit), '--dry-run', '--json',
+                    '--signal-semantics', _sem]
     elif engine == 'intraday':
         base_cmd = [py, '-m', 'live_crypto.intraday', '--strategy', str(strategy_path),
                     '--env', engine_env, '--state', str(state_dir), '--dry-run',
@@ -2548,7 +2576,8 @@ def main(argv: list[str] | None = None) -> int:
                         seed_budget_s=a.seed_budget, allow_seed=not a.no_seed,
                         prev_targets=_pt, prev_record=_prev,
                         params=params_injected,
-                        allow_last_run_params=not a.no_params_fallback)
+                        allow_last_run_params=not a.no_params_fallback,
+                        mode=a.mode)
         rec["mode"] = a.mode
         if a.mode == "virtual":
             rec["virtual"] = _virtual_block(rec=rec, state_dir=paths["state"], root=root,
@@ -2609,7 +2638,8 @@ def main(argv: list[str] | None = None) -> int:
                             seed_budget_s=a.seed_budget, allow_seed=not a.no_seed,
                             prev_targets=_pt, prev_record=_prev,
                             params=params_injected,
-                            allow_last_run_params=not a.no_params_fallback)
+                            allow_last_run_params=not a.no_params_fallback,
+                            mode=a.mode)
             rec["mode"] = a.mode
             if a.mode == "virtual":
                 # 试跑仍不写 monitor 历史（上面那条纪律不变）；虚拟账本**默认也不写**，

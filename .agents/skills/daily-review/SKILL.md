@@ -109,6 +109,8 @@ description: 'A-data「每日复盘」岗位手册(E:\A-data)：凌晨 03:00 的
 | `体检` ④b / ④d 报异常 | ④b 脏项**先看分仓读数**（`apps/strategy`/`apps/live`/`apps/sim_train` 各几项）—— 主仓干净 ≠ 工作树干净；④d >0 处 = `subprocess(text=True)` 缺 `encoding=` ⇒ 补 `encoding="utf-8", errors="replace"`，**别当小事**：症状是读数变空而非报错 |
 | `体检` ④e / ④f | ④e = 近 14 天「放宽通道」无留痕（≤24h 判红）；④f = 近 90 分钟有人提交 ⇒ 工作树读数只是**快照**，别把"脏 0 项"当"没人写" |
 | `体检` 红：**④g 投递→首步**（2026-11-05 加） | `check_handoff_first_step()`：D 的「会话收尾」必须在 **D+1 的 00:00–06:00** 内跑完且 rc=0。红 ⇒ ① 看 `logs\<D+1>\*.jsonl` 有没有 `logger=复盘 ∧ argv[0]=="会话收尾"`；② **白天补跑不算**（判读会点名实际时刻）⇒ 夜间档没起来，查 DSH 调度（`日更自动化体检.py` ④c/④d）；③ 起了没收尾或 rc≠0 ⇒ 先跑 `复盘.py 会话收尾 --date <D>` 补产物，再查猝死原因。⚠️ 只锚**执行面**，不证「投递」发生过（R-1 只落了 E1 账本侧，见 `.agents\docs\复盘日报.md` §10.1） |
+| **门禁全量在飞**（02:40 轮 `--full` 常活过 03:00；`--only` 必 rc=4=锁占用，**不是失败**） | 只读 `_state\门禁\<run_id>.progress.json` 取 `done/total/current/elapsed_s` + 逐域 `state/rc`：已 `done` 的域可作等价证据，**未 done 的不许当绿**；判断篇/验收报告首行写全 `run_id / done-total / current(+elapsed)`。🔴 **禁止 `Start-Sleep` + `Get-Content -Tail` 轮询日志**（2026-12-10 实测同参数轮询 12 组、`Start-Sleep 180`×3 = 违反"禁 sleep 轮询"）：一条命令读 progress.json 就够 |
+| **本轮改过 `apps\dsh_modes_preset\cordis.patch.yml`**（或任何预设/人格/工具矩阵） | 判断篇必须写装配状态三件：`预设体检.py` **rc** + `--mark-reconciled` 状态 + **新会话核过人格没有**。只改 patch 不装配 = 老板开新会话时还是旧组合（2026-12-10 实际发生：patch sha `a948e38445d0`→`03eafc1e3461` 但未 `set_bundle`，预设域红到 12-11） |
 | `日报` rejected（该日无活动） | 合法结果：那天机器没开 |
 | `retry` 里全是同一个文件 | 提示缓存/常驻上下文（`read` 反复命中）；不是"错"，是**效率问题** |
 | 判断篇缺第 ⑨ 节 / 判断篇太薄 | 门禁「复盘域」WARN：缺「机制迭代」或近 7 天任一篇 <5 节（`check_judge_quality`，2026-11-01 加）；**机制迭代是必填**（没改也写"无 + 为什么"） |

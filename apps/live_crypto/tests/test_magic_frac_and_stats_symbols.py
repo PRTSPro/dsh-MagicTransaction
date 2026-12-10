@@ -162,10 +162,14 @@ def _decisions(path: Path, *, size_col: str, t_old: pd.Timestamp,
 
 def t_frac_stale_visible(tmp: Path) -> None:
     print("=== F4 frac 只在开仓行给 + 超 24h ⇒ 置 0 但 reason 标 frac_stale ===")
+    # 🔴 2026-12-09：**显式用 edge 语义**。新鲜度闸（每标的权重年龄）只在 `edge` 下适用；
+    #    `state`（缺省，= 回测口径「每只取最近一次声明」）下这个锚点天然是开仓 bar，
+    #    持有越久越"陈旧" ⇒ 会把正常持仓误平（momo 3 只里 2 只 32h/28h）。
+    #    闸本身一个字没放宽：本条用例仍然钉着它。
     pq = _decisions(tmp / "dec_frac_stale.parquet", size_col="frac",
                     t_old=pd.Timestamp("2026-11-10 00:00:00"),
                     t_new=pd.Timestamp("2026-11-16 00:00:00"))
-    out = M.targets_from_decisions(str(pq))
+    out = M.targets_from_decisions(str(pq), semantics="edge")
     _check("F4 sizing=frac_x_lev", out.get("sizing") == M.SIZING_FRAC_X_LEV,
            repr(out.get("sizing")))
     _close("F4 过期目标置 0", (out.get("targets") or {}).get("BTCUSDT"), 0.0)
@@ -181,7 +185,7 @@ def t_frac_stale_visible(tmp: Path) -> None:
     pq2 = _decisions(tmp / "dec_frac_fresh.parquet", size_col="frac",
                      t_old=pd.Timestamp("2026-11-15 23:00:00"),
                      t_new=pd.Timestamp("2026-11-16 00:00:00"))
-    out2 = M.targets_from_decisions(str(pq2))
+    out2 = M.targets_from_decisions(str(pq2), semantics="edge")
     _close("F4 新鲜 frac 目标=-1×0.10×2.0", (out2.get("targets") or {}).get("BTCUSDT"), -0.20)
     _check("F4 新鲜 frac 不标过期", not out2.get("expired"), repr(out2.get("expired")))
 
@@ -191,7 +195,7 @@ def t_weight_stale_not_frac_label(tmp: Path) -> None:
     pq = _decisions(tmp / "dec_weight_stale.parquet", size_col="weight",
                     t_old=pd.Timestamp("2026-11-10 00:00:00"),
                     t_new=pd.Timestamp("2026-11-16 00:00:00"))
-    out = M.targets_from_decisions(str(pq))
+    out = M.targets_from_decisions(str(pq), semantics="edge")
     _check("F5 sizing=weight", out.get("sizing") == M.SIZING_WEIGHT, repr(out.get("sizing")))
     info = (out.get("expired") or {}).get("BTCUSDT") or {}
     _check("F5 reason 不含 frac_stale", "frac_stale" not in str(info.get("reason") or ""),

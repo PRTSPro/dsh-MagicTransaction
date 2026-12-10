@@ -1,6 +1,6 @@
 ---
 name: mode-preset
-description: 'DSH 三模式预设（dev 开发模式 / prod 生产模式 / staff 幕僚模式）的装配·自检·改动·卸载手册(E:\A-data)。本技能应在用户要求"装预设/换模式/切开发模式/切生产模式/切幕僚模式/预设不生效/预设选不到/预设坏了/改预设/改一下你的人设或工具/给预设加工具/卸载预设"，或 Agent 需要核对预设装配状态（Loader 行是否 active、listConfigs 是否 7 条、源码目录还在不在、三个预设有没有漂移）、按协议改 persona/工具矩阵并重新装配、排查"预设声明了但会话里没人格"时使用。⚠️ 管的是**预设这条 Harness 侧落地链**(bundle→install_bundle/set_bundle→reconcile→新会话验证)与**三个预设有无漂移**；系统定义走 .agents\docs\投资系统总纲.md §6，开发岗位走 dev-mode，投资服务岗位走 prod-mode，沟通/派单岗位走 staff-mode。'
+description: 'DSH 三模式预设（dev 开发模式 / prod 生产模式 / staff 助理模式，2026-12-10 由幕僚模式重做）的装配·自检·改动·卸载手册(E:\A-data)。本技能应在用户要求"装预设/换模式/切开发模式/切生产模式/切幕僚模式/预设不生效/预设选不到/预设坏了/改预设/改一下你的人设或工具/给预设加工具/卸载预设"，或 Agent 需要核对预设装配状态（Loader 行是否 active、listConfigs 是否 7 条、源码目录还在不在、三个预设有没有漂移）、按协议改 persona/工具矩阵并重新装配、排查"预设声明了但会话里没人格"时使用。⚠️ 管的是**预设这条 Harness 侧落地链**(bundle→install_bundle/set_bundle→reconcile→新会话验证)与**三个预设有无漂移**；系统定义走 .agents\docs\投资系统总纲.md §6，开发岗位走 dev-mode，投资服务岗位走 prod-mode，沟通/派单岗位走 staff-mode。'
 ---
 
 # 三模式预设装配手册（mode-preset）
@@ -34,7 +34,7 @@ description: 'DSH 三模式预设（dev 开发模式 / prod 生产模式 / staff
    它判「**逐预设对**（dev↔prod / dev↔staff / prod↔staff）的行集与值只允许差在声明过的差异上」
    ＋ **dev/prod persona 的「Agent team 协作」段必须逐字成对**
    （2026-10-16 加：散文段的漂移不会让工具矩阵变化，`check_diff`/`check_semantics` 一条都不红）
-   ＋ **staff 的能力面**（`tool-fs` 只读、无 delegation/planning/goal/plugin-manager）；
+   ＋ **staff 的能力面**（32 行 / `tool-fs` 可写 / 装插件两行在册但禁用 / 无 `tool-cordis`）；
    `--self-test` 证明判据**能红**。
 8. **不动内置预设与用户选择**：`standard`/`ptc`/`minimal`/`cordis` 一行不改；
    `agent-preset-registry` 的 `default`/`selectedDefault` 也不动。
@@ -59,7 +59,7 @@ description: 'DSH 三模式预设（dev 开发模式 / prod 生产模式 / staff
 |:--|:--|:--|
 | `dev` 开发模式 | **`cordis` 创造模式** | 行集按 DSH 0.2.2 原生 cordis 重同步（**32 行**，含 group 子行）；配置另有项目覆盖 |
 | `prod` 生产模式 | **`ptc` PTC 模式** | 行集按 DSH 0.2.2 原生 ptc 重同步（**32 行**）；项目覆盖：`tool-schedule`→`@local/...`、prod 独有 `tool-executor-ptc` |
-| `staff` 幕僚模式 | **自研**（形态参考 `minimal` 的"少给行" + superagent router 的"只读路由"） | **19 行** = prod 子集 − delegation/planning/goal/装插件/PTC executor，`tool-fs` 只读；**不是**任何原生模式的复制 |
+| `staff` 助理模式 | **自研**（2026-12-10 由「只读路由」改为**prod 同构 + 可写**） | **32 行** = prod 行集合逐行同构 + `tool-fs` 可写；装插件两行在册但禁用、无 `tool-cordis`；**不是**任何原生模式的复制 |
 
 ⚠️ 原生侧 `cordis` 与 `ptc` 是**并列变体**（都 = `standard`(33) + 1 个插件），**不是谁基于谁**
 —— 别记成"创造模式改造自 PTC 模式"（已实测证伪）。
@@ -173,7 +173,7 @@ plugin_manager remove_bundle   target=@local/dsh-modes-preset
 | 🔴 **升级 DSH 后** dev/prod **会话起不来**：`unknown prompt variable "{{cwd}}" in section "deployment:persona-suffix"; registered variables: provider, model` | persona 用了**升级后不再注册**的插值变量（2026-10-18 实锤：DSH 升级后只剩 `provider`/`model`，`cwd` 没了） | persona 里**不写插值**（`SKILL.md` §0.9）→ 改成字面量 → **重启 DSH** → 开新会话；判据 = 预设体检「真渲染」（真跑会**逐字复现**这句报错） |
 | 三个模式行为漂移（越差越远） | 声明被分裂 / 单边改动 | `预设体检` 会红（`PAIR_DIFF` 逐对比对 + 值级比对 + staff 能力面）；恢复「一处三模式」 |
 | 🔴 **升级 DSH 后全绿、但能力面落后一个版本** | 判据只做「我们三个互相比对」，从不看上游；原生预设行集/Config 键会变（子路径删除、键改名、插件标废弃**都不报错**） | 升级后必须：`dsh --dump-config` 无解析错 → 与原生 `dsh-web-app\presets\{cordis,ptc}.patch.yml` 逐行 diff → 同步 `预设体检.py` 期望 → `set_bundle false→true` → 新会话/新队友核人格；详见 `.agents\docs\DSH升级与适配.md` |
-| staff 被加上写权/子代理/装插件能力 | 手滑复制了 dev/prod 的行 | `预设体检` 的 `STAFF_REQUIRED` / `STAFF_FORBIDDEN` / `tool-fs` 只读判据会红（含 5 条负例自证） |
+| staff 被改回只读 / 装插件闸门被打开 / 拿到 cordis | 手滑或回滚不彻底 | `预设体检` 的 `STAFF_REQUIRED` / `STAFF_FORBIDDEN` / `tool-fs` 可写判据 / `STAFF_PLUGIN_ROWS_OFF` 会红（含 7 条负例自证） |
 | 只有一侧 persona 多了/少了「Agent team 协作」段，或两侧措辞不一致 | 散文段的单边改动 —— **工具矩阵完全不变**，差异/值级比对都不会红 | 跑 `预设体检.py`：**team 段成对判据**会点名（2026-10-16 加，含 2 条单边漂移负例）；两侧同改即可 |
 | `Packages: -2` / pnpm 骂 peer deps | 与本包无关：`dsh-find-plugin@0.4.0` 与 runtime 不兼容、本就 disabled，装 bundle 时被顺带清掉 | 无需处置 |
 | 目录一挪预设就挂 | junction 不是拷贝 | `SKILL.md` §2 顺序：`remove_bundle` → 挪 → `install_bundle(link:新路径)` → 自检四条 |
