@@ -16,7 +16,7 @@ r"""health.py —— **容器级**健康检查（`docker healthcheck` 的载体�
 | H3 | 台账文件可**只读打开**并 `SELECT 1` | 文件在但库坏了 = 最危险的"假活" |
 | H4 | 心跳 `<state>/heartbeat.json` 新鲜（调度器在跑；`--max-beat-age` 内） | 进程活着但调度线程死了，Docker 看不见 |
 | H5（仅 crypto） | 最近一次对账文件存在且**不是** `anomalies` 状态 | 对不上账还报 healthy = 骗人 |
-| H6 | **业务面可查且非空**（ashare=`biz.day_adj`，crypto=`crypto.kline`） | 2026-10-27 实测事故：服务器 biz 湖的 `ducklake_data_file` **0 行**（catalog 里还硬绑着 Windows 路径 `E:/A-data/工作区/实盘容器化_20261023/_cryptolake/ducklake/data/`）⇒ `biz.day_adj` 查不到、`live daily` 每天崩，而 H1~H5 全绿 ⇒ 容器报 healthy（DEF-20261027-05）|
+| H6 | **业务面可查且非空**（ashare=`biz.day_adj`；**crypto=容器自己的数据面** `<state>/magic_work/bars_magic.parquet`，2026-12-12 修正） | 2026-10-27 实测事故：服务器 biz 湖的 `ducklake_data_file` **0 行**（catalog 里还硬绑着 Windows 路径 `E:/A-data/工作区/实盘容器化_20261023/_cryptolake/ducklake/data/`）⇒ `biz.day_adj` 查不到、`live daily` 每天崩，而 H1~H5 全绿 ⇒ 容器报 healthy（DEF-20261027-05）。🔴 **crypto 分支原口径去查 `crypto.kline` 是错的**：容器运行期不依赖 lake（设计见 `实盘系统设计.md`/`实盘容器化.md`），那条判据只会永远红（2026-12-12 实测 FailingStreak 340 里的一条），已改成查容器自己的 parquet 数据面 |
 
 ### H6 判什么、不判什么（别又变成"数据恢复靠重启"）
 
@@ -502,13 +502,18 @@ def _check_reconcile(st: Path, *, stale_s: float = 0.0) -> str | None:
     return None
 
 
-def judge_business(role: str, *, n_rows: int | None, err: str | None) -> str | None:
+def judge_business(role: str, *, n_rows: int | None, err: str | None,
+                   plane: str | None = None) -> str | None:
     """H6 的**纯函数**判据（便于单测；不碰湖、不碰网络）。
 
     `n_rows=None` + `err=None` ⇒ 未取到（缺依赖）⇒ 不判红（与 H3 的"没装 duckdb 就跳过"同口径）。
     返回 None = 绿；返回字符串 = 红（写清是"查不了"还是"空表"）。
+
+    🔴 `plane`（2026-12-12）：**crypto 角色不再查 lake**，改为查容器自己的数据面
+    （`<state>/magic_work/bars_magic.parquet`，见 `_check_business`）。`plane` 只是给
+    文案用的名字；ashare 仍传默认（`biz.day_adj`）。
     """
-    table = "biz.day_adj" if role == "ashare" else "crypto.kline"
+    table = plane or ("biz.day_adj" if role == "ashare" else "crypto.kline")
     if err:
         return (f"H6 业务面**查不了**：{table} —— {err}"
                 f"（不是数据延迟，是湖/catalog/挂载的结构性故障）")
@@ -519,16 +524,63 @@ def judge_business(role: str, *, n_rows: int | None, err: str | None) -> str | N
     return None
 
 
-def _check_business(role: str) -> str | None:
-    """H6：业务湖能 attach + 目标表有行（DEF-20261027-05）。"""
+#: crypto 容器的**运行期数据面**（相对 `<state>`），按优先级探。
+#: 🔴 2026-12-12（H6 修正）：容器**运行期不依赖 lake**（`.agents/docs/实盘系统设计.md` +
+#: `实盘容器化.md`：数据面 = 卷里的自包含缓存）。magic 引擎每轮把行情落到
+#: `magic_work/bars_magic.parquet`（策略真正吃的那份），`bars_cache_4h.parquet` 是它的上游缓存。
+#: 原判据去 attach `crypto.kline` 必然 `RuntimeError: DuckLake catalog 不存在` ⇒ 容器**永远**
+#: unhealthy（H6 红 28 小时 / FailingStreak 340 的其中一条），且它判的不是"业务面坏了"，
+#: 而是"这容器没装 lake"—— 判据本身错。
+CRYPTO_PLANE_CANDIDATES = ("magic_work/bars_magic.parquet", "magic_work/bars_cache_4h.parquet")
+
+
+def _check_business(role: str, st: Path | None = None) -> str | None:
+    """H6：业务面能查 + 非空（DEF-20261027-05）。
+
+    * **ashare**：lake `biz.day_adj`（原口径不变）；
+    * **crypto**（2026-12-12 改）：容器自己的数据面 parquet（`CRYPTO_PLANE_CANDIDATES`），
+      **只判"在不在 / 能不能读 / 有没有行"**，不判新鲜度（新鲜度归 `live daily` 守门）。
+      文件都不在 ⇒ 红（结构性：数据面没落盘）；能读但 0 行 ⇒ 红（空表）。
+    """
+    if role == "crypto":
+        base = Path(st) if st is not None else Path(
+            os.environ.get("ADATA_STATE_DIR") or "/state")
+        try:
+            import duckdb
+        except ImportError:                                    # pragma: no cover
+            return judge_business("crypto", n_rows=None, err=None)
+        found = None
+        for rel in CRYPTO_PLANE_CANDIDATES:
+            f = base / rel
+            if f.exists():
+                found = f
+                break
+        if found is None:
+            return judge_business(
+                "crypto", n_rows=None,
+                err=f"容器数据面文件都不在：{', '.join(str(base / r) for r in CRYPTO_PLANE_CANDIDATES)}",
+                plane="crypto 数据面")
+        err: str | None = None
+        n: int | None = None
+        try:
+            con = duckdb.connect()
+            try:
+                n = int(con.execute(
+                    "SELECT count(*) FROM read_parquet(?)", [str(found)]).fetchone()[0])
+            finally:
+                con.close()
+        except Exception as e:                                 # noqa: BLE001
+            err = f"{type(e).__name__}: {e}"[:240]
+        return judge_business("crypto", n_rows=n, err=err, plane=f"crypto 数据面 {found.name}")
+
     try:
         import duckdb
     except ImportError:                                       # pragma: no cover
         return judge_business(role, n_rows=None, err=None)     # 没装 duckdb ⇒ 不判红
-    lake = "biz" if role == "ashare" else "crypto"
-    table = "day_adj" if role == "ashare" else "kline"
-    err: str | None = None
-    n: int | None = None
+    lake = "biz"
+    table = "day_adj"
+    err = None
+    n = None
     try:
         import lakedb                                       # 容器内 PYTHONPATH 已含 scripts/v2
         con = duckdb.connect()
@@ -591,9 +643,9 @@ def check(role: str, state: Path | None = None, *, max_beat_age_s: float = 3600.
         e = _check_reconcile(st, stale_s=reconcile_stale_s)
         (errs if e else ok).append(e or "H5 最近对账零异常")
 
-    # H6 业务面（结构性：湖可查 + 目标表非空；新鲜度不归这里）
+    # H6 业务面（结构性：湖/数据面可查 + 目标表非空；新鲜度不归这里）
     if not no_business:
-        e = _check_business(role)
+        e = _check_business(role, st)
         (errs if e else ok).append(e or f"H6 业务面可查且非空（role={role}）")
 
     if errs:

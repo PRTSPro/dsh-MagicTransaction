@@ -62,9 +62,28 @@ def main() -> int:
         chk("P3b 查不了 ≠ 数据延迟（文案必须点出结构性）",
             bool(e) and "结构性" in e, repr(e))
         chk("P4 缺依赖（None+无错）⇒ 不判红",
-            health.judge_business("crypto", n_rows=None, err=None) is None)
-        chk("P5 crypto 判的是 kline",
-            "crypto.kline" in (health.judge_business("crypto", n_rows=0, err=None) or ""))
+            health.judge_business("crypto", n_rows=None, err=None, plane="crypto 数据面 x") is None)
+        e = health.judge_business("crypto", n_rows=0, err=None, plane="crypto 数据面 bars_magic.parquet")
+        chk("P5 crypto 判的是**容器数据面**（不是 lake 的 crypto.kline）",
+            bool(e) and "crypto 数据面" in e and "crypto.kline" not in e, repr(e))
+
+        # ── crypto 数据面（2026-12-12 H6 修正）三态 ─────────────────
+        # 为什么改：容器运行期不依赖 lake（设计文档），原 H6 去 attach crypto.kline 必然
+        # `RuntimeError: DuckLake catalog 不存在` ⇒ 容器永远 unhealthy（实测 FailingStreak 340 里的一条）。
+        import duckdb as _dd
+        st_c = tmp / "state_crypto"
+        (st_c / "magic_work").mkdir(parents=True)
+        plane = st_c / "magic_work" / "bars_magic.parquet"
+        e = health._check_business("crypto", st_c)
+        chk("N4 数据面文件缺失 ⇒ H6 判红", bool(e) and "查不了" in e, repr(e))
+        _dd.connect().execute(
+            f"COPY (SELECT 1 AS a WHERE 1=0) TO '{plane.as_posix()}' (FORMAT PARQUET)")
+        e = health._check_business("crypto", st_c)
+        chk("N5 数据面是空表 ⇒ H6 判红且点名空表", bool(e) and "空表" in e, repr(e))
+        _dd.connect().execute(
+            f"COPY (SELECT 1 AS a UNION ALL SELECT 2) TO '{plane.as_posix()}' (FORMAT PARQUET)")
+        e = health._check_business("crypto", st_c)
+        chk("P7 数据面有行 ⇒ H6 绿", e is None, repr(e))
 
         # ── N1 端到端负例：湖根不存在 ⇒ H6 红 ─────────────────────
         st = tmp / "state"

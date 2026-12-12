@@ -107,6 +107,13 @@ FUNDING_DAY_FILE = "funding_last_date"        # 上次成功入账的 UTC 日（
 FUNDING_OK_FILE = "funding_sync_ok_at"
 #: 首次运行的默认回看窗口（秒）。交易所 `income` 单窗口上限 7 天，客户端内部会自滑窗。
 FUNDING_LOOKBACK_S = 7 * 86_400
+#: 🔴 **每次同步都重扫的安全窗（秒）**（2026-12-12，H5 根因修复）。
+#  为什么必须有它：`income` 的行在**结算之后**才可见，而行的 `time` 是**结算时刻**；
+#  游标（= 上次窗口右界）一旦越过该时刻，晚到的行就永远取不回来（实测漏 18 条 / 1.0389 USDT，
+#  同一结算时刻出现"部分捕获"）。重扫靠 `record_funding` 的 `(symbol,tran_id)` 去重保证幂等，
+#  代价 = 每轮多取 ~35 行（1 次请求，weight 可忽略）。
+#  取 7 天 = 与 lookback 同宽：容器停机/重启几天后恢复也能把停机期补回来。
+FUNDING_RESCAN_S = 7 * 86_400
 
 
 def _stamp_funding_ok(st: Path, now_ms: int) -> None:
@@ -143,6 +150,18 @@ def sync_funding(client, led, st: Path, *, now_ms: int | None = None,
             start = cur                       # 从上次的右界续拉（不重叠、不漏）
     except (OSError, ValueError):
         pass
+    # 🔴 2026-12-12（H5 根因，实测）：**游标按 `time` 推进必然漏账**。
+    #    币安 `income` 的行是**结算之后**才可见的，而行的 `time` 是**结算时刻**（00/04/08/12/16/20 UTC）。
+    #    旧逻辑 `start = cur`（cur = 上次拉取窗口的右界 = 上次的 now）⇒ 一旦某行在"游标已越过它"
+    #    之后才出现，后续查询 `startTime = cur > 该行 time` ⇒ **永远取不回来**。
+    #    实测（容器台账 2026-12-12 与交易所 `/fapi/v1/income` 逐条对差）：18 个结算时刻里
+    #    **9 个全缺/部分捕获**，其中 `12-12T00:00` 交易所 4 条、台账只 2 条（**同一时刻部分捕获 = 铁证**），
+    #    合计漏 **18 条 / 1.03887809 USDT** ⇒ 对账 `total_wallet_balance` delta +1.0664 > 容差 0.20 ⇒ H5 恒红。
+    #    修法：**每次都重扫一个安全窗**（`FUNDING_RESCAN_S`），靠 `record_funding` 的
+    #    `(symbol, tran_id)` 去重保证幂等（宁可重复拉，不许漏账 —— 与该函数既有口径一致）。
+    rescan = now - FUNDING_RESCAN_S * 1000
+    start = min(start, rescan)                # 取**更早**的起点 ⇒ 至少覆盖最近 FUNDING_RESCAN_S
+    start = max(start, now - FUNDING_LOOKBACK_S * 1000)   # 不超过 lookback 上限
     if start > now:                           # 时钟回拨/游标写坏 ⇒ 回退到默认窗口（不撒谎）
         start = now - FUNDING_LOOKBACK_S * 1000
     out: dict = {"ok": False, "window": [start, now], "fetched": 0, "added": 0}

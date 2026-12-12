@@ -407,8 +407,16 @@ def test_funding_sync():
         r3 = T.sync_funding(cli3, led, st, now_ms=now, force=True)
         _check("F6 force 重拉 ⇒ 去重后新增 0、累计仍 −2.0（幂等）",
                r3["added"] == 0 and abs(float(r3["funding_total"]) + 2.0) < 1e-9, str(r3))
-        _check("F7 force 时游标左界 = 上次右界", cli3.calls[0].get("start_ms") == now,
+        # 🔴 2026-12-12 改口径：旧断言是「左界 = 上次右界」（`start_ms == now`），**那正是漏账病灶** ——
+        #    币安 income 行在结算后才可见、`time` 却是结算时刻，游标越过该时刻即永久漏。
+        #    实测容器台账漏 18 条 / 1.03887809 USDT（同一结算瞬间"部分捕获"）。
+        #    新口径：每次至少重扫 `FUNDING_RESCAN_S`，靠 (symbol,tran_id) 去重保证幂等。
+        _check("F7 force 时窗口覆盖最近 FUNDING_RESCAN_S（不再从游标续拉）",
+               cli3.calls[0].get("start_ms") == now - T.FUNDING_RESCAN_S * 1000,
                str(cli3.calls[0]))
+        _check("F7b 左界必须早于等于游标（防回归成『从游标续拉』）",
+               int(cli3.calls[0].get("start_ms")) <= now,
+               f"start={cli3.calls[0].get('start_ms')} now={now}")
         # 失败不抛（资金费是记账，不许阻断交易）
         class _Boom:
             def income(self, **kw):                     # noqa: ARG002
