@@ -4212,6 +4212,12 @@ const INFLIGHT_ABANDON_SECS: u64 = 6 * 3600;
 ///
 /// 为什么"活着就绝不并行"是硬规则：并发写同一棵树正是 2026-10-20 事故本体
 /// （四份快照互抢 G: 机械盘 IO ⇒ 谁都不前进、`md_tools.exe` 被占死 ⇒ 无法编译）。
+///
+/// 🔴 **2026-12-13 收窄（老板批）**：`incomplete_recent` 只对 **pid 不可知** 的未完成档生效。
+/// 写者**已确认退出**的（新格式 marker 里有 pid、`pid_alive=false`）一律放行 + 告警——
+/// 它们是残骸（无 `_snapshot.json`），不进基线、不参与恢复，挡着只会让 RPO 无限拉长。
+/// 现场：2026-12-12 23:30 的 `backup auto` 被 18:33 的残骸按 `incomplete_recent` 挡住，
+/// 导致 daily `light` 档缺 12-11/12-12 两晚（`工作区\备份残骸清理_20261213\rollback.md`）。
 fn verdict_inflight(items: &[Inflight], abandon_secs: u64) -> (Option<&'static str>, String) {
     if items.is_empty() {
         return (None, String::new());
@@ -4255,9 +4261,16 @@ fn verdict_inflight(items: &[Inflight], abandon_secs: u64) -> (Option<&'static s
         );
     }
     // 写者已退出或读不出 pid：宽限期内等它自己好（可能是刚崩、也可能是老二进制正在写）
+    // 🔴 **2026-12-13 改（老板批「开始吧」；现场 12-12 23:30 被残骸挡 6h）**：
+    //    **写者已确认退出**（新格式 marker 带 pid、pid_alive=false）⇒ 它是**残骸**，不是"正在写的这一份"。
+    //    残骸不进硬链接基线、不参与恢复（`read_snap` 要 `_snapshot.json`，残骸没有），
+    //    留着只会让备份停摆（RPO 无限拉长）⇒ **不再挡新一轮**（下面走"放行 + 大声报出"分支）。
+    //    并发保护没有削弱：真正会撞车的是**活写者**（上面 `in_progress` 分支硬挡）；
+    //    新一轮用**新 stamp 目录**、基线只认 complete ⇒ 与残骸无交集；`AutoLock` 仍保证同一时刻只有一个 auto。
+    // ⚠️ **边界（原口径不变）**：`pid` **不可知**（老格式空 marker / 内容坏）时**无法证明死** ⇒ 仍按 6h 宽限挡。
     let recent: Vec<Inflight> = items
         .iter()
-        .filter(|i| i.age_secs <= abandon_secs)
+        .filter(|i| i.alive.is_none() && i.age_secs <= abandon_secs)
         .cloned()
         .collect();
     if !recent.is_empty() {
@@ -5264,12 +5277,23 @@ mod tests {
             msg.contains("20261020_145357") && msg.contains("35684"),
             "{msg}"
         );
-        // ③ 写者已退出但还很新（可能刚崩/老二进制正在写）⇒ 宽限期内也拦
-        let (r, _) = verdict_inflight(
+        // ③ 🔴 2026-12-13 改口径：**写者已确认退出**（pid 读出来 + 判死）⇒ 是残骸 ⇒ **放行**（不再按 6h 挡）
+        //    现场依据：12-12 23:30 的 auto 被 18:33 残骸按 incomplete_recent 挡住 ⇒ light 档缺两晚。
+        let (r, msg) = verdict_inflight(
             &[mk("20261020_160158", 600, Some(28392), Some(false))],
             INFLIGHT_ABANDON_SECS,
         );
-        assert_eq!(r, Some("incomplete_recent"));
+        assert_eq!(r, None, "写者已死的残骸不许再挡住新一轮：{msg}");
+        assert!(
+            msg.contains("放弃的未完成快照") && msg.contains(" 已退出"),
+            "放行时必须大声报出残骸（含 pid 与'已退出'）：{msg}"
+        );
+        // ③b 负例（防这次改动把活写者放过去）：同一份年龄但**活着** ⇒ 必须拦
+        let (r, _) = verdict_inflight(
+            &[mk("20261020_160158", 600, Some(28392), Some(true))],
+            INFLIGHT_ABANDON_SECS,
+        );
+        assert_eq!(r, Some("in_progress"), "活写者永远硬挡（并发事故本体）");
         // ④ 读不出 pid（老格式空 `_INCOMPLETE`）⇒ 保守起见同样拦（没法证明没人在写）
         let (r, _) = verdict_inflight(
             &[mk("20261020_152735", 60, None, None)],
