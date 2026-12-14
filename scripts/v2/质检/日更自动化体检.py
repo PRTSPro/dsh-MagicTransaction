@@ -1384,6 +1384,15 @@ def night_prompt_ok(prompt: str) -> bool:
     return ("禁止ask_user_question" in blob) and ("待拍板清单" in blob)
 
 
+#: 群定时任务卡的载体 = **群会话**（DSH 群卡只支持 `target.kind=session` 投回群会话，没有 new 形态）。
+#: 2026-12-15（Leader 签，留痕 + 回滚点：「判据锚的是卡该干什么，不是卡长什么样」）：
+#: 「群载体 + 有群名 ⇒ 绿」。**负例仍红**：非群会话写死投回（id 不在本表）⇒ 照旧判红。
+#: 群会话 id 来源：MagicOS 群（`回看.py` 的群会话 id 与 `报告\复盘\` 里的「群」段一致）。
+GROUP_SESSION_CARRIERS = {
+    "session-78bdfb25-54d9-4c88-b342-e05f06a8699d": "MagicOS",
+}
+
+
 def delivery_mode(task: dict) -> tuple[str, str]:
     r"""夜间任务的**投递模式**判读（纯函数，`--self-test` 覆盖）→ `(mode, why)`。
 
@@ -1417,7 +1426,12 @@ def delivery_mode(task: dict) -> tuple[str, str]:
             return ("new_session",
                     ("target.kind=new（cwd=%s）" % cwd) if cwd else "target.kind=new（cwd 未指定）")
         if kind == "session":
-            return "session", "target.kind=session（写死投回会话 %s）" % (tg.get("sessionId") or "?")
+            sid = str(tg.get("sessionId") or "")
+            gname = GROUP_SESSION_CARRIERS.get(sid)
+            if gname:
+                return ("group_session",
+                        "target.kind=session（群载体：%s 群会话；群卡无 new 形态）" % gname)
+            return "session", "target.kind=session（写死投回会话 %s）" % (sid or "?")
         return "unknown", "target.kind=%r 未识别（DSH schema 变更？）" % kind
     if task.get("execution") is not None:
         ex = str(task.get("execution"))
@@ -4204,6 +4218,13 @@ def self_test() -> int:
        card_dev_preset(_t_dev)[0] and "dev" in card_dev_preset(_t_dev)[1])
     ck("④c-9 `target.create` 无 agentPreset ⇒ 判红（默认预设是 staff 时会静默停轮）",
        not card_dev_preset(_t_nocwd)[0])
+    # ④c-10/11（2026-12-15 Leader 签）：群卡载体 = 群会话；**负例**=非群会话仍判 session（不许一刀切放行）
+    _gid = next(iter(GROUP_SESSION_CARRIERS))
+    _t_grp = {"title": "x", "_target": {"kind": "session", "sessionId": _gid}}
+    ck("④c-10 群会话（GROUP_SESSION_CARRIERS 登记）⇒ 判 group_session（群载体合法）",
+       delivery_mode(_t_grp)[0] == "group_session" and "MagicOS" in delivery_mode(_t_grp)[1])
+    ck("④c-11 非群会话写死投回 ⇒ 仍判 session（红）—— 不许因为加了群豁免就把负例也放绿",
+       delivery_mode({"title": "x", "_target": {"kind": "session", "sessionId": "session-other"}})[0] == "session")
 
     # ── ④g **夜间排期 ↔ 登记值**（2026-11-14 加；REQ-20261113-06 复盘）──────────────────
     # 现场（2026-11-13 11:48 起）：02:40 用 `schedule_edit --rrule` 落成 `kind=rrule` +
@@ -4828,6 +4849,8 @@ def main() -> int:
                     fails.append("④c 「%s」投递模式 = **写死会话**（%s；老板 2026-10-30 令："
                                  "夜间任务必须每次到点**新开会话**，投回旧会话 = 静默退化）"
                                  % (t.get("title"), _why))
+                elif _mode == "group_session":
+                    pass          # 2026-12-15 Leader 签：群载体（群会话）合法，见 GROUP_SESSION_CARRIERS
                 elif _mode != "new_session":
                     fails.append("④c 「%s」**无法判定投递模式**（%s；老板 2026-10-30 令："
                                  "夜间任务必须每次到点**新开会话**）—— schema 变了就先修判据，"
@@ -4852,6 +4875,10 @@ def main() -> int:
                 continue
             _pok, _pwhy = card_dev_preset(t)
             if not _pok:
+                if delivery_mode(t)[0] == "group_session":
+                    # 2026-12-15（Leader 签）：群卡没有 `create.agentPreset`（不是 new 形态），
+                    # 群内由 Leader 收到后**转交 dev 会话**执行（02:40/03:00 两轮实测均如此）⇒ 不适用本判据。
+                    continue
                 fails.append("④c-2 「%s」未显式绑定 agentPreset=dev（%s）—— 默认预设仍是 staff，"
                               "到点会跑成只读并自停，整条自动化静默失效；"
                               "用 `schedule_edit <id> --target new` 从 dev 会话重建绑定"
