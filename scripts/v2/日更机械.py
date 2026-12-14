@@ -1100,6 +1100,57 @@ def normalize_archive_rc(rc, dom, *, critical: bool = False,
     return {"normalized": False, "rc": rc, "raw_rc": None}
 
 
+_GATE_REUSE_RE = re.compile(r"复用\s+([0-9]{8}-[0-9]+-[0-9]+-门禁)")
+
+
+def gate_reuse_info(out, *, state_dir=None) -> dict | None:
+    """从 b4 的输出里认出「复用了哪一轮门禁」，并读那轮的 done/total/红域（纯函数）。
+
+    🆕 2026-12-14（**DEF-20261211-01**）：`b4` 走 `--reuse-today` 时，它的红是**别人的红**
+    （当夜那轮全量门禁的读数）。台账必须能一眼分辨「谁的红」，否则 rawbackfill 恒 FAIL、
+    真数据故障会被噪声淹没（12-10~12-14 连续 6 晚都是这个形态）。
+
+    返回 `{"run_id","done","total","reds","progress"}`；**不是复用分支 ⇒ None**。
+    `reds` 来自 `_state\\门禁\\<run_id>.progress.json` 的逐域 rc（读不到就给 `[]` 并
+    `progress=None`，**不猜**）。
+    """
+    m = _GATE_REUSE_RE.search(str(out or ""))
+    if not m:
+        return None
+    rid = m.group(1)
+    info = {"run_id": rid, "done": None, "total": None, "reds": [], "progress": None}
+    try:
+        base = Path(state_dir) if state_dir else (STATE / "门禁")
+        p = base / f"{rid}.progress.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8"))
+            info["done"] = d.get("done")
+            info["total"] = d.get("total")
+            info["reds"] = [str(x.get("name")) for x in (d.get("domains") or [])
+                            if x.get("rc") not in (0, None)]
+            info["progress"] = str(p)
+    except Exception:                                          # noqa: BLE001
+        pass                    # 读不到就只报 run_id —— 归因信息少一点，但判定不受影响
+    return info
+
+
+def normalize_gate_reuse_rc(rc, out, *, critical: bool = False, locked: bool = False,
+                            budget_skip: bool = False) -> dict:
+    """**b4 复用分支的步级 rc 归一**（纯函数；与 `normalize_archive_rc` 同构）。
+
+    口径（DEF-20261211-01 §6 逐字）：复用当夜门禁 ⇒ 记 `warn`（`rc` 记 0、`rc_raw` 留原值），
+    整轮 verdict 不再因别人的红被拖成 FAIL；**自跑门禁照旧按 rc 判**。
+    ⚠️ 三个不归一的例外与归档同源：`critical` / `locked`（一个域都没跑）/ `budget_skip`（没跑完）。
+    ⚠️ 负例（判据不许变瞎）：b1/b2/b3 真失败时整轮仍 FAIL —— 这里只动 **b4 自己那一格**。
+    """
+    if rc in (0, None) or critical or locked or budget_skip:
+        return {"normalized": False, "rc": rc, "raw_rc": None, "info": None}
+    info = gate_reuse_info(out)
+    if info is None:
+        return {"normalized": False, "rc": rc, "raw_rc": None, "info": None}
+    return {"normalized": True, "rc": 0, "raw_rc": rc, "info": info}
+
+
 def failed_domains(results) -> dict:
     """整轮聚合 → `{"failed":[(步,域)], "unfinished":[(步,域)], "archive_pending":[{…}], "partial":bool}`。
 
@@ -4878,6 +4929,26 @@ def maybe_append_b3_seam(out: str, rc, block: str | None = None) -> str:
     return str(out or "")
 
 
+def build_step_env(lock_held: str = "", mech_pid: int | None = None) -> dict:
+    """编排器注入给**所有子步**的环境（纯函数，自检直接喂夹具）。
+
+    🔴 2026-12-14（DEF-20261214-01 止血）：这里必须带 `ADATA_NO_AUTO_BACKUP=1`。
+    病灶：`lakedb.notify_backup()` 是 fire-and-forget 子进程，只是本任务（DSH 插件 →
+    Windows Job 托管）的**孙辈**；任务收尾 Job 整树终止 ⇒ **正在拷贝的快照被硬杀**
+    ⇒ `_INCOMPLETE` 残骸 + 陈旧 `.auto.lock` ⇒ 后续 `backup auto` 见到死 pid 的锁秒退。
+    实测三点：`20261214_101834` 的 repo 最后写入 10:45:45 vs crypto-batch 收尾 10:46:33（48s）；
+    `20261214_112444` 12:04:39 vs retry 收尾 12:05:35（56s）；01:33:28 那份与 derive 收尾同刻。
+
+    ⚠️ 只关**隐式 hook**：⑨ 步显式那条 `backup auto` 不受影响（仍由编排器同步等待），
+    23:30 `backup-auto` 任务（`timeoutSec=21600`）是长快照的兜底写者。
+    Python `lakedb.py` / Rust `backup.rs` / `pool.rs` 三处都认这个变量（已 grep 实测）。
+    """
+    return {**os.environ, "PYTHONIOENCODING": "utf-8",
+            "ADATA_MECH_LOCK_HELD": lock_held,
+            "ADATA_MECH_PID": str(mech_pid if mech_pid is not None else os.getpid()),
+            "ADATA_NO_AUTO_BACKUP": "1"}
+
+
 def run_step(st: tuple, env: dict):
     sid, name, argv, deps, crit, tmo = st
     # `{day}` = **执行时**才解析的事实层最新交易日（不是构建计划时）。
@@ -6035,6 +6106,34 @@ def _selftest() -> int:
     chk("`build-biz` 仍算写方",
         writer_hit(f'"{mt}" build-biz --auto') == "build-biz",
         writer_hit(f'"{mt}" build-biz --auto'))
+    # ⑦b 子步环境（2026-12-14 DEF-20261214-01 止血）—— **能红**：把 ADATA_NO_AUTO_BACKUP 从
+    #    `build_step_env()` 里删掉，⑨a 立刻红（hook 拉起的快照会随任务 Job 收尾被硬杀，
+    #    留残骸 + 陈旧 .auto.lock，之后 backup auto 全秒退）。
+    _envx2 = build_step_env("")
+    chk("⑨a 编排器给子步注入 ADATA_NO_AUTO_BACKUP=1（任务 Job 收尾会杀 hook 拉起的快照）",
+        _envx2.get("ADATA_NO_AUTO_BACKUP") == "1", _envx2.get("ADATA_NO_AUTO_BACKUP"))
+    chk("⑨b 子步环境仍带 ADATA_MECH_PID / PYTHONIOENCODING（没把老注入改丢）",
+        bool(_envx2.get("ADATA_MECH_PID")) and _envx2.get("PYTHONIOENCODING") == "utf-8",
+        (_envx2.get("ADATA_MECH_PID"), _envx2.get("PYTHONIOENCODING")))
+    chk("⑨c 持锁标记原样透传（空串 = 没持锁，不许变成 'None'）",
+        build_step_env("").get("ADATA_MECH_LOCK_HELD") == ""
+        and build_step_env("crypto").get("ADATA_MECH_LOCK_HELD") == "crypto",
+        build_step_env("").get("ADATA_MECH_LOCK_HELD"))
+    # ⑦c b4 复用门禁的归一（2026-12-14 DEF-20261211-01）—— **能红**：把
+    #    `normalize_gate_reuse_rc` 改成永不归一 ⇒ ⑩a 立刻红（rawbackfill 继续被别人家的红拖成 FAIL）。
+    _gr_out = "复用 20261214-024112701627-27244-门禁：FAIL 2/76 个文件红了（279.2s）"
+    _gr = normalize_gate_reuse_rc(1, _gr_out)
+    chk("⑩a b4 复用门禁 ⇒ 步级归一为 warn（rc 记 0、rc_raw 留原值）",
+        _gr["normalized"] and _gr["rc"] == 0 and _gr["raw_rc"] == 1, _gr)
+    chk("⑩b 复用行必须解析出 reused_run（否则台账读不出是谁的红）",
+        (_gr["info"] or {}).get("run_id") == "20261214-024112701627-27244-门禁",
+        (_gr["info"] or {}).get("run_id"))
+    chk("⑩c 自跑门禁（输出里没有复用行）⇒ 不归一，仍按 rc 判",
+        not normalize_gate_reuse_rc(1, "--- 备份域 (rc=1) ---")["normalized"])
+    chk("⑩d critical / 撞锁 / 预算收窄 ⇒ 不归一（三个例外与归档同源）",
+        not normalize_gate_reuse_rc(1, _gr_out, critical=True)["normalized"]
+        and not normalize_gate_reuse_rc(1, _gr_out, locked=True)["normalized"]
+        and not normalize_gate_reuse_rc(1, _gr_out, budget_skip=True)["normalized"])
     # ⑤x 加密三层链写方（2026-11-18 加，外域补丁；DEF-20261110-06 / -20261113-06）：
     #   病灶：`加密事实层.py` / `加密重建.py` / `加密归档源.py` 都写 ducklake_crypto_v2 却**不在 WRITERS**
     #   ⇒ 2026-11-10 17:54 C15 报「17 单元分叉」时，真正写库的是一个既不取锁、也不在名单里的会话，
@@ -9062,11 +9161,9 @@ def main() -> int:
     # 有些入口（如 `加密日更.py` 的 **funding 深拉闭环**）**自己会取锁**（写 lake 的安全边界
     # 不能靠调用方记性）。但它同时是机械层的一步 ⇒ 机械已持锁时它必须**跳过自锁**，
     # 否则同一进程链自己跟自己抢锁。标记形态：`<key>`，空串 = 没持锁。
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8",
-           "ADATA_MECH_LOCK_HELD": (str(_lk) if lock_info.get("kind") == "acquired" else ""),
-           # 🆕 2026-11-12：把"本编排器的 pid"传给子进程 —— `门禁.py --data-wait` 用它做
-           # **父进程豁免**：b4 的爹正持 global 写锁（那是我们自己），不算"外部数据写方"。
-           "ADATA_MECH_PID": str(os.getpid())}
+    # 子步环境（含 `ADATA_MECH_LOCK_HELD` / `ADATA_MECH_PID` / `ADATA_NO_AUTO_BACKUP=1`）
+    # —— 口径与病灶说明见 `build_step_env()` 的 docstring（DEF-20261214-01）。
+    env = build_step_env(str(_lk) if lock_info.get("kind") == "acquired" else "")
     started = datetime.now()
     t_all = time.time()
     results, done_ok, failed = [], set(), set()
@@ -9239,8 +9336,15 @@ def main() -> int:
         _norm = normalize_archive_rc(rc, _dom, critical=bool(crit),
                                      locked=bool(_lockblk), budget_skip=_budget_skip)
         _arch_only = bool(_norm["normalized"])
+        # 🆕 2026-12-14（DEF-20261211-01）：`b4` 走 `--reuse-today` ⇒ 红是**当夜那轮门禁的红**，
+        #   不是本相位的失败 ⇒ 记 warn（rc 记 0、rc_raw 留原值、点名 reused_run/done/total/红域）。
+        #   负例：b1/b2/b3 真失败时整轮仍 FAIL（这里只动 b4 自己那一格）。
+        _reuse_norm = normalize_gate_reuse_rc(rc, out, critical=bool(crit),
+                                              locked=bool(_lockblk), budget_skip=_budget_skip)
+        _reuse_only = bool(_reuse_norm["normalized"])
         _rc_eff, _state_eff, _pend_eff = (
-            (0, "ok", False) if _arch_only else (rc, state, _pend))
+            (0, "warn", False) if _reuse_only
+            else ((0, "ok", False) if _arch_only else (rc, state, _pend)))
         _rec = {"id": sid, "name": name, "rc": _rc_eff, "state": _state_eff,
                 "critical": bool(crit), "pending": _pend_eff,
                 "elapsed_s": el, "tail": tail,
@@ -9249,6 +9353,19 @@ def main() -> int:
             _rec["rc_raw"] = rc
             _rec["note"] = ("仅 archive_pending（归档存量滚动）⇒ 本轮按 PASS 记；"
                             f"子进程 rc={rc}（不是失败，见 DEF-20261108-05）")
+        if _reuse_only:
+            _ri = _reuse_norm["info"] or {}
+            _rec["rc_raw"] = rc
+            _rec["reused_run"] = _ri.get("run_id")
+            _rec["reused_done"] = _ri.get("done")
+            _rec["reused_total"] = _ri.get("total")
+            _rec["reused_red_domains"] = _ri.get("reds") or []
+            _rec["reused_progress"] = _ri.get("progress")
+            _rec["note"] = (
+                f"复用当夜门禁 run={_ri.get('run_id')}"
+                f"（done {_ri.get('done')}/{_ri.get('total')}"
+                f"，红域 {len(_ri.get('reds') or [])} 个）⇒ 本步记 warn、"
+                f"整轮不被别人的红拖成 FAIL（子进程 rc={rc}；DEF-20261211-01）")
         if _dom is not None:
             _rec["domains"] = _dom
         if _capped:
