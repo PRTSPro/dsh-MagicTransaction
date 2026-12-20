@@ -2068,12 +2068,15 @@ def c22_taker_guard_verdict(day_rows: list) -> dict:
 
 # ---------------------------------------------------------------- C23 统计族长表空档
 #: 已声明的 legacy-partial 空档（DEF-20261127-01）：源侧 2024-03 起把统计族并进单文件
-#: `SYMBOL.metrics.gz`，只落 `metrics_5m`，`long_short` / `taker_ratio` 两张长表整段没有数据
-#: （同源信息没丢，在 `metrics_5m` 里）。本判据把它**显式声明**成 legacy：
+#: `SYMBOL.metrics.gz`，只落 `metrics_5m`，`long_short` / `taker_ratio` / `open_interest`
+#: 三张长表整段没有数据（同源信息没丢，在 `metrics_5m` 里）。本判据把它**显式声明**成 legacy：
 #: 只有**恰好这段**可以 WARN；任何其它空档一律 FAIL（合成 2025 年缺口的回归必须红）。
+#: 🔴 2026-12-20（DEF-20261209-04）：原先漏了 `open_interest`（同一个 30 个月空档，
+#:    却不在循环里 ⇒ **恒静默 PASS**）。补进来后它对同一段走 WARN；其它空档照旧 FAIL。
 LEGACY_GAP = {
     "long_short": ("2024-03", "2026-08"),
     "taker_ratio": ("2024-03", "2026-08"),
+    "open_interest": ("2024-03", "2026-08"),
 }
 LEGACY_GAP_DOC = ".agents/docs/加密域数据源与完整性.md（§ 统计族长表 legacy-partial）"
 
@@ -2158,7 +2161,7 @@ def c24_mark_price_values(con, rep: Report) -> None:
 
 
 def c23_legacy_gap(con, rep: Report) -> None:
-    """C23：`long_short` / `taker_ratio` 的月度空档 —— legacy 段 WARN、其它空档 FAIL。
+    """C23：`long_short` / `taker_ratio` / `open_interest` 的月度空档 —— legacy 段 WARN、其它空档 FAIL。
 
     为什么要有（DEF-20261127-01）：C1 只判"表在且非空"，`RECENT_ONLY` 只看近端 ⇒
     2024-03~2026-08 整段 30 个月无数据可以一路全绿（跨段建面板/写因子会静默跨空档）。
@@ -9462,7 +9465,8 @@ def _selftest_c23_cases() -> list:
 
     # ④ 内存库：合成「2025 年缺 long_short」⇒ C23 必须 FAIL（验收 ④ 的负例）
     gap_months = [m for m in _month_range("2024-01", "2026-01") if m != "2025-06"]
-    c = _mk({"long_short": gap_months, "taker_ratio": _month_range("2024-01", "2026-01")})
+    c = _mk({"long_short": gap_months, "taker_ratio": _month_range("2024-01", "2026-01"),
+             "open_interest": _month_range("2024-01", "2026-01")})
     rep = Report()
     try:
         c23_legacy_gap(c, rep)
@@ -9472,19 +9476,42 @@ def _selftest_c23_cases() -> list:
     cases.append(("C23 库上负例：合成 2025 年缺 long_short ⇒ FAIL 且点名该空档（不是 PASS）",
                   row["status"] == "FAIL" and "2025-06" in row["detail"],
                   f"{row['status']}｜{row['detail'][:120]}"))
-    # ⑤ 内存库：两表都恰好是 legacy 段 ⇒ WARN（不静默 PASS、也不误判红）
+    # ⑤ 内存库：三表都恰好是 legacy 段 ⇒ WARN（不静默 PASS、也不误判红）
     leg_months = ([m for m in _month_range("2024-01", "2024-02")]
                   + [m for m in _month_range("2026-09", "2026-10")])
-    c = _mk({"long_short": leg_months, "taker_ratio": leg_months})
+    c = _mk({"long_short": leg_months, "taker_ratio": leg_months, "open_interest": leg_months})
     rep2 = Report()
     try:
         c23_legacy_gap(c, rep2)
     finally:
         c.close()
     row2 = rep2.checks[-1]
-    cases.append(("C23 库上正例：两表恰好是已声明 legacy 段 ⇒ WARN（带原因）",
+    cases.append(("C23 库上正例：三表恰好是已声明 legacy 段 ⇒ WARN（带原因）",
                   row2["status"] == "WARN" and "legacy-partial" in row2["detail"],
                   f"{row2['status']}｜{row2['detail'][:120]}"))
+    # ⑥ 2026-12-20（DEF-20261209-04）：`open_interest` 必须在 C23 的循环里 ——
+    #    三表同形（都是 legacy 段）时 detail 必须**点名 open_interest**（旧代码它压根不出现在 detail 里）。
+    #    变异：把 LEGACY_GAP 里的 open_interest 删掉 ⇒ 本 case 必红（detail 没有它）。
+    cases.append(("C23 库上：三表同形 ⇒ detail 点名 `open_interest`（漏进 LEGACY_GAP 时它恒静默 PASS）",
+                  row2["status"] == "WARN" and "open_interest：legacy-partial" in row2["detail"],
+                  f"{row2['status']}｜open_interest 在 detail？"
+                  f"{'open_interest：' in row2['detail']}"))
+    # ⑦ 负例：合成「2025 年缺 open_interest」⇒ 必须 FAIL 且点名 2025-06（不许被 legacy 段吞掉）
+    oi_gap = [m for m in _month_range("2024-01", "2026-01") if m != "2025-06"]
+    c = _mk({"long_short": _month_range("2024-01", "2026-01"),
+             "taker_ratio": _month_range("2024-01", "2026-01"),
+             "open_interest": oi_gap})
+    rep3 = Report()
+    try:
+        c23_legacy_gap(c, rep3)
+    finally:
+        c.close()
+    row3 = rep3.checks[-1]
+    cases.append(("C23 库上负例：合成 2025 年缺 open_interest ⇒ FAIL 且点名该空档"
+                  "（把 open_interest 踢出 LEGACY_GAP ⇒ 不查它 ⇒ 本 case 红）",
+                  row3["status"] == "FAIL" and "open_interest" in row3["detail"]
+                  and "2025-06" in row3["detail"],
+                  f"{row3['status']}｜{row3['detail'][:140]}"))
     return cases
 
 
