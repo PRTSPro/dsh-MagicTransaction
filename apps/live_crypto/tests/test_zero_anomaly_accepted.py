@@ -21,6 +21,7 @@ r"""test_zero_anomaly_accepted.py —— `zero_anomaly` **改吃缺口账本**�
 | F | `zero_anomaly=true` 但 `n_anomalies=3` 且**明细被截断** | P4/C3/H5 全红（入口看条数 ⇒ 不许在入口跳过） |
 | G | 干净文件（`n=0` + 新鲜 ts） | P4/C3/H5 全绿（改严不许误伤常态） |
 | H | **负例**：把入口判据换回旧实现（只看 `zero_anomaly`） | B/C/F 的保护**当场失效**（P4 变绿）⇒ 证明上面几条真能变红 |
+| I | 账本里 `状态="open"`（未闭环的登记） | 照红：gaps["open"] 3 条、报告级 `zero_anomaly=False`、P4/C3/H5 全红（acceptance ①「状态 open ⇒ 照旧红」） |
 
 ## 为什么 H 必须存在
 
@@ -241,6 +242,23 @@ def main() -> int:                                              # noqa: PLR0915
                     f"p4={gt['p4']}")
     finally:
         H.has_anomalies, S._recon_judges = _orig_h, _orig_j
+
+    print("=== I 状态 open ⇒ 照旧红（未闭环的登记不许当有效豁免）===")
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        _write_ledger(d, [_item(k, status="open") for k in EQ_KEYS])
+        _write_reconcile(d, zero=True, n=3,
+                         anoms=[{"kind": "EQUITY_MISMATCH", "key": k} for k in EQ_KEYS],
+                         accepted=3)
+        gt = _gates(d)
+        chk("I P4 判红", gt["p4"] != "ok", str(gt["p4"]))
+        chk("I C3 判红", gt["c3"] is False, gt["c3_detail"])
+        chk("I H5 判红", gt["h5"] is not None, str(gt["h5"]))
+        rep = RC.ReconcileReport(anomalies=[
+            RC.Anomaly(kind=RC.KIND_EQUITY_MISMATCH, key=k) for k in EQ_KEYS])
+        g = rep.apply_accepted_gaps(d)
+        chk("I 状态 open 进 gaps['open'] 3 条", len(g.get("open") or []) == 3, str(g))
+        chk("I 报告级 zero_anomaly=False", rep.zero_anomaly is False)
 
     print(f"\n合计：PASS={PASS} FAIL={FAIL}")
     return 0 if FAIL == 0 else 1

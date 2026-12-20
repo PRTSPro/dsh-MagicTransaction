@@ -2769,23 +2769,81 @@ def _filter_tradable(client: Any, symbols: list[str]) -> tuple[list[str], list[s
         return list(symbols), []
 
 
-def _fills_sync(client, led, *, positions=None, tgts=None, early_exit: bool = False) -> dict:
+def _pending_fill_symbols(led, *, now_ms: int | None = None,
+                          window_h: float = 6.0) -> list[str]:
+    """**欠账符号集**（DEF-20261207-05）：早退轮只查"还欠着成交"的标的，不每 60 秒扫全历史。
+
+    欠账 = ① `orders` 里 `exch_order_id` 非空、但 `fills` 里还没有该 `exch_order_id` 的行
+         ∪ ② 最近 `window_h` 小时内下的单的标的（成交可能还没回流 / 订单还没成交）。
+    台账读不到 ⇒ 返回 `[]`（不拦轮；主路径照旧会记账）。
+    """
+    try:
+        orders = led.recent_orders()
+        fills = led.fills_since()
+    except Exception:                                       # noqa: BLE001
+        return []
+    filled: set[int] = set()
+    for f in fills or []:
+        try:
+            oid = int(f.get("exch_order_id") or 0)
+        except (TypeError, ValueError):
+            oid = 0
+        if oid:
+            filled.add(oid)
+    _now = int(now_ms if now_ms is not None else time.time() * 1000)
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%S",
+                           time.localtime((_now - int(window_h * 3_600_000)) / 1000))
+    syms: set[str] = set()
+    for o in orders or []:
+        sym = str(o.get("symbol") or "")
+        if not sym:
+            continue
+        try:
+            oid = int(o.get("exch_order_id") or 0)
+        except (TypeError, ValueError):
+            oid = 0
+        if oid and oid not in filled:
+            syms.add(sym)
+            continue
+        ts = str(o.get("intent_ts") or "")
+        if ts and ts >= cutoff:
+            syms.add(sym)
+    return sorted(syms)
+
+
+def _fills_sync(client, led, *, positions=None, tgts=None, early_exit: bool = False,
+                pending_only: bool = False, now_ms: int | None = None) -> dict:
     """把交易所成交同步进台账（**早退轮与主路径共用这一份**，避免两处逻辑漂移）。
 
-    符号集合 = 最近订单 ∪ 持仓 ∪ 目标 —— 三者任一有它就要查：刚成交的那只一定在
+    符号集合（主路径）= 最近订单 ∪ 持仓 ∪ 目标 —— 三者任一有它就要查：刚成交的那只一定在
     `recent_orders` 里（下单即写台账），所以**早退轮（此时还没算 targets）也能覆盖到它**。
+
+    🔴 `pending_only=True`（早退轮专用，DEF-20261207-05）：只查**欠账符号集**
+    （`_pending_fill_symbols`）。早退轮每 60 秒一次，不能把全历史标的（~29 只）都拿去查
+    `userTrades`（会打限频）；无欠账 ⇒ 0 次网络调用，返回
+    `{"symbols":0,"fetched":0,"added":0,"skipped":"no_pending"}`。
+    `fetched=0` 时**不写任何已同步水位/状态**（`sync_fills` 本身如此）⇒ 下一轮照旧重试。
     """
     from .tick import sync_fills                          # noqa: PLC0415
 
-    syms: set[str] = set()
-    try:
-        syms |= {str(o.get("symbol")) for o in led.recent_orders() if o.get("symbol")}
-    except Exception:                                      # noqa: BLE001
-        pass
-    for _row in (positions or []):
-        if float(_row.get("positionAmt") or 0) != 0 and _row.get("symbol"):
-            syms.add(str(_row["symbol"]))
-    syms |= {str(k) for k in (tgts or {})}
+    if pending_only:
+        syms = set(_pending_fill_symbols(led, now_ms=now_ms))
+        if not syms:
+            res: dict = {"symbols": 0, "fetched": 0, "added": 0, "skipped": "no_pending"}
+            if early_exit:
+                res = {**res, "early_exit": True}
+                print(f"[info] 早退轮也同步 fills（bar 已处理）：{res}", file=sys.stderr)
+            return res
+    else:
+        syms = set()
+        try:
+            syms |= {str(o.get("symbol")) for o in led.recent_orders() if o.get("symbol")}
+        except Exception:                                  # noqa: BLE001
+            pass
+        for _row in (positions or []):
+            if float(_row.get("positionAmt") or 0) != 0 and _row.get("symbol"):
+                syms.add(str(_row["symbol"]))
+        syms |= {str(k) for k in (tgts or {})}
     res = sync_fills(client, led, sorted(syms), days=1)
     if early_exit:
         res = {**res, "early_exit": True}
@@ -2993,6 +3051,16 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         #    （只有新 bar 才写）⇒ C1 恒红（实测 273s > 180s）。
         #    代价：每轮多一次 `account()`（weight 5），60 秒一轮 ⇒ 5 weight/min，可忽略。
         _st_snapshot(client, dry=bool(dry_run))
+        # 🔴 DEF-20261207-05（2026-12-07）：**早退只省"重算与下单"，不省"记账"**。
+        #    4h 策略同一根 bar 内每 60 秒都早退 ⇒ 原先 `_fills_sync` 只在主路径末尾 ⇒
+        #    刚下完单那轮交易所还没回流成交，此后 240 轮全早退 ⇒ fills 永久补不上。
+        #    早退轮只查**欠账符号集**（不扫全历史，避免限频）；fetched=0 不写任何水位 ⇒ 下轮重试。
+        if not (os.environ.get("ADATA_CRYPTO_NO_ACCOUNT_READS") or "").strip() == "1":
+            out["fills_sync"] = _fills_sync(client, led, early_exit=True,
+                                             pending_only=True, now_ms=now_ms)
+        else:
+            out["fills_sync"] = {"symbols": 0, "fetched": 0, "added": 0,
+                                 "early_exit": True, "skipped": "no_account_reads"}
         out.update({"skipped": True,
                     "reason": f"bar {_iso(cur_bar_ms)} 已处理（快路径：已拉 {len(df)} 根行情，未重算/未下单）"})
         out["seconds"] = round(time.time() - t0, 2)
