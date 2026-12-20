@@ -540,10 +540,15 @@ def _selftest() -> int:
     def _boom(argv, *, timeout):
         raise subprocess.TimeoutExpired(cmd=list(argv), timeout=timeout)
 
+    # ⚠️ 2026-12-20（DEF-20261201-12 复核）：夹具日期必须**相对今天**取 —— 原先写死 2026-11-11，
+    #    过了「超 30 天墙」（retry_days_of）后该日变成 unrecoverable ⇒ 不再排 rest_stats 步骤
+    #    ⇒ 断言「统计族 REST 也走超时分支」假红（判据没坏，是夹具过期了；实测 12-20 复现）。
+    _d0 = (date.today() - timedelta(days=2)).isoformat()
+
     def _fake_gaps(**_kw):
         # key 第三位 = period（`funding` 没有 period 列 ⇒ ""；DEF-20261120-05 之后恒三维）
-        return {"ref": 522, "kline": {("1m", "2026-11-11"): 100},
-                "stats": {("funding", "2026-11-11", ""): 100}, "checked": 2}
+        return {"ref": 522, "kline": {("1m", _d0): 100},
+                "stats": {("funding", _d0, ""): 100}, "checked": 2}
 
     buf, rc = io.StringIO(), -1
     try:
@@ -556,8 +561,8 @@ def _selftest() -> int:
     out = buf.getvalue()
     chk = [
         ("rc=1（内层超时 ≠ 通过）", rc == 1, f"rc={rc}"),
-        ("stdout 有 `⏱ 内层超时 ⇒ 2026-11-11 未补（八档全档 > 300s）`",
-         "⏱ 内层超时 ⇒ 2026-11-11 未补（八档全档 > 300s）" in out, ""),
+        (f"stdout 有 `⏱ 内层超时 ⇒ {_d0} 未补（八档全档 > 300s）`",
+         f"⏱ 内层超时 ⇒ {_d0} 未补（八档全档 > 300s）" in out, ""),
         ("复检段照常执行（不许被超时打断）", "复检：kline 缺 1｜统计族缺 1" in out, ""),
         ("统计族 REST 也走超时分支", "统计族 REST > 300s" in out, ""),
         ("无 Traceback（旧版就是崩在这）", "Traceback" not in out, ""),
