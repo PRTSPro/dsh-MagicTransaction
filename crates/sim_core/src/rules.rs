@@ -2,8 +2,10 @@
 //!
 //! **限幅的三类标的**（DEF-20261110-75）：
 //! · 主板/中小板 `0.10` · 创业板/科创板 `0.20` · 北交所 `0.30` —— `limit_pct` 按板块/代码段推断；
-//! · **ST / \*ST ⇒ `0.05`**（仅主板/中小板；注册制后创业板/科创板 ST 仍 20%、北交所 30%）
-//!   —— 由 [`limit_pct_of`] 按**名称**判定（需要调用方给 `name`）；
+//! · **ST / \*ST ⇒ `0.05`**（仅主板/中小板，**2026-07-06 之前**；该日起主板风险警示股为 `0.10`；
+//!   注册制后创业板/科创板 ST 仍 20%、北交所 30%）
+//!   —— 旧名口径由 [`limit_pct_of`] 按**名称**判定（需要调用方给 `name`，无日期入参）；
+//!   PIT 口径走 [`limit_pct_pit`]（带 `on_date`）；
 //! · **上市首 5 个交易日无涨跌幅限制 ⇒ `None`**（无限制，见 [`bar_flags_opt`]）——
 //!   由 [`limit_pct_of`] 按 `list_age_days` 判定（需要调用方给上市日）。
 //!
@@ -16,8 +18,13 @@
 //! 见 bar_flags 注释）；本模块不做任何复权换算。
 pub const LIMIT_TOL: f64 = 0.002;
 
-/// ST / \*ST 的涨跌幅限幅（**仅主板/中小板**；创业板/科创板注册制后 ST 仍 20%、北交所 30%）。
+/// ST / \*ST 的涨跌幅限幅（**仅主板/中小板**，且只在 **2026-07-06 之前**；
+/// 该日起主板风险警示股限幅同为 10%；创业板/科创板注册制后 ST 仍 20%、北交所 30%）。
 pub const ST_LIMIT: f64 = 0.05;
+
+/// 主板风险警示股（ST/*ST）限幅切换日：**2026-07-06 起由 5% 上调为 10%**
+/// （沪深北交易所 2026 年修订《交易规则》；官方原文 + 本机实测双证，见 `DEF-20261201-07`）。
+pub const ST_LIMIT_SWITCH_YMD: i64 = 20260706;
 
 /// 上市首 N 个交易日**无涨跌幅限制**（科创板/创业板注册制口径；主板新股首日另有 44% 口径，
 /// 本模块**未建模** —— 见 `strategy_rs::engine::unmodeled` ③）。
@@ -80,6 +87,9 @@ pub fn limit_pct(code: &str, market: Option<&str>) -> f64 {
 /// 1. `list_age_days < 5` ⇒ `None`（新股无限制）；
 /// 2. 板块限幅 ≤ 10%（主板/中小板）且名称是 ST/\*ST ⇒ [`ST_LIMIT`]（5%）；
 /// 3. 否则 = [`limit_pct`]（创业板/科创板 20%、北交所 30%；这些板块的 ST 不降档）。
+///
+/// ⚠️ 本函数**没有日期入参**，是 2026-07-06 之前的旧制（主板 ST 5%）；带日期的 PIT 口径
+/// （2026-07-06 起主板风险警示股 10%）必须用 [`limit_pct_pit`]。
 pub fn limit_pct_of(
     code: &str,
     market: Option<&str>,
@@ -207,8 +217,10 @@ pub fn listing_age_days(list_date: i64, on_date: i64) -> Option<i64> {
 
 /// **PIT 完整限幅**（DEF-20261201-07）：三要素齐才给答案，缺一 ⇒ `Err`（fail-closed）。
 ///
-/// 优先级同 [`limit_pct_of`]：① 上市首 5 个交易日 ⇒ `Ok(None)`（无限制）；
-/// ② 主板/中小板 + 当日 ST ⇒ [`ST_LIMIT`]；③ 否则板块限幅（创业板/科创板 ST 不降档）。
+/// 优先级：① 上市首 5 个交易日 ⇒ `Ok(None)`（无限制）；
+/// ② 主板/中小板 + 当日 ST 且 `on_date <` [`ST_LIMIT_SWITCH_YMD`] ⇒ [`ST_LIMIT`]（5%）；
+/// ③ 否则板块限幅（**2026-07-06 起主板风险警示股同为 10%**；创业板/科创板 ST 20%、
+/// 北交所 ST 30%，均不降档）。
 ///
 /// ⚠️ **不猜**：缺板块/ST 状态/上市日、或日龄落在歧义带 ⇒ `Err`，调用方必须
 /// ① 用 [`bar_flags_pit`] 只判停牌，② 把 [`LimitUnknown::why`] 记进 `unmodeled`，
@@ -228,7 +240,7 @@ pub fn limit_pct_pit(input: &LimitInput<'_>) -> Result<Option<f64>, LimitUnknown
     if age < LISTING_AGE_AMBIGUOUS_DAYS {
         return Err(LimitUnknown::AmbiguousListingAge);
     }
-    if board_pct <= 0.10 && is_st {
+    if board_pct <= 0.10 && is_st && input.on_date < ST_LIMIT_SWITCH_YMD {
         return Ok(Some(ST_LIMIT));
     }
     Ok(Some(board_pct))
@@ -517,6 +529,69 @@ mod tests {
             20240628,
         );
         assert_eq!(limit_pct_pit(&bj_st), Ok(Some(0.30)));
+    }
+
+    /// 2026-07-06 起主板风险警示股限幅由 5% 上调为 10%（交易所 2026 年修订《交易规则》）。
+    #[test]
+    fn limit_pct_pit_main_board_risk_warning_switch_20260706() {
+        // 生效前最后一个交易日：主板 ST 仍是 5%
+        let pre = pit_input(
+            "600000.SH",
+            Some("主板"),
+            Some(true),
+            Some(19910403),
+            20260703,
+        );
+        assert_eq!(
+            limit_pct_pit(&pre),
+            Ok(Some(ST_LIMIT)),
+            "2026-07-03 主板 ST 仍为 5%"
+        );
+        // 生效日：主板 ST/*ST 与普通股同为 10%
+        let on = pit_input(
+            "600000.SH",
+            Some("主板"),
+            Some(true),
+            Some(19910403),
+            20260706,
+        );
+        assert_eq!(
+            limit_pct_pit(&on),
+            Ok(Some(0.10)),
+            "2026-07-06 起主板 ST 调为 10%"
+        );
+        // 切换后 +5% 不再算涨停（旧 5% 口径会把它误判为封板）；+10% 才算涨停
+        let (five, err) = bar_flags_pit(Some(100), Some(10.50), Some(10.0), &on, TOL);
+        assert_eq!(err, None);
+        assert!(!five.contains(&"涨停"), "切换后 +5% 不应判涨停：{five:?}");
+        let (flags, err) = bar_flags_pit(Some(100), Some(11.0), Some(10.0), &on, TOL);
+        assert_eq!(err, None);
+        assert!(flags.contains(&"涨停"), "切换后 +10% 应判涨停：{flags:?}");
+        // 非 ST 主板仍是 10%；创业板 20%、北交所 30% 不受这次切换影响
+        let normal = pit_input(
+            "600000.SH",
+            Some("主板"),
+            Some(false),
+            Some(19910403),
+            20260706,
+        );
+        assert_eq!(limit_pct_pit(&normal), Ok(Some(0.10)));
+        let gem = pit_input(
+            "300001.SZ",
+            Some("创业板"),
+            Some(true),
+            Some(20091030),
+            20260706,
+        );
+        assert_eq!(limit_pct_pit(&gem), Ok(Some(0.20)));
+        let bj = pit_input(
+            "830799.BJ",
+            Some("北交所"),
+            Some(true),
+            Some(20201102),
+            20260706,
+        );
+        assert_eq!(limit_pct_pit(&bj), Ok(Some(0.30)));
     }
 
     /// 缺任一要素 ⇒ `Err`（**回退成按代码段猜 10% 必红** —— 本单的核心判据）。
