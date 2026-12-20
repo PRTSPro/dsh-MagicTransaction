@@ -848,19 +848,32 @@ def check_ts_migration() -> tuple[bool, str]:
       A ts 的逐轮行/summary 走 ts 口径（xs 逐字冻结）；B prompt 每轮落盘（失败轮也写、无密钥）；
       B' ts-gate 混合账（正常「淘汰」+ partial ⇒ partial 不计入；负例：partial=true 但 verdict=淘汰 必须计入）。
     每条都能变红：证据 = `工作区\研究工场_时序栈_20261203\_mutation_check_w9.py`（**15/15** 变红）。
+
+    2026-12-20（DEF-20261209-05）追加 `tests/test_ts_verdicts_schema.py`：
+      ts `oos()` 的窗口口径（dev_window / oos_window 不再拿 dev 读数标全窗）、partial 选因子走
+      `BEST_RULE/_best_key`（旧 `max(e.metric)` 在 TS_score 全 −1000 时取第一个）、
+      held-out 两窗 net_ann / mae_p95 落盘（缺键 ⇒ `verdict_row_issues` 判红）。
     """
-    p = APP / "tests" / "test_ts_migration_fixes.py"
-    if not p.exists():
-        return False, f"缺 {p.name}"
-    try:
-        r = subprocess.run([str(PY), str(p)], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=300, cwd=str(ROOT))
-    except Exception as e:                          # noqa: BLE001
-        return False, f"{p.name} 跑不起来：{e}"
-    if r.returncode != 0:
-        tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
-        return False, f"{p.name} rc={r.returncode}：" + "；".join(tail[-2:])
-    return True, "D1~D12 + 报告元数据/prompt 落盘/混合账 共 65 条断言全绿（变异 15/15 可证伪）"
+    probes = [APP / "tests" / "test_ts_migration_fixes.py",
+              APP / "tests" / "test_ts_verdicts_schema.py"]
+    bad: list[str] = []
+    for p in probes:
+        if not p.exists():
+            bad.append(f"缺 {p.name}")
+            continue
+        try:
+            r = subprocess.run([str(PY), str(p)], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=300, cwd=str(ROOT))
+        except Exception as e:                      # noqa: BLE001
+            bad.append(f"{p.name} 跑不起来：{e}")
+            continue
+        if r.returncode != 0:
+            tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+            bad.append(f"{p.name} rc={r.returncode}：" + "；".join(tail[-2:]))
+    if bad:
+        return False, "；".join(bad[:3])
+    return True, ("D1~D12 + 报告元数据/prompt 落盘/混合账 共 65 条断言全绿（变异 15/15 可证伪）"
+                  "｜verdicts 窗口/partial/held-out 回归 12 条全绿")
 
 
 CHECKS = [

@@ -128,6 +128,34 @@ def pick_best_exps(exps: list) -> object:
     return max(exps, key=lambda e: _best_key(getattr(e, "metrics", {}) or {}, getattr(e, "ok", False)))
 
 
+def verdict_row_issues(rec: dict) -> list:
+    """`verdicts.jsonl` 一行的**窗口 / held-out 可回溯性**校验 → 问题列表（空 = 合格）。
+
+    DEF-20261209-05 A/C：一行必须能自证「这些读数属于哪个窗」并把 G4 用的 held-out
+    两窗 net_ann / mae_p95 落盘。缺 `dev_window` / `oos_window` / `holdout.<seg>.net_ann` /
+    `holdout.<seg>.mae_p95` 任一 ⇒ 该行判红（非空 issues）。纯函数，不读盘。
+    """
+    issues: list = []
+    if not isinstance(rec, dict) or not rec:
+        return ["空记录"]
+    for k in ("dev_window", "oos_window"):
+        if not rec.get(k):
+            issues.append(f"缺 {k}")
+    ho = rec.get("holdout")
+    if not isinstance(ho, dict) or not ho:
+        issues.append("缺 holdout")
+    else:
+        for seg, _a, _b in T.HOLDOUT_SEGMENTS:
+            d = ho.get(seg)
+            if not isinstance(d, dict):
+                issues.append(f"缺 holdout.{seg}")
+                continue
+            for k in ("net_ann", "mae_p95"):
+                if d.get(k) is None:
+                    issues.append(f"缺 holdout.{seg}.{k}")
+    return issues
+
+
 #: W19：段毛腿 → 类型判定的口径（写死，反馈与报告共用）。
 BETA_RULE = ("双正 = 涨段>0 且 跌段>0；long-beta = 涨>0>跌（池子镜像）；"
              "short-beta = 涨<0<跌（反向暴露）；双负 = 两段都<0")
@@ -1083,7 +1111,12 @@ class TsEvaluator(Evaluator):
                      if getattr(e, "ok", False) and getattr(e, "path", "")]
             if not cands or self.full is None:
                 return {}
-            sota = max(cands, key=lambda e: (e.metric if e.metric is not None else -1e18))
+            # 🔴 2026-12-20（DEF-20261209-05 B）：partial 选因子改用**与 SOTA 同一把尺子**
+            #    （`BEST_RULE` / `_best_key`）。旧写法 `max(cands, key=e.metric)` 取的是
+            #    `TS_score`，而 dev 全灭时它恒为 −1000 ⇒ `max` 全并列 ⇒ 实际取到"第一个 ok
+            #    的候选"（读数不可复现地依赖轮次顺序）。
+            sota = max(cands, key=lambda e: _best_key(getattr(e, "metrics", None) or {},
+                                                       getattr(e, "ok", False)))
             partial = True
         if self.full is None:
             return {}
@@ -1096,6 +1129,19 @@ class TsEvaluator(Evaluator):
         ho = G.heldout_metrics(s, self.full)
         met.update(ho)
         j = G.judge(met)
+        # 🔴 2026-12-20（DEF-20261209-05 A/C）：旧 `window` 标签写到 full 的末值（如 2026-11），
+        #    而 `TS_*` 全部出自 `evaluate_factor` 的 `SCORE_SEGMENTS`（只到 2025-06-30）⇒
+        #    **标签与数值不同窗**。拆成 dev_window / oos_window 并写进 `verdicts.jsonl`
+        #    （一行自证它属于哪个窗）；held-out 两窗的 net_ann / mae_p95（G4 依据）也一并落盘。
+        _oos_max = str(self.full.index.get_level_values(1).max())[:10]
+        dev_window = f"{DEV_START}~{DEV_END}"
+        oos_window = f"{T.HOLDOUT_SEGMENTS[0][1]}~{_oos_max}"
+        holdout = {}
+        for _seg, _a, _b in T.HOLDOUT_SEGMENTS:
+            holdout[_seg] = {"window": f"{_a}~{_b or _oos_max}",
+                             "bars": int(met.get(f"{_seg}_bars") or 0),
+                             "net_ann": met.get(f"{_seg}_net_ann"),
+                             "mae_p95": met.get(f"{_seg}_mae_p95")}
         rec = {"factor": Path(sota.path).name,
                # 只报不判的记录用 "partial" 占位：判档函数一字未改，四门读数全在 gates 里
                "verdict": ("partial" if partial else j["verdict"]),
@@ -1104,14 +1150,16 @@ class TsEvaluator(Evaluator):
                "gates": j["gates"], "reasons": j["reasons"],
                "TS_score": met.get("TS_score"),
                "TS_ann": met.get("TS_ann"), "TS_net_ann": met.get("TS_net_ann"),
-               "TS_fund_ann": met.get("TS_fund_ann"), "ts": time.strftime("%F %T")}
+               "TS_fund_ann": met.get("TS_fund_ann"),
+               "dev_window": dev_window, "oos_window": oos_window, "holdout": holdout,
+               "ts": time.strftime("%F %T")}
         if partial:
             rec["reason"] = "no SOTA"
             rec["note"] = ("报表补全：dev 最好因子跑全窗口；不进 SOTA / 不进因子库 / "
                            "不计入候选-观察-淘汰计数")
         with (Path(loop.out) / "verdicts.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        return {"window": f"{DEV_START}~{self.full.index.get_level_values(1).max()}", **rec}
+        return {"dev_window": dev_window, "oos_window": oos_window, **rec}
 
 
 def _signal_corr(a: pd.Series, b) -> float | None:
