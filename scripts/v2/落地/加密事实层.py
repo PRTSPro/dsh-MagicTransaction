@@ -3848,6 +3848,14 @@ def _add_conf(conflicts: dict, seen: set, ds: str, fq: str, day: str, kind: str,
               planned: int | None = None, served: int | None = None,
               minus_symbols: int | None = None, gap_reason: list | None = None,
               lake_frozen_day: bool | None = None) -> None:
+    r"""记一条差异账本条目。
+
+    🔴 `delta` 语义 = **本轮写入行数 − 旧库行数**（`rr − lr`）—— **不是**「当日总量差」：
+    一天可能被多轮写（例：REST 1h 段 + `加密统计族派生.py apply` 的 5m 段）。日总量口径只在
+    `--emit-day-source` 的 `refresh_conflict_deltas()` 里重算为 `fact_rows − lake_rows`
+    并写 `fact_rows` / `delta_basis='fact_all_periods'`；判据见 `加密重建.py::day_verdict`
+    （DEF-20261208-03 / 20261210-03，2026-12-20）。
+    """
     k = (ds, fq, day)
     if k in seen:
         conflicts["items"] = [it for it in conflicts["items"]
