@@ -3255,7 +3255,16 @@ def _clean_rhythm_gap(times: dict, sym: str, day, step: int, *, near: int = 7) -
 
 
 def _switch_segments(times: dict, sym: str, day, *, near: int = 7):
-    """该日是否**逐点等于**某个「gp 段 + gn 段」的日中切换候选 ⇒ `(gp, gn, 切点分钟)`，否则 None。"""
+    """该日是否**逐点等于**某个「gp 段 + gn 段」的日中切换候选 ⇒ `(gp, gn, 切点分钟)`，否则 None。
+
+    🔴 2026-12-20（**DEF-20261208-02**）：切点之后的 gn 段是**按 00:00 锚定的网格**，
+    不是「从切点起每 gn 小时」——
+      实测 `BIGTIMEUSDT@2026-11-29` = 00:00..18:00 逐小时（19 点）+ **20:00**（4h 网格 0/4/8/…/20 的点）。
+      旧模型 `range(sm, 1440, gn*60)` 从切点起排 ⇒ 19:00+4h=23:00 ⇒ 对不上 ⇒ 11-29 不算切换日
+      ⇒ 后面的 12-01..12-03（整日 4h = 6 点）的「整日临时节奏」链条也断（前无切进 / 后无切出/）⇒ 判 6/24。
+      新模型：`{gp 网格点 < sm} ∪ {gn 网格点 ≥ sm}`（两张网格都以 00:00 为原点）。
+    ⚠️ 仍是**逐点相等**才认（缺一点/多一点都不等），不是"点数 ≤ 期望就放过"。
+    """
     ts = times.get((sym, day)) or []
     if len(ts) < 2:
         return None
@@ -3265,11 +3274,23 @@ def _switch_segments(times: dict, sym: str, day, *, near: int = 7):
         return None
     actual = [t.hour * 60 + t.minute for t in ts]
     for sm in range(60, 1440, 60):
-        if sm % (gp * 60) or sm % (gn * 60):
+        pre = list(range(0, sm, gp * 60))
+        post = [m for m in range(0, 1440, gn * 60) if m >= sm]
+        if pre + post != actual:
             continue
-        exp = list(range(0, sm, gp * 60)) + list(range(sm, 1440, gn * 60))
-        if exp == actual:
-            return gp, gn, sm
+        # 🔴 两侧节奏都要**看得见**，否则"纯单节奏日"会被冒认成 01:00 的切换日：
+        #    · gp 更细（1h→4h）：切点前必须真有一个**不在 gn 网格上**的点（60/120/… 分点）；
+        #    · gn 更细（4h→1h）：切点前必须**缺**若干 gn 网格点（每分钟都有就不叫 4h 段了）。
+        #    实测：纯 4h 日（0/4/8/…/20）若不加这约束，会被判成「1h→4h 切于 01:00」，把上游
+        #   `_regime_day_reason` 的「切进」证据认错人（detail 会说「前 11-30 切进」）。
+        if gp < gn:
+            if not any(p % (gn * 60) for p in pre):
+                continue
+        else:
+            _aset = set(actual)
+            if not any(m not in _aset for m in range(0, sm, gn * 60)):
+                continue
+        return gp, gn, sm
     return None
 
 
@@ -10087,6 +10108,51 @@ def selftest() -> int:
          _c4b_regime_bad["status"] == "FAIL" and "SW3USDT" in _c4b_regime_bad["detail"],
          f"{_c4b_regime_bad['status']}｜{_c4b_regime_bad['detail'][:140]}"),
     ]
+
+    # 🔴 2026-12-20（DEF-20261208-02 / DEF-20261210-02）：**切进**更稀节奏（1h→4h）的日中切换日，
+    #    切点后的点是**零点锚定的 4h 网格**（00/04/08/…/20），不是「切点 + 4h」。
+    #    真实现场 BIGTIMEUSDT：11-29 = 00..18 逐小时 + 20:00；11-30~12-03 整日 4h（6 点）；
+    #    12-04 = 00/04/08 + 09..23（4h→1h）；两侧 24 点。旧模型把 11-29 判成「不是切换日」⇒
+    #    12-01..12-03 判 6/24 ⇒ 必红（b8 由此长红 9 天）。
+    _h1to4_mis = list(range(0, 19)) + [20]                 # 19 点：0..18 逐小时 + 20:00（4h 网格点）
+    _h4to1_real = [0, 4, 8] + list(range(9, 24))           # 18 点：00/04/08 后切回 1h
+
+    def _bt_spec(bad_day=None, bad_hours=None, bad_switch=False):
+        d = {**_h24_offs(-1, -6), -7: list(_h4to1_real),
+             -8: _h4, -9: _h4, -10: _h4, -11: _h4,
+             -12: list(_h1to4_mis)}
+        d.update({o: _h24 for o in range(-13, -19, -1)})
+        if bad_switch:
+            # 破坏结构：逐小时到 19:00、没有 20:00（4h 网格点）⇒ 不对应任何 gp→gn 网格拼接
+            d[-12] = list(range(0, 20))
+        if bad_day is not None:
+            d[bad_day] = bad_hours
+        return {"BTUSDT": d}
+
+    _c4b_bt = _mk_funding_times(_bt_spec())
+    _c4b_bt_bad = _mk_funding_times(_bt_spec(bad_day=-9, bad_hours=[0, 4]))
+    _c4b_bt_swbad = _mk_funding_times(_bt_spec(bad_switch=True))
+    cases += [
+        ("C4b★ 1h→4h 跨日切换（切点 19:00 不在 4h 网格上）：11-29=0..18+20:00、11-30~12-03 整日 4h、"
+         "12-04=00/04/08+09..23 ⇒ PASS（旧模型切点后按『切点+4h』排 ⇒ 12-01..03 判 6/24 必红）",
+         _c4b_bt["status"] == "PASS" and "临时节奏" in _c4b_bt["detail"],
+         f"{_c4b_bt['status']}｜{_c4b_bt['detail'][:200]}"),
+        ("C4b★ 负例：同一形态里 4h 日只剩 00/04 两点（真缺 4 点）⇒ **仍 FAIL** 且点名",
+         _c4b_bt_bad["status"] == "FAIL" and "BTUSDT" in _c4b_bt_bad["detail"],
+         f"{_c4b_bt_bad['status']}｜{_c4b_bt_bad['detail'][:160]}"),
+        ("C4b★ 负例：切换日不成网格拼接（逐小时到 19:00、没有 20:00）⇒ 整日 4h 的『有证链』断 ⇒ **仍 FAIL**",
+         _c4b_bt_swbad["status"] == "FAIL" and "BTUSDT" in _c4b_bt_swbad["detail"],
+         f"{_c4b_bt_swbad['status']}｜{_c4b_bt_swbad['detail'][:160]}"),
+    ]
+
+    # 负例（DEF-20261208-02 验收 ①）：**孤立** 6 点日（前后都是 24、无任何切换证据）⇒ 仍判 6/24。
+    # 这是"真缺 18 点（当日其余 3h 缺失）"的形态：不许被"4h 网格"当借口放过。
+    _iso = {**_h24_offs(-1, -6), -7: _h4, **{o: _h24 for o in range(-8, -19, -1)}}
+    _c4b_iso6 = _mk_funding_times({"ISOUSDT": _iso})
+    cases.append(("C4b★ 负例：孤立 6 点日（前后都是 24 点、无切换证据）⇒ 仍 FAIL 6/24（真缺 18 点不放过）",
+                  _c4b_iso6["status"] == "FAIL" and "ISOUSDT" in _c4b_iso6["detail"]
+                  and "(6/24)" in _c4b_iso6["detail"],
+                  f"{_c4b_iso6['status']}｜{_c4b_iso6['detail'][:160]}"))
 
     # ---- C10：资金费**标记价可用率**（2026-10-20，生产模式"资金费仍有很大缺漏"的本体判据）----
     # 为什么必须有它：C1/C3/C4b/C7 数的都是"**有没有行**"，而引擎 fail-closed 丢的是
