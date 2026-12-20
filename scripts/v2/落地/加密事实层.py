@@ -6623,6 +6623,24 @@ def main(argv: list) -> int:
     save_progress(prog)
     notify_backup()
 
+    # ---- 2026-12-20（DEF-20261207-03 A1）：单日补数（`--from-raw --date`）写完事实层/差异账本后
+    #   **自动重发一次 day_source 台账** ⇒ 台账 delta/fact_rows 按「事实层日总量 − lake_rows」
+    #   重算、day_source.parquet 同步刷新。否则补数后若后续又改写事实层（如 5m 派生合并），
+    #   台账停在单轮增量 ⇒ `加密重建对拍` 判「台账过期」红（12-05/12-07/12-13 实测事故）。
+    #   重发失败 ⇒ 记 failed（rc=1、不许静默留过期台账）。
+    if act == "from_raw" and not opts.get("dry_run") and int(res.get("units") or 0) > 0:
+        try:
+            _de = emit_day_source()
+            res["day_source_emitted"] = True
+            res["day_source_rows"] = _de.get("rows")
+            log(f"  day_source 台账已自动重发：rows={_de.get('rows')} "
+                f"conflicts={_de.get('conflict_rows')}")
+        except (Exception, SystemExit) as _exc:              # noqa: BLE001
+            if isinstance(res.get("failed"), list):
+                res["failed"].append(
+                    f"自动重发 --emit-day-source 失败：{type(_exc).__name__}: {str(_exc)[:200]}")
+            log(f"  ✗ 自动重发 --emit-day-source 失败：{type(_exc).__name__}: {str(_exc)[:200]}")
+
     fails = res.get("failed") or []
     ok = not fails
     log(f"完成：单元 {res.get('units')}｜行 {res.get('rows'):,}｜跳过 {res.get('skipped')}"

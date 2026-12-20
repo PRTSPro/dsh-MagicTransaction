@@ -41,11 +41,13 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))          # scripts\v2
-from 路径 import ROOT as _ROOT, FACT_ROOT as _FACT_ROOT                  # noqa: E402
+from 路径 import ROOT as _ROOT, FACT_ROOT as _FACT_ROOT, CODE_ROOT as _CODE_ROOT  # noqa: E402
 #   ↑ 盘符唯一来源（门禁「跨盘一致性」D1：除 `路径.py` 外不许出现 `E:/A-data`、`D:/A-data/...` 字面量）
 ROOT = _ROOT
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
-REBUILD = ROOT / "scripts" / "v2" / "落地" / "加密重建.py"
+# 代码根（双根姿势，2026-12-02）：`ADATA_CODE_ROOT` 指到 worktree 时子进程也跑车道那份代码；
+# 缺省 CODE_ROOT == ROOT（行为不变）。
+REBUILD = _CODE_ROOT / "scripts" / "v2" / "落地" / "加密重建.py"
 COMMAND = "加密重建对拍"
 FAST_N_RECENT = 1
 FAST_N_HISTORY = 1
