@@ -464,7 +464,7 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "count": rows.len(),
             "symbols": arr,
         });
-        out_stdout(&format!("{}", emit::ok("crypto overview", &data)));
+        out_stdout(&emit::ok("crypto overview", &data));
         return Ok(());
     }
 
@@ -1134,7 +1134,7 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             return Err(format!("rejected: {stale} 个数据节非 ok（{}）", bad.join("、")).into());
         }
-        out_stdout(&format!("{}", emit::ok("crypto status", &data)));
+        out_stdout(&emit::ok("crypto status", &data));
     } else {
         // 🔴 首行必须写清**这次读数是拿哪个时区算的**（2026-10-28 lead 拍板：时区坑要可见）。
         //    `as_of_query_utc` = 系统 UTC（lag 的基准）；后面那半句 = duckdb **会话墙钟**及其偏移，
@@ -1373,7 +1373,7 @@ fn cmd_funding_validity(args: &[String]) -> Result<(), Box<dyn std::error::Error
         "reason_codes": ["rate_null", "mark_price_null", "mark_price_nonpositive"],
     });
     if as_json {
-        out_stdout(&format!("{}", emit::ok("crypto funding-validity", &data)));
+        out_stdout(&emit::ok("crypto funding-validity", &data));
         return Ok(());
     }
     out("加密资金费行有效性（判定 = sim_core::crypto::funding_row_valid，与引擎同源）");
@@ -1565,7 +1565,7 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "out": written,
     });
     if as_json {
-        out_stdout(&format!("{}", emit::ok("crypto query", &data)));
+        out_stdout(&emit::ok("crypto query", &data));
     } else {
         out(&format!(
             "{symbol} {}{}：{n} 行，{} ~ {}{}",

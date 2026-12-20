@@ -1917,17 +1917,14 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if a.dry_run {
         out("[backup] dry-run：不落盘");
         if a.json {
-            out_stdout(&format!(
-                "{}",
-                emit::ok(
-                    "backup",
-                    &json!({
-                                    "dry_run": true, "tier": a.tier, "files": plan.items.len(),
-                                    "bytes_total": plan.bytes_total(), "bytes_copy": need,
-                                    "skipped_big": plan.skipped_big, "skipped_inflight": plan.skipped_inflight,
-                    "skipped_inflight_n": plan.skipped_inflight_n, "would_prune": pruned,
-                                })
-                )
+            out_stdout(&emit::ok(
+                "backup",
+                &json!({
+                                "dry_run": true, "tier": a.tier, "files": plan.items.len(),
+                                "bytes_total": plan.bytes_total(), "bytes_copy": need,
+                                "skipped_big": plan.skipped_big, "skipped_inflight": plan.skipped_inflight,
+                "skipped_inflight_n": plan.skipped_inflight_n, "would_prune": pruned,
+                            }),
             ));
         }
         return Ok(());
@@ -2267,7 +2264,7 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             o.insert("pruned_before".into(), json!(pruned));
             o.insert("pruned_after".into(), json!(auto_pruned));
         }
-        out_stdout(&format!("{}", emit::ok("backup", &data)));
+        out_stdout(&emit::ok("backup", &data));
     }
     Ok(())
 }
@@ -2279,12 +2276,9 @@ pub fn cmd_list(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let as_json = a.json;
     if !dest.exists() {
         if as_json {
-            out_stdout(&format!(
-                "{}",
-                emit::ok(
-                    "backup",
-                    &json!({"snapshots": [], "dest": dest.to_string_lossy()})
-                )
+            out_stdout(&emit::ok(
+                "backup",
+                &json!({"snapshots": [], "dest": dest.to_string_lossy()}),
             ));
         } else {
             out(&format!("[backup] 目标目录不存在: {}", dest.display()));
@@ -2340,16 +2334,13 @@ pub fn cmd_list(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 })
             })
             .collect();
-        out_stdout(&format!(
-            "{}",
-            emit::ok(
-                "backup",
-                &json!({
-                    "dest": dest.to_string_lossy(), "count": snaps.len(),
-                    "bytes_logical": logical, "bytes_real": real, "free": free,
-                    "snapshots": arr,
-                })
-            )
+        out_stdout(&emit::ok(
+            "backup",
+            &json!({
+                "dest": dest.to_string_lossy(), "count": snaps.len(),
+                "bytes_logical": logical, "bytes_real": real, "free": free,
+                "snapshots": arr,
+            }),
         ));
     }
     Ok(())
@@ -2458,35 +2449,32 @@ pub fn cmd_prune(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     if as_json {
-        out_stdout(&format!(
-            "{}",
-            emit::ok(
-                "backup",
-                &json!({
-                    "dry_run": dry,
-                    "deleted": dels,
-                    "deleted_n": deleted_n,
-                    "actually_deleted_n": run.deleted.len(),
-                    "remaining": run.remaining,
-                    "remaining_n": run.remaining.len(),
-                    "stopped_reason": if run.stopped { "budget" } else { "done" },
-                    "max_seconds": a.max_seconds,
-                    "elapsed_secs": (run.elapsed_secs * 10.0).round() / 10.0,
-                    "stale_incomplete": plan.orphans.iter().map(|o| o.stamp.clone()).collect::<Vec<_>>(),
-                    "stale_incomplete_scanned": plan.orphans_scanned,
-                    "stale_incomplete_days": plan.orphans.iter().map(|o| o.age_days).collect::<Vec<_>>(),
-                    "stale_incomplete_threshold_days": STALE_INCOMPLETE_DAYS,
-                    "stale_aborted": plan.stale_aborted.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
-                    "stale_aborted_days": plan.stale_aborted.iter().map(|(_, a)| *a).collect::<Vec<_>>(),
-                    "stale_aborted_threshold_days": STALE_ABORTED_DAYS,
-                    "stale_deleting": plan.stale_deleting.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
-                    "stale_deleting_days": plan.stale_deleting.iter().map(|(_, a)| *a).collect::<Vec<_>>(),
-                    "kept": kept,
-                    "bytes_logical_freed": freed_logical,
-                    "free_before": free_before, "free_after": free_after,
-                    "note": "缺省 dry-run；--yes 才真删（deleted = 保留策略待删/已删，stale_incomplete = 孤儿不完整档）",
-                })
-            )
+        out_stdout(&emit::ok(
+            "backup",
+            &json!({
+                "dry_run": dry,
+                "deleted": dels,
+                "deleted_n": deleted_n,
+                "actually_deleted_n": run.deleted.len(),
+                "remaining": run.remaining,
+                "remaining_n": run.remaining.len(),
+                "stopped_reason": if run.stopped { "budget" } else { "done" },
+                "max_seconds": a.max_seconds,
+                "elapsed_secs": (run.elapsed_secs * 10.0).round() / 10.0,
+                "stale_incomplete": plan.orphans.iter().map(|o| o.stamp.clone()).collect::<Vec<_>>(),
+                "stale_incomplete_scanned": plan.orphans_scanned,
+                "stale_incomplete_days": plan.orphans.iter().map(|o| o.age_days).collect::<Vec<_>>(),
+                "stale_incomplete_threshold_days": STALE_INCOMPLETE_DAYS,
+                "stale_aborted": plan.stale_aborted.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                "stale_aborted_days": plan.stale_aborted.iter().map(|(_, a)| *a).collect::<Vec<_>>(),
+                "stale_aborted_threshold_days": STALE_ABORTED_DAYS,
+                "stale_deleting": plan.stale_deleting.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                "stale_deleting_days": plan.stale_deleting.iter().map(|(_, a)| *a).collect::<Vec<_>>(),
+                "kept": kept,
+                "bytes_logical_freed": freed_logical,
+                "free_before": free_before, "free_after": free_after,
+                "note": "缺省 dry-run；--yes 才真删（deleted = 保留策略待删/已删，stale_incomplete = 孤儿不完整档）",
+            }),
         ));
     }
     Ok(())
@@ -3043,19 +3031,16 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if as_json {
-        out_stdout(&format!(
-            "{}",
-            emit::ok(
-                "backup",
-                &json!({
-                    "stamp": stamp, "complete": complete, "ok": ok,
-                    "files": files, "bytes": bytes,
-                    "expected_files": exp_files, "expected_bytes": exp_bytes,
-                    "duckdb": db_report, "parquet_sample": pq_report,
-                    "lakes": lake_report, "deep": deep_report, "issues": issues,
-                    "sidecars_cleaned": sidecars_cleaned,
-                })
-            )
+        out_stdout(&emit::ok(
+            "backup",
+            &json!({
+                "stamp": stamp, "complete": complete, "ok": ok,
+                "files": files, "bytes": bytes,
+                "expected_files": exp_files, "expected_bytes": exp_bytes,
+                "duckdb": db_report, "parquet_sample": pq_report,
+                "lakes": lake_report, "deep": deep_report, "issues": issues,
+                "sidecars_cleaned": sidecars_cleaned,
+            }),
         ));
     }
     if !ok {
@@ -3343,19 +3328,16 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if a.dry_run {
         out("[restore] dry-run 结束：未写入任何文件");
         if as_json {
-            out_stdout(&format!(
-                "{}",
-                emit::ok(
-                    "backup",
-                    &json!({
-                        "stamp": a.stamp, "tier": snap.tier, "to": to.display().to_string(),
-                        "in_place": in_place, "dry_run": true,
-                        "files": total_files, "bytes_total": total_bytes,
-                        "to_copy": to_copy.len(), "bytes_to_copy": bytes_to_copy,
-                        "identical": identical, "extra_in_target": extra_count,
-                        "extra_sample": extra_sample, "copied": 0, "bytes_copied": 0,
-                    })
-                )
+            out_stdout(&emit::ok(
+                "backup",
+                &json!({
+                    "stamp": a.stamp, "tier": snap.tier, "to": to.display().to_string(),
+                    "in_place": in_place, "dry_run": true,
+                    "files": total_files, "bytes_total": total_bytes,
+                    "to_copy": to_copy.len(), "bytes_to_copy": bytes_to_copy,
+                    "identical": identical, "extra_in_target": extra_count,
+                    "extra_sample": extra_sample, "copied": 0, "bytes_copied": 0,
+                }),
             ));
         }
         return Ok(());
@@ -3442,9 +3424,10 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         });
         if !ok {
             if as_json {
-                out_stdout(&format!(
-                    "{}",
-                    emit::fail("backup", "rejected", "恢复核验不过：目标与快照清单不一致")
+                out_stdout(&emit::fail(
+                    "backup",
+                    "rejected",
+                    "恢复核验不过：目标与快照清单不一致",
                 ));
             }
             return Err(
@@ -3461,22 +3444,19 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         seconds
     ));
     if as_json {
-        out_stdout(&format!(
-            "{}",
-            emit::ok(
-                "backup",
-                &json!({
-                    "stamp": a.stamp, "tier": snap.tier, "to": to.display().to_string(),
-                    "in_place": in_place, "dry_run": false,
-                    "files": total_files, "bytes_total": total_bytes,
-                    "to_copy": to_copy.len(), "bytes_to_copy": bytes_to_copy,
-                    "identical": identical, "extra_in_target": extra_count,
-                    "extra_sample": extra_sample,
-                    "copied": copied, "bytes_copied": copied_bytes,
-                    "seconds": (seconds * 10.0).round() / 10.0,
-                    "rewritten_catalogs": rewritten, "verify": verify,
-                })
-            )
+        out_stdout(&emit::ok(
+            "backup",
+            &json!({
+                "stamp": a.stamp, "tier": snap.tier, "to": to.display().to_string(),
+                "in_place": in_place, "dry_run": false,
+                "files": total_files, "bytes_total": total_bytes,
+                "to_copy": to_copy.len(), "bytes_to_copy": bytes_to_copy,
+                "identical": identical, "extra_in_target": extra_count,
+                "extra_sample": extra_sample,
+                "copied": copied, "bytes_copied": copied_bytes,
+                "seconds": (seconds * 10.0).round() / 10.0,
+                "rewritten_catalogs": rewritten, "verify": verify,
+            }),
         ));
     }
     Ok(())
@@ -3665,10 +3645,7 @@ pub fn cmd_anchor(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let a = data_anchor()?;
     if as_json {
-        out_stdout(&format!(
-            "{}",
-            json!({"schema": 1, "ok": true, "command": "anchor", "data": a})
-        ));
+        out_stdout(&json!({"schema": 1, "ok": true, "command": "anchor", "data": a}).to_string());
     } else {
         let lakes = a.get("lakes").and_then(|v| v.as_object());
         if let Some(m) = lakes {
@@ -3819,14 +3796,14 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                      —— 要编译就等它跑完或先结束它"
                 );
                 if as_json {
-                    out_stdout(&format!(
-                        "{}",
-                        json!({"schema": 1, "ok": true, "command": "auto",
+                    out_stdout(
+                        &json!({"schema": 1, "ok": true, "command": "auto",
                                "data": {"action": "skip", "reason": "locked",
                                         "holder_pid": holder,
                                         "holder_alive": alive,
                                         "held_min": held_min}})
-                    ));
+                        .to_string(),
+                    );
                 } else {
                     out(&format!("[backup auto] {msg}"));
                 }
@@ -3891,15 +3868,15 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "距上次快照未满最小间隔 → 跳过"
         };
         if as_json {
-            out_stdout(&format!(
-                "{}",
-                json!({"schema": 1, "ok": true, "command": "auto",
+            out_stdout(
+                &json!({"schema": 1, "ok": true, "command": "auto",
                        "data": {"action": "skip", "reason": reason,
                                 "last": last.map(|s| s.stamp.clone()),
                                 "min_interval": eff_min,
                                 "min_interval_arg": min_interval,
                                 "min_interval_floor": floor}})
-            ));
+                .to_string(),
+            );
         } else {
             out(&format!("[backup auto] {msg}"));
         }
@@ -3918,9 +3895,8 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if dry_run {
         let inflight_json: Vec<serde_json::Value> = gate.iter().map(|i| i.to_json()).collect();
         if as_json {
-            out_stdout(&format!(
-                "{}",
-                json!({"schema": 1, "ok": true, "command": "auto",
+            out_stdout(
+                &json!({"schema": 1, "ok": true, "command": "auto",
                        "data": {"action": "snapshot", "dry_run": true,
                                 "last": last.map(|s| s.stamp.clone()),
                                 "blocked_by": blocked_by,
@@ -3929,7 +3905,8 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                                 })),
                                 "inflight": inflight_json,
                                 "gate_detail": gate_detail}})
-            ));
+                .to_string(),
+            );
         } else {
             out("[backup auto] 数据层已变化 → 将打快照（--dry-run，未执行）");
             if let Some((pid, age, alive)) = peek {
@@ -3960,14 +3937,14 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // 这条覆盖 `backup snapshot`（手工/「A-data backup raw」计划任务）那条**不持 auto 锁**的路径。
     if let Some(reason) = gate_blocked {
         if as_json {
-            out_stdout(&format!(
-                "{}",
-                json!({"schema": 1, "ok": true, "command": "auto",
+            out_stdout(
+                &json!({"schema": 1, "ok": true, "command": "auto",
                        "data": {"action": "skip", "reason": reason,
                                 "inflight": gate.iter().map(|i| i.to_json())
                                     .collect::<Vec<_>>(),
                                 "gate_detail": gate_detail}})
-            ));
+                .to_string(),
+            );
         } else {
             out(&format!(
                 "[backup auto] 背压 skip（reason={reason}）：{gate_detail}"
@@ -4376,7 +4353,10 @@ pub fn spawn_auto_backup() {
 }
 
 /// 拉起后台 `backup auto`（hook 用）。Windows：先试 `CREATE_BREAKAWAY_FROM_JOB`，失败回退。
-fn spawn_backup_auto_detached(exe: &std::path::Path, mi: &str) -> std::io::Result<std::process::Child> {
+fn spawn_backup_auto_detached(
+    exe: &std::path::Path,
+    mi: &str,
+) -> std::io::Result<std::process::Child> {
     let mk = |flags: u32| -> std::io::Result<std::process::Child> {
         let mut c = std::process::Command::new(exe);
         c.args(["backup", "auto", "--min-interval", mi])
@@ -4469,13 +4449,13 @@ pub fn cmd_hook(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let text = String::from_utf8_lossy(&st.stdout).trim().to_string();
             let err = String::from_utf8_lossy(&st.stderr).trim().to_string();
             if as_json {
-                out_stdout(&format!(
-                    "{}",
-                    json!({"schema": 1, "ok": ok, "command": "hook",
+                out_stdout(
+                    &json!({"schema": 1, "ok": ok, "command": "hook",
                            "data": {"action": "install", "task": TASK, "every_min": every,
                                     "min_interval": min_interval, "cmd": tr,
                                     "stdout": text, "stderr": err}})
-                ));
+                    .to_string(),
+                );
             } else if ok {
                 out(&format!(
                     "[hook] 已注册计划任务「{TASK}」：每 {every} 分钟跑一次 backup auto（最小间隔 {min_interval} 分钟）"
@@ -4499,11 +4479,11 @@ pub fn cmd_hook(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 String::from_utf8_lossy(&st.stderr).trim().to_string()
             };
             if as_json {
-                out_stdout(&format!(
-                    "{}",
-                    json!({"schema": 1, "ok": ok, "command": "hook",
+                out_stdout(
+                    &json!({"schema": 1, "ok": ok, "command": "hook",
                            "data": {"action": "uninstall", "task": TASK, "detail": text}})
-                ));
+                    .to_string(),
+                );
             } else {
                 out(&format!(
                     "[hook] 注销「{TASK}」: {}",
@@ -4523,12 +4503,12 @@ pub fn cmd_hook(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             };
             let installed = ok;
             if as_json {
-                out_stdout(&format!(
-                    "{}",
-                    json!({"schema": 1, "ok": true, "command": "hook",
+                out_stdout(
+                    &json!({"schema": 1, "ok": true, "command": "hook",
                            "data": {"action": "status", "task": TASK,
                                     "installed": installed, "detail": text.trim()}})
-                ));
+                    .to_string(),
+                );
             } else if ok {
                 out(&format!("[hook] 「{TASK}」已注册："));
                 for line in text.lines() {
@@ -5333,7 +5313,11 @@ mod tests {
         let dead = 0xFFFF_FFFEu32;
         assert!(!lock_is_stale(Some(dead), 60, false));
         assert!(!lock_is_stale(Some(std::process::id()), 3600, true));
-        assert!(lock_is_stale(Some(dead), LOCK_ORPHAN_GRACE_SECS + 60, false));
+        assert!(lock_is_stale(
+            Some(dead),
+            LOCK_ORPHAN_GRACE_SECS + 60,
+            false
+        ));
     }
 
     /// 🔴 **背压判据**（DEF-20261020-01 的核心）：**有写者还活着就绝不起新一轮**。

@@ -415,7 +415,7 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "cadence_hours": cadence_h, "last_run_at": last_run, "lag_hours": lag_h,
             "status": st, "stale": st == "stale",
         });
-        out_stdout(&format!("{}", emit::ok("rep status", &data)));
+        out_stdout(&emit::ok("rep status", &data));
         return Ok(());
     }
 
@@ -873,7 +873,7 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "limit": limit, "count": rows.len(),
             "rows": rows.iter().map(row_json).collect::<Vec<_>>(),
         });
-        out_stdout(&format!("{}", emit::ok("rep query", &data)));
+        out_stdout(&emit::ok("rep query", &data));
         return Ok(());
     }
 
@@ -975,7 +975,7 @@ fn cmd_find(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "total_reports": total,
             "rows": rows.iter().map(row_json).collect::<Vec<_>>(),
         });
-        out_stdout(&format!("{}", emit::ok("rep find", &data)));
+        out_stdout(&emit::ok("rep find", &data));
         return Ok(());
     }
     out(&format!(
@@ -1123,7 +1123,7 @@ fn cmd_summary(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(o) = out_v.as_object_mut() {
             o.insert("file".into(), json!(path));
         }
-        out_stdout(&format!("{}", emit::ok("rep summary", &out_v)));
+        out_stdout(&emit::ok("rep summary", &out_v));
         return Ok(());
     }
 

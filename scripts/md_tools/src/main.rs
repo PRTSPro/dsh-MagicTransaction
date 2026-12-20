@@ -476,7 +476,7 @@ fn import_one_day(
             let data = json!({
                 "mode": "date", "date": date, "skipped": true, "rows": log_rows,
             });
-            out_stdout(&format!("{}", emit::ok("build-biz", &data)));
+            out_stdout(&emit::ok("build-biz", &data));
         }
         return Ok((0, 0));
     }
@@ -617,7 +617,7 @@ fn import_one_day(
             "dropped": dropped,
             "elapsed_ms": t0.elapsed().as_millis() as i64,
         });
-        out_stdout(&format!("{}", emit::ok("build-biz", &data)));
+        out_stdout(&emit::ok("build-biz", &data));
     }
     Ok((n, dropped))
 }
@@ -1104,7 +1104,7 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "coverage": {"fact": raw_n, "biz": n, "delta": raw_n - n},
                 "elapsed_ms": t0.elapsed().as_millis() as i64,
             });
-            out_stdout(&format!("{}", emit::ok("build-biz", &data)));
+            out_stdout(&emit::ok("build-biz", &data));
         }
     } else if !date.is_empty() {
         import_one_day(&conn, &raw, &fac, &date, force, as_json)?;
@@ -1141,7 +1141,7 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "mode": "auto", "fact_days": fact.len(), "logged_days": logged.len(),
                     "pending": 0, "skipped": true,
                 });
-                out_stdout(&format!("{}", emit::ok("build-biz", &data)));
+                out_stdout(&emit::ok("build-biz", &data));
             }
             return Ok(());
         }
@@ -1166,7 +1166,7 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "pending": pending.len(), "rows": done_rows,
                 "dates": pending, "elapsed_ms": t0.elapsed().as_millis() as i64,
             });
-            out_stdout(&format!("{}", emit::ok("build-biz", &data)));
+            out_stdout(&emit::ok("build-biz", &data));
         }
     } else {
         return Err("bad_args: 须指定 --full 或 --date YYYYMMDD 或 --auto".into());
@@ -1299,7 +1299,7 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 "ym": ym, "mode": "residual_cleanup", "removed": removed,
                 "out": target.to_string_lossy(),
             });
-            out_stdout(&format!("{}", emit::ok("archive-month", &data)));
+            out_stdout(&emit::ok("archive-month", &data));
         }
         return Ok(());
     }
@@ -1355,7 +1355,7 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             let data = json!({
                 "ym": ym, "dry_run": true, "files": days.len(), "rows": n_src,
             });
-            out_stdout(&format!("{}", emit::ok("archive-month", &data)));
+            out_stdout(&emit::ok("archive-month", &data));
         }
         return Ok(());
     }
@@ -1418,7 +1418,7 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             "ym": ym, "dry_run": false, "files": days.len(), "rows": n_dst,
             "deleted": removed, "residual": residual.len(), "out": target.to_string_lossy(),
         });
-        out_stdout(&format!("{}", emit::ok("archive-month", &data)));
+        out_stdout(&emit::ok("archive-month", &data));
     }
     Ok(())
 }
@@ -1524,7 +1524,7 @@ fn real_main() -> i32 {
             // 机器可枚举（2026-10-20）：`md_tools help --json` → data.commands。
             // 人读路径**逐字节不变**（仍是 usage_text 全文走 out()）。
             if as_json {
-                out_stdout(&format!("{}", emit::ok("help", &commands_json())));
+                out_stdout(&emit::ok("help", &commands_json()));
             } else {
                 out(&usage_text());
             }
@@ -1533,10 +1533,7 @@ fn real_main() -> i32 {
         _ => {
             out(&format!("bad_args: 未知子命令 {cmd}\n{}", usage_text()));
             if as_json {
-                out_stdout(&format!(
-                    "{}",
-                    emit::fail(&cmd, "bad_args", &format!("未知子命令 {cmd}"))
-                ));
+                out_stdout(&emit::fail(&cmd, "bad_args", &format!("未知子命令 {cmd}")));
             }
             return 2;
         }
@@ -1553,7 +1550,7 @@ fn real_main() -> i32 {
                 .or_else(|| msg.strip_prefix("rejected: "))
                 .or_else(|| msg.strip_prefix("no_data: "))
                 .unwrap_or(&msg);
-            out_stdout(&format!("{}", emit::fail(&cmd, code, clean)));
+            out_stdout(&emit::fail(&cmd, code, clean));
         }
         return exit as i32;
     }

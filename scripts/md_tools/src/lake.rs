@@ -303,17 +303,14 @@ pub fn cmd_lake_maintain(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         }));
     }
     if as_json {
-        out_stdout(&format!(
-            "{}",
-            emit::ok(
-                "lake-maintain",
-                &json!({
-                    "keep_snapshots": keep, "dry_run": dry,
-                    "lakes": rows, "total_deleted_files": tot_files,
-                    "pending_unavailable": &pending_errs,
-                    "compact": compact,
-                })
-            )
+        out_stdout(&emit::ok(
+            "lake-maintain",
+            &json!({
+                "keep_snapshots": keep, "dry_run": dry,
+                "lakes": rows, "total_deleted_files": tot_files,
+                "pending_unavailable": &pending_errs,
+                "compact": compact,
+            }),
         ));
     }
     // fail-closed（MDT-02）：维护动作已照常执行，但「待删数」读不到就不给绿灯 ——

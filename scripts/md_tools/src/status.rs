@@ -1886,7 +1886,7 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "summary": t.to_json(),
             "all_ok": t.all_ok(),
         });
-        out_stdout(&format!("{}", emit::ok("status", &data)));
+        out_stdout(&emit::ok("status", &data));
     }
     if n_stale + n_missing > 0 {
         adata_log::finish(1);

@@ -569,7 +569,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     let data = json!({
                         "freq": freq, "mode": mode, "skipped": true, "date": start_ymd,
                     });
-                    out_stdout(&format!("{}", emit::ok("build-ind", &data)));
+                    out_stdout(&emit::ok("build-ind", &data));
                 }
                 return Ok(());
             }
@@ -594,7 +594,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                         "freq": freq, "mode": mode, "skipped": true,
                         "covered": {"lo": lo, "hi": hi},
                     });
-                    out_stdout(&format!("{}", emit::ok("build-ind", &data)));
+                    out_stdout(&emit::ok("build-ind", &data));
                 }
                 return Ok(());
             }
@@ -619,7 +619,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 "start": start_ymd, "end": fmt_days(end_d), "warmup": warmup,
                 "codes": if codes.is_empty() { json!(null) } else { json!(codes) },
             });
-            out_stdout(&format!("{}", emit::ok("build-ind", &data)));
+            out_stdout(&emit::ok("build-ind", &data));
         }
         return Ok(());
     }
@@ -713,7 +713,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             "table_rows": total, "booked_days": date_rows.len(),
             "elapsed_ms": t0.elapsed().as_millis() as i64,
         });
-        out_stdout(&format!("{}", emit::ok("build-ind", &data)));
+        out_stdout(&emit::ok("build-ind", &data));
     }
     // 数据写方收尾钩子：异步触发 `backup auto`（锚点变了才真打；不阻塞本命令）
     crate::backup::spawn_auto_backup();
@@ -935,7 +935,7 @@ pub fn cmd_query_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             "stocks": n_stocks, "skipped": n_skip, "rows": n_out,
             "elapsed_ms": t0.elapsed().as_millis() as i64,
         });
-        out_stdout(&format!("{}", emit::ok("query-ind", &data)));
+        out_stdout(&emit::ok("query-ind", &data));
     }
     Ok(())
 }
