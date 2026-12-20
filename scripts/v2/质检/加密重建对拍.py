@@ -11,7 +11,9 @@ r"""门禁「加密重建对拍」域的载体（2026-10-28，第 93 个域，le
 
 **两档（判词里明写档位，别把快档当硬证据）**：
   · `--fast`（门禁快档）：**抽样 2 个月**（最近 1 + 历史 1，lead 2026-10-28 拍）；
-  · 缺省/`--full`：**全量**（事实层里有数据的全部月份，实测 757 个单元、分钟级）。
+  · 缺省/`--full`：**全量**（事实层里有数据的全部月份）。⚠️ 2026-12-20（DEF-20261207-03）
+    实测：旧库无分区，`--verify` 的逐月全历史 `SELECT DISTINCT month/freq` 扫描 ~11 分钟/月
+    （88 月 ≈16.7h）；现 `--month` 模式改为只在该月内探两侧（判据不变），全量降至分钟级。
 
 🔴 **2026-11-04（DEF-20261102-03）**：`run_verify()` 原来在 `env["ok"]=false` 时
 **只留 error.message、把 `env["data"]` 整段丢掉** ⇒ 失败月的不一致单元既不计入"合计"、
@@ -39,11 +41,13 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))          # scripts\v2
-from 路径 import ROOT as _ROOT, FACT_ROOT as _FACT_ROOT                  # noqa: E402
+from 路径 import ROOT as _ROOT, FACT_ROOT as _FACT_ROOT, CODE_ROOT as _CODE_ROOT  # noqa: E402
 #   ↑ 盘符唯一来源（门禁「跨盘一致性」D1：除 `路径.py` 外不许出现 `E:/A-data`、`D:/A-data/...` 字面量）
 ROOT = _ROOT
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
-REBUILD = ROOT / "scripts" / "v2" / "落地" / "加密重建.py"
+# 代码根（双根姿势，2026-12-02）：`ADATA_CODE_ROOT` 指到 worktree 时子进程也跑车道那份代码；
+# 缺省 CODE_ROOT == ROOT（行为不变）。
+REBUILD = _CODE_ROOT / "scripts" / "v2" / "落地" / "加密重建.py"
 COMMAND = "加密重建对拍"
 FAST_N_RECENT = 1
 FAST_N_HISTORY = 1
@@ -138,6 +142,7 @@ def run_verify(months: list[str], runner=None) -> tuple[int, list[dict], list[st
                      "raw_fuller_expected_delta": d.get("raw_fuller_expected_delta", 0),
                      "fact_expected_delta": d.get("fact_expected_delta", 0),
                      "unexplained": un,
+                     "stale_ledger": len(d.get("stale_ledger") or []),
                      "units": len(d.get("units") or [])})
         for u in (d.get("units") or []):
             k = int(u.get("n_day_mismatches") or 0)
@@ -156,6 +161,9 @@ def summarize(rows: list[dict], errs: list[str], units: list[dict]) -> dict:
     tot = {
         "units_mismatch": sum(int(x["n_mismatch"]) for x in rows),
         "unexplained": sum(int(x["unexplained"]) for x in rows),
+        # 台账过期（业务层=事实层、台账 delta/fact_rows 落后 ⇒ 修法 --emit-day-source）：
+        # DEF-20261207-03 A3。它在 units_mismatch 里已计 1，这里只单列读数。
+        "stale_ledger": sum(int(x.get("stale_ledger") or 0) for x in rows),
         "expected_delta": sum(int(x["raw_fuller_expected_delta"]) for x in rows),
         "fact_expected_delta": sum(int(x.get("fact_expected_delta") or 0) for x in rows),
         "months_checked": len(rows),
@@ -163,7 +171,7 @@ def summarize(rows: list[dict], errs: list[str], units: list[dict]) -> dict:
         "bad_units_named": len(units),
     }
     tot["ok"] = (tot["unrunnable_months"] == 0 and tot["units_mismatch"] == 0
-                 and tot["unexplained"] == 0)
+                 and tot["unexplained"] == 0 and tot["stale_ledger"] == 0)
     return tot
 
 
@@ -171,7 +179,8 @@ def render_rows(rows: list[dict]) -> list[str]:
     out = []
     for x in rows:
         out.append(f"  {x['month']}  单元 {x['units']:>3d}  不一致 {x['n_mismatch']}  "
-                   f"未解释 {x['unexplained']}  预期正差 {x['raw_fuller_expected_delta']:,}"
+                   f"未解释 {x['unexplained']}  台账过期 {x.get('stale_ledger', 0)}  "
+                   f"预期正差 {x['raw_fuller_expected_delta']:,}"
                    + (f"（其中事实层背书 {x['fact_expected_delta']:,}）"
                       if x.get("fact_expected_delta") else ""))
     return out
@@ -232,6 +241,7 @@ def main(argv: list[str]) -> int:
                                    "months_unrunnable": errs,
                                    "units_mismatch": tot["units_mismatch"],
                                    "unexplained": tot["unexplained"],
+                                   "stale_ledger": tot["stale_ledger"],
                                    "raw_fuller_expected_delta": tot["expected_delta"],
                                    "fact_expected_delta": tot["fact_expected_delta"],
                                    "totals": tot,
@@ -253,6 +263,7 @@ def main(argv: list[str]) -> int:
         for line in render_units(units):
             print(line)
     print(f"  合计：单元不一致 {tot['units_mismatch']} / 未解释日 {tot['unexplained']} / "
+          f"台账过期日 {tot['stale_ledger']} / "
           f"预期正差 {tot['expected_delta']:,} 行（其中事实层背书 {tot['fact_expected_delta']:,}）"
           f" / 跑不动的月 {tot['unrunnable_months']}")
     print("  判读：" + ("PASS" if rc == 0 else "FAIL")

@@ -69,6 +69,9 @@ import 路径 as _路径  # noqa: E402
 from _cli import emit_envelope  # noqa: E402  ← JSON envelope 唯一共享实现（门禁「跨域写登记」D3）
 
 FACT = _路径.FACT_ROOT / "crypto"
+#: 自检会把模块级 `FACT` 重定向到 scratch；自动重发 day_source 只在**真事实层**路径上做
+#: （否则 `--self-test` 会去写生产 `_state\source_conflicts.json` / `day_source.parquet`）。
+_REAL_FACT = FACT
 SRC_DS = "metrics_5m"
 TABLES = ("open_interest", "long_short", "taker_ratio")
 TOOL_VERSION = "加密统计族派生/1.0.0"
@@ -573,10 +576,29 @@ def cmd_apply(args) -> int:
             pm = per_month[mo]
             print(f"  · {mo}: 写 {pm['days']} 天｜" +
                   " ".join(f"{t}={pm[t]:,}" for t in TABLES))
+    # ---- 2026-12-20（DEF-20261207-03 A1）：本命令刚改写事实层 ⇒ **自动重发 day_source 台账**。
+    #   `--emit-day-source` 里 `refresh_conflict_deltas()` 把 raw_only/raw_fuller 的
+    #   delta/fact_rows 按「事实层日总量 − lake_rows」重算；不重发 ⇒ 台账停在单轮增量
+    #   ⇒ `加密重建对拍` 判「台账过期」必红（12-05/12-07/12-13 实测事故）。
+    #   重发失败 ⇒ rc=1（不许静默留下过期台账）。
+    _emit = None
+    if ok and not args.dry_run and FACT == _REAL_FACT:
+        try:
+            _emit = _fact_mod().emit_day_source()
+            print(f"  day_source 台账已自动重发：rows={_emit.get('rows')} "
+                  f"conflicts={_emit.get('conflict_rows')}（合计 {time.time() - t0:.1f}s）",
+                  flush=True)
+        except (Exception, SystemExit) as _exc:           # noqa: BLE001
+            print(f"  ✗ 事实层已写 {ok} 天，但自动重发 --emit-day-source 失败："
+                  f"{type(_exc).__name__}: {str(_exc)[:200]} ⇒ 请手工跑 "
+                  f"`加密事实层.py --emit-day-source`", flush=True)
+            failed += 1
     if args.json:
         emit_envelope("stats-derive apply", failed == 0,
                       {"written": ok, "skipped": skipped, "failed": failed,
                        "months": per_month, "dry_run": bool(args.dry_run),
+                       "day_source_emitted": bool(_emit),
+                       "day_source_rows": (_emit or {}).get("rows"),
                        "secs": round(time.time() - t0, 1)})
     return 0 if failed == 0 else 1
 

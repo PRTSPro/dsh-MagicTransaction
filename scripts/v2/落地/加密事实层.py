@@ -3848,6 +3848,14 @@ def _add_conf(conflicts: dict, seen: set, ds: str, fq: str, day: str, kind: str,
               planned: int | None = None, served: int | None = None,
               minus_symbols: int | None = None, gap_reason: list | None = None,
               lake_frozen_day: bool | None = None) -> None:
+    r"""记一条差异账本条目。
+
+    🔴 `delta` 语义 = **本轮写入行数 − 旧库行数**（`rr − lr`）—— **不是**「当日总量差」：
+    一天可能被多轮写（例：REST 1h 段 + `加密统计族派生.py apply` 的 5m 段）。日总量口径只在
+    `--emit-day-source` 的 `refresh_conflict_deltas()` 里重算为 `fact_rows − lake_rows`
+    并写 `fact_rows` / `delta_basis='fact_all_periods'`；判据见 `加密重建.py::day_verdict`
+    （DEF-20261208-03 / 20261210-03，2026-12-20）。
+    """
     k = (ds, fq, day)
     if k in seen:
         conflicts["items"] = [it for it in conflicts["items"]
@@ -6622,6 +6630,24 @@ def main(argv: list) -> int:
                                         "failed": len(res.get("failed") or [])})
     save_progress(prog)
     notify_backup()
+
+    # ---- 2026-12-20（DEF-20261207-03 A1）：单日补数（`--from-raw --date`）写完事实层/差异账本后
+    #   **自动重发一次 day_source 台账** ⇒ 台账 delta/fact_rows 按「事实层日总量 − lake_rows」
+    #   重算、day_source.parquet 同步刷新。否则补数后若后续又改写事实层（如 5m 派生合并），
+    #   台账停在单轮增量 ⇒ `加密重建对拍` 判「台账过期」红（12-05/12-07/12-13 实测事故）。
+    #   重发失败 ⇒ 记 failed（rc=1、不许静默留过期台账）。
+    if act == "from_raw" and not opts.get("dry_run") and int(res.get("units") or 0) > 0:
+        try:
+            _de = emit_day_source()
+            res["day_source_emitted"] = True
+            res["day_source_rows"] = _de.get("rows")
+            log(f"  day_source 台账已自动重发：rows={_de.get('rows')} "
+                f"conflicts={_de.get('conflict_rows')}")
+        except (Exception, SystemExit) as _exc:              # noqa: BLE001
+            if isinstance(res.get("failed"), list):
+                res["failed"].append(
+                    f"自动重发 --emit-day-source 失败：{type(_exc).__name__}: {str(_exc)[:200]}")
+            log(f"  ✗ 自动重发 --emit-day-source 失败：{type(_exc).__name__}: {str(_exc)[:200]}")
 
     fails = res.get("failed") or []
     ok = not fails

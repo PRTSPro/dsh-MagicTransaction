@@ -1255,21 +1255,33 @@ def _nsym(t: tuple) -> int | None:
 
 def day_verdict(v2_rows: int, v2_nsym: int | None, old_rows: int | None,
                 old_nsym: int | None, fact_rows: int | None, kind: str,
-                jdelta: int) -> tuple[str, int, str]:
+                jdelta: int, *, led_fact_rows: int | None = None,
+                led_lake_rows: int | None = None,
+                led_delta_basis: str = "") -> tuple[str, int, str]:
     r"""**单日判定（纯函数）** —— `--verify` 的全部口径都在这里，`--self-test` 直接喂构造数据。
 
-    返回 `(verdict, dv, detail)`：`verdict ∈ {'raw_ledger','fact_equal','bad'}`；
-    `dv` = 该日"预期正差"行数（bad 时无意义）。
+    返回 `(verdict, dv, detail)`：`verdict ∈ {'raw_ledger','fact_equal','stale_ledger','bad'}`；
+    `dv` = 该日"预期正差"行数（bad / stale_ledger 时无意义）。
 
-    允许的两种"预期正差"（**只有这两种**）：
-      · `raw_ledger`：差异台账把这一天登记成 `raw_only` / `raw_fuller`，且
-        `delta == 0`（台账未给逐日 delta）或 `delta == dv`（逐值相符）；
+    允许的两种"预期正差"（**只有这两种**；`stale_ledger` 是**红**，只是与「真差」分开点名）：
+      · `raw_ledger`：差异台账把这一天登记成 `raw_only` / `raw_fuller`，且下列之一：
+          (a) `delta == 0`（台账未给逐日 delta）或 `delta == dv`（逐值相符）；
+          (b) **日总量口径**（DEF-20261208-03 / 20261210-03，2026-12-20 新增）：
+              业务层该日行数 == 事实层该日行数 == 台账 `fact_rows`
+              （且 `delta_basis == 'fact_all_periods'`），并核 `delta == fact_rows − lake_rows`。
+              为什么要有 (b)：`delta` 落账时是「本轮新增行」，一次落库后又被
+              `加密统计族派生 apply` 追加过 5m 行 ⇒ 台账 `delta` 停在单轮增量，
+              拿它和「当日全量」比**不是数据差**，是语义错位（12-05/12-07/12-13 实测）。
       · `fact_equal`：**业务层该日行数 == 事实层该日行数**（`fact_rows`，读的是事实层 parquet
         逐日 `count(*)`），且 `dv > 0`（业务层比旧库多）。
         ⇒ 2026-11-04 新增（DEF-20261104-02 / 20261102-03）。起因：差异台账由
         `加密事实层.py` 从 **REST 链** raw↔lake 差异生成，而**归档源直写**的数据集
         （`metrics_5m`）在台账里**一条记录都没有**（实测 6,251 条里 metrics 0 条）⇒
         那些日永远判红且**无法修**。改成逐日硬相等是**更硬的证据**，不是豁免。
+      · `stale_ledger`（红，与「真差」分开）：业务层 == 事实层（数据一致），但台账 `delta`
+        对不上且不是日总量口径（仍记单轮增量 / `fact_rows` 过期）⇒ **台账过期**；
+        点名并给修法 `加密事实层.py --emit-day-source`（重发后 delta/fact_rows 重算 ⇒ 转绿）。
+        保留「台账矛盾必红、不许事实层背书绕过」这条判据（DEF-20261207-03 A2/A3）。
     其余一律 `bad`（含 `raw_short` 方向不符、v2 比旧库**少**、事实层比业务层少/多）。
 
     ⚠️ 边界：`fact_equal` **只比行数**；"行数相同、内容被换"由 `加密质检.py::C15b` 负责。
@@ -1291,13 +1303,36 @@ def day_verdict(v2_rows: int, v2_nsym: int | None, old_rows: int | None,
                 f"事实层该日 {('无文件' if fact_rows is None else f'{int(fact_rows):,} 行')}）")
     if kind in ("raw_fuller", "raw_only"):
         if dv > 0 and (jdelta == 0 or dv == jdelta):
-            return "raw_ledger", dv, f"{zz}（台账 {kind} delta={jdelta}）"
-        # 台账**点了名**却与实测对不上 ⇒ 两个来源互相矛盾，必须人工对账；
-        # 不许用事实层背书绕过去（那会把"台账坏了"这件事静默洗掉）。
+            return ("raw_ledger", dv, f"{zz}（台账 {kind} delta={jdelta}）")
+        fact_live = None if fact_rows is None else int(fact_rows)
+        led_total = None if led_fact_rows is None else int(led_fact_rows)
+        led_lake = int(led_lake_rows or 0)
+        live_eq = fact_live is not None and int(v2_rows) == fact_live
+        led_ok = (led_total is not None and str(led_delta_basis) == "fact_all_periods"
+                  and led_total == int(v2_rows)
+                  and int(jdelta) == led_total - led_lake)
+        if dv > 0 and live_eq and led_ok:
+            return ("raw_ledger", dv,
+                    f"{zz}（口径=日总量：台账 {kind} fact_rows={led_total:,} = 业务层 = 事实层；"
+                    f"delta={jdelta:,} = fact_rows − lake_rows({led_lake:,})）")
+        if dv > 0 and live_eq:
+            # 数据一致（业务层 == 事实层日总量），但台账对不上 ⇒ **台账过期**，不是数据差
+            return ("stale_ledger", 0,
+                    f"{zz}（业务层 = 事实层日总量 {fact_live:,} 行，数据一致；"
+                    f"台账过期：kind={kind} delta={jdelta}"
+                    + (f" fact_rows={led_total:,}" if led_total is not None else "")
+                    + ("" if str(led_delta_basis) == "fact_all_periods"
+                       else "（无 fact_all_periods 日总量口径）")
+                    + f" ≠ 实测 {int(v2_rows):,} ⇒ 修法：跑 `加密事实层.py --emit-day-source` "
+                      f"重发台账，不是数据差）")
         return ("bad", 0,
-                f"{zz}（台账 kind={kind} delta={jdelta} 与实测差 {dv:+,} **矛盾** ⇒ "
-                f"必须人工对账，不许用事实层背书绕过；"
-                f"事实层该日 {('无文件' if fact_rows is None else f'{int(fact_rows):,} 行')}）")
+                f"{zz}（【真差】台账 kind={kind} delta={jdelta}"
+                + (f" fact_rows={led_total:,}" if led_total is not None else "")
+                + f" 与实测差 {dv:+,} 矛盾；业务层"
+                + ("= 事实层" if live_eq else
+                   ("≠ 事实层（事实层无该日文件）" if fact_live is None
+                    else f"≠ 事实层 {fact_live:,} 行"))
+                + " ⇒ 必须人工对账，不许用事实层背书绕过）")
     if dv == 0:
         # 逐日行数相同、但 `v2[d] != old[d]` ⇒ 差异在**内容指纹**（判据的第二半）。
         # ⚠️ 2026-11-04 实测坑：把它当成"事实层背书"去比行数会得到 "N == N ⇒ 更全" 的假绿，
@@ -1772,24 +1807,37 @@ def cmd_load(con, args, units: list[Unit]) -> int:
 
 
 # ---------------------------------------------------------------- --verify
-def _load_conflicts(path) -> dict[tuple[str, str, str], tuple[str, int]]:
-    r"""读 `source_conflicts.json` → `{(dataset, freq, day): (kind, delta)}`。
+def _load_conflicts(path) -> dict[tuple[str, str, str], dict]:
+    r"""读 `source_conflicts.json` → `{(dataset, freq, day): {kind, delta, fact_rows, lake_rows,
+    delta_basis}}`。
 
     为什么 verify 需要它：**事实层比旧库多 2,492,141 行**（2026-10-28 事实层定版实测，
     `raw_fuller` 66 个单元）—— 那些单元上 v2 必然大于旧库。
     ⇒ "行数差 = 0"这条判据必须升级成"**差值只能来自 raw_fuller，且逐单元点名**"，
     否则全量会被自己的断言误判成错（Lead 2026-10-28 明确口径）。
+
+    2026-12-20（DEF-20261208-03 / 20261210-03）：`delta` 落账时是「本轮新增行」，
+    `--emit-day-source` 重发后才带 `fact_rows`（事实层日总量）与
+    `delta_basis='fact_all_periods'`（delta = fact_rows − lake_rows）⇒ 把字段整条带上，
+    判据按「日总量口径」比，不再拿不稳定的 delta 当日总量（口径见 `day_verdict`）。
     """
     try:
         conf = json.loads(Path(path).read_text(encoding="utf-8"))
     except Exception:                                            # noqa: BLE001
         return {}
     items = conf.get("items") if isinstance(conf, dict) else conf
-    out = {}
+    out: dict[tuple[str, str, str], dict] = {}
     for it in (items or []):
         try:
             key = (str(it["dataset"]), str(it.get("freq") or ""), str(it["day"])[:10])
-            out[key] = (str(it.get("kind") or ""), int(it.get("delta") or 0))
+            out[key] = {
+                "kind": str(it.get("kind") or ""),
+                "delta": int(it.get("delta") or 0),
+                "fact_rows": (None if it.get("fact_rows") is None
+                              else int(it.get("fact_rows"))),
+                "lake_rows": int(it.get("lake_rows") or 0),
+                "delta_basis": str(it.get("delta_basis") or ""),
+            }
         except Exception:                                        # noqa: BLE001
             continue
     return out
@@ -1808,14 +1856,52 @@ def cmd_verify(con, args) -> int:
     if args.month:
         months = [args.month]
     hrs = ["数据集", "档", "月份", "v2 行", "旧库行", "差", "天数(v2/旧)", "未解释日",
-           "raw_fuller 日"]
+           "台账过期日", "raw_fuller 日"]
 
     # —— 阶段 1：列出要对拍的 (数据集, 档, 月) 单元 —— **两侧并集**
     #    🔴 只取 v2 侧会漏掉"旧库有、v2 还没重建"的单元（典型假绿）；只取旧库侧则会把
     #       "冻结后新增的月"永远算红。两侧并集 = 差异一个都跑不掉。
+    #
+    #    ⚡ 2026-12-20（DEF-20261207-03 B，判据一个字不变）：**`--month` 点名了月份时
+    #    不再做全历史 `SELECT DISTINCT month/freq`** —— 冻结旧库无分区，实测
+    #    `DISTINCT freq FROM old.kline` 209s、`DISTINCT month FROM old.kline` 132s、
+    #    `v2.kline` 27s；逐月对拍每开一个 subprocess 都要重付一遍 ⇒ 单月 ~11 分钟，
+    #    88 个月 ≈16.7h。改成只在这个月里探（`month_pred` 走 zonemap/分区裁剪，秒级），
+    #    口径仍是「该月两侧并集」：有数据（任一侧）才算一个单元。
     units: list[tuple[str, str | None, str]] = []
     for ds in [t for t, s in SPECS.items() if s.in_fact]:
         spec = SPECS[ds]
+        if args.month:
+            m = args.month
+            if month_span_months(args.month_from, args.month_to, [m]) != [m]:
+                continue
+            freqs_m: list[str | None] = [None]
+            if spec.freq_level:
+                got_freqs = set()
+                wm, pm = month_pred(spec, m, None)
+                for alias in (V2_ALIAS, OLD_ALIAS):
+                    try:
+                        got_freqs |= {str(r[0]) for r in con.execute(
+                            f"SELECT DISTINCT freq FROM {alias}.{spec.name} WHERE {wm}",
+                            pm).fetchall()}
+                    except Exception:                          # noqa: BLE001
+                        pass
+                freqs_m = sorted(got_freqs) or [None]
+            for fq in freqs_m:
+                present = False
+                for alias in (V2_ALIAS, OLD_ALIAS):
+                    try:
+                        wm, pm = month_pred(spec, m, fq)
+                        if con.execute(
+                                f"SELECT 1 FROM {alias}.{spec.name} WHERE {wm} LIMIT 1",
+                                pm).fetchone() is not None:
+                            present = True
+                            break
+                    except Exception:                          # noqa: BLE001
+                        pass
+                if present:
+                    units.append((ds, fq, m))
+            continue
         freqs: list[str | None] = [None]
         if spec.freq_level:
             got_freqs: set[str] = set()
@@ -1851,6 +1937,8 @@ def cmd_verify(con, args) -> int:
     details: list[dict] = []
     explained_delta = 0
     unexplained: list[str] = []
+    #: 台账过期（DEF-20261207-03 A3）：业务层=事实层，但台账 delta/fact_rows 落后 ⇒ 红、单独点名
+    stale_ledger: list[str] = []
     #: 事实层背书（2026-11-04，DEF-20261104-02）："业务层该日行数 == 事实层该日行数" 的天数与行数
     fact_delta = 0
     n_fact_days = 0
@@ -1861,14 +1949,16 @@ def cmd_verify(con, args) -> int:
         old = day_counts(con, OLD_ALIAS, spec, m, fq, with_content=not args.no_content)
         nv = sum(int(v[0]) for v in v2.values())
         no = sum(int(v[0]) for v in old.values())
-        daybad, dayexpected, dayfact = [], [], []
+        daybad, daystale, dayexpected, dayfact = [], [], [], []
         for d in sorted(set(v2) | set(old)):
             if d not in v2:
                 daybad.append(f"{d}: 缺 v2（旧库 {int(old[d][0]):,} 行）")
                 continue
             if d in old and v2[d] == old[d]:
                 continue                     # 逐日行数 + 内容指纹**完全一致** ⇒ 无事
-            kind, jdelta = conf.get((ds, fq or "", d), ("", 0))
+            cinfo = conf.get((ds, fq or "", d)) or {"kind": "", "delta": 0}
+            kind = str(cinfo.get("kind") or "")
+            jdelta = int(cinfo.get("delta") or 0)
             fr = None
             if not (kind in ("raw_only", "raw_fuller")
                     and (jdelta == 0 or int(v2[d][0]) == jdelta)):
@@ -1878,7 +1968,10 @@ def cmd_verify(con, args) -> int:
                 int(v2[d][0]), _nsym(v2[d]),
                 None if d not in old else int(old[d][0]),
                 None if d not in old else _nsym(old[d]),
-                fr, kind, jdelta)
+                fr, kind, jdelta,
+                led_fact_rows=cinfo.get("fact_rows"),
+                led_lake_rows=cinfo.get("lake_rows"),
+                led_delta_basis=str(cinfo.get("delta_basis") or ""))
             if verdict == "bad":
                 # 2026-11-06：判红必须**点得出名**，包括"差在哪一段时间"。
                 # 只对 bad 日多跑两次 `GROUP BY hour`（一天一个 parquet/一个日区间），
@@ -1893,6 +1986,9 @@ def cmd_verify(con, args) -> int:
                     except Exception:                          # noqa: BLE001
                         _hint = ""                             # 诊断不许把判据搞崩
                 daybad.append(f"{d}: {detail}" + (f"｜{_hint}" if _hint else ""))
+            elif verdict == "stale_ledger":
+                # 台账过期（修法 = --emit-day-source）：红，但**不算**「未解释数据差」
+                daystale.append(f"{d}: {detail}")
             elif verdict == "fact_equal":
                 dayexpected.append(f"{d}: {detail}")
                 explained_delta += dv
@@ -1902,18 +1998,24 @@ def cmd_verify(con, args) -> int:
             else:                                        # "raw_ledger"
                 dayexpected.append(f"{d}: {detail}")
                 explained_delta += dv
-        if nv != no and not daybad and not dayexpected:
+        if nv != no and not daybad and not daystale and not dayexpected:
             daybad.append(f"合计 {nv:,} vs {no:,}")
-        if daybad:
+        if daybad or daystale:
             bad += 1
             unexplained.extend(f"{ds}/{fq or '-'}/{x}" for x in daybad[:20])
+            stale_ledger.extend(f"{ds}/{fq or '-'}/{x}" for x in daystale[:20])
         rows_out.append((ds, fq or "-", m, nv, no, nv - no,
-                         f"{len(v2)}/{len(old)}", len(daybad), len(dayexpected)))
+                         f"{len(v2)}/{len(old)}", len(daybad), len(daystale),
+                         len(dayexpected)))
         details.append({"dataset": ds, "freq": fq, "month": m, "v2_rows": nv,
                         "old_rows": no, "row_diff": nv - no,
                         "days_v2": len(v2), "days_old": len(old),
-                        "day_mismatches": daybad[:50],
-                        "n_day_mismatches": len(daybad),
+                        "day_mismatches": (daybad + daystale)[:50],
+                        "n_day_mismatches": len(daybad) + len(daystale),
+                        "day_true_mismatches": daybad[:50],
+                        "n_day_true_mismatches": len(daybad),
+                        "day_stale_ledger": daystale[:50],
+                        "n_day_stale_ledger": len(daystale),
                         "day_expected_raw_fuller": dayexpected[:50],
                         "n_day_expected": len(dayexpected),
                         "day_expected_fact": dayfact[:50],
@@ -1925,11 +2027,11 @@ def cmd_verify(con, args) -> int:
 
     widths = [max(w(r[i]) for r in ([tuple(hrs)] + rows_out)) for i in range(len(hrs))] \
         if rows_out else [w(h) for h in hrs]
-    hr("  " + "  ".join(pad(h, widths[i], i in (3, 4, 5, 6, 7)) for i, h in enumerate(hrs)))
+    hr("  " + "  ".join(pad(h, widths[i], i in (3, 4, 5, 6, 7, 8)) for i, h in enumerate(hrs)))
     hr("  " + "  ".join("-" * x for x in widths))
     for r in rows_out:
-        mark = "✓" if r[7] == 0 else "✗"
-        hr("  " + "  ".join(pad(r[i], widths[i], i in (3, 4, 5, 6, 7, 8))
+        mark = "✓" if r[7] == 0 and r[8] == 0 else "✗"
+        hr("  " + "  ".join(pad(r[i], widths[i], i in (3, 4, 5, 6, 7, 8, 9))
                             for i in range(len(r))) + f"  {mark}")
     if not rows_out:
         hr("  （无可对拍单元：v2 与旧库都没有数据）")
@@ -1961,13 +2063,20 @@ def cmd_verify(con, args) -> int:
                f"（不是台账说的，是拿事实层 parquet 逐日 count(*) 比出来的）")
     hr(f"  结论：{'✓ 全部一致（含预期正差）' if bad == 0 else f'✗ {bad} 个单元不一致'}"
        f"（判据 = 逐日行数 + 内容指纹；行数不等只允许 raw_fuller/raw_only 登记，"
-       f"或业务层该日 == 事实层该日且比旧库多）")
+       f"或业务层该日 == 事实层该日且比旧库多；"
+       f"raw_* 台账按**日总量**核 fact_rows/事实层，delta 只核语义）")
     if bad:
-        _shown = unexplained[:8]
-        hr(f"  未解释差异样例（{len(_shown)}/{len(unexplained)} 条）：{_shown}")
-        if len(unexplained) > len(_shown):
-            hr(f"  ⚠️ **完整清单**：共 {len(unexplained):,} 条，此处只列前 {len(_shown)} 条 —— "
-               f"取全量跑 `加密重建.py --verify --json`（JSON 的 `unexplained` **不截断**）")
+        if unexplained:
+            _shown = unexplained[:8]
+            hr(f"  未解释差异样例（{len(_shown)}/{len(unexplained)} 条）：{_shown}")
+            if len(unexplained) > len(_shown):
+                hr(f"  ⚠️ **完整清单**：共 {len(unexplained):,} 条，此处只列前 {len(_shown)} 条 —— "
+                   f"取全量跑 `加密重建.py --verify --json`（JSON 的 `unexplained` **不截断**）")
+        if stale_ledger:
+            _ss = stale_ledger[:5]
+            hr(f"  ⚠️ 台账过期（业务层=事实层，台账落后；修法 = 跑 "
+               f"`加密事实层.py --emit-day-source` 重发，不是数据差）：{len(stale_ledger)} 条，"
+               f"例：{_ss}")
         # 口径说明（lead 2026-10-29 要求写进判词）：本判据的"单元"是 **月×档**聚合；
         # 而事实层重做清单的"单元"是 **天×档**。两者不是同一层计数，看到 9 与 39 不要以为谁错了。
         hr(f"  ℹ 口径：本判据的『单元』= **月×档**（一侧一行，行数是该月逐日之和）；"
@@ -1982,6 +2091,10 @@ def cmd_verify(con, args) -> int:
               # 2026-11-04（DEF-20261104-02）：把"事实层背书"单列 —— 台账说不清的那部分
               # 有独立证据，读的人不必去猜"预期正差里有几行是靠 JSON 台账认的"。
               "fact_expected_delta": fact_delta, "n_fact_expected_days": n_fact_days,
+              # 2026-12-20（DEF-20261207-03 A3）：台账过期与真差分开列
+              "stale_ledger": stale_ledger,
+              "n_stale_ledger": len(stale_ledger),
+              "stale_ledger_fix": "加密事实层.py --emit-day-source",
               # 🔴 2026-10-29（lead）：**机器接口不截断**（能拿全就拿全），
               #    人读输出才截断 —— 但**必须说清"共 N 条、完整清单怎么拿"**，
               #    否则只是把 8 条截断换成 200 条截断，病灶没除。
@@ -1990,7 +2103,9 @@ def cmd_verify(con, args) -> int:
               "baseline_lake": str(baseline_dir(args)),
               "lake_dir": str(args.lake_dir)},
              code="verify_mismatch" if bad else "",
-             message=f"{bad} 个单元逐日行数/内容指纹对不上（见 units 明细）" if bad else "")
+             message=(f"{bad} 个单元逐日行数/内容指纹对不上（见 units 明细）"
+                      + (f"；其中台账过期 {len(stale_ledger)} 条" if stale_ledger else ""))
+             if bad else "")
     return 0 if bad == 0 else 1
 
 
@@ -5782,8 +5897,22 @@ def cmd_self_test(args) -> int:
             "⑮f 业务层比旧库少（-100）⇒ 必红（预期正差只允许「更全」这一个方向）")
         chk(_vd(1000, 5, None, None, 1000, "raw_only", 1000)[0] == "raw_ledger",
             "⑮g 台账 raw_only 且 delta 逐值相符 ⇒ 走老路（台账口径保留）")
-        chk(_vd(1000, 5, None, None, 1000, "raw_only", 900)[0] == "bad",
-            "⑮h 台账 delta 与实测不符 ⇒ 必红（台账不是免死金牌）")
+        chk(_vd(1000, 5, None, None, 1000, "raw_only", 900)[0] == "stale_ledger",
+            "⑮h 台账 delta 与实测不符（业务层=事实层）⇒ 判【台账过期】必红（不是数据差，更不是免死金牌）")
+        chk(_vd(1000, 5, None, None, 1000, "raw_only", 900,
+                led_fact_rows=900, led_lake_rows=0,
+                led_delta_basis="fact_all_periods")[0] == "stale_ledger",
+            "⑮h1 台账 fact_rows 停在 900（旧日总量）而实测/事实层 1,000 ⇒ 仍判【台账过期】必红")
+        _h2 = _vd(1000, 5, 5, 1, 1000, "raw_only", 1000,
+                  led_fact_rows=1000, led_lake_rows=0, led_delta_basis="fact_all_periods")
+        chk(_h2[0] == "raw_ledger" and "日总量" in _h2[2],
+            "⑮h2 日总量口径：业务层=事实层=台账 fact_rows 且 delta=fact_rows−lake_rows ⇒ 认预期正差")
+        chk(_vd(1001, 5, None, None, 1000, "raw_only", 1000,
+                led_fact_rows=1000, led_lake_rows=0,
+                led_delta_basis="fact_all_periods")[0] == "bad",
+            "⑮h3 业务层比事实层多 1 行（重复行/真差）⇒ 必红（日总量口径不放行真差）")
+        chk(_vd(1000, 5, None, None, 999, "raw_only", 900)[0] == "bad",
+            "⑮h4 台账对不上且业务层≠事实层 ⇒ 判【真差】必红（与台账过期分开）")
         chk(_vd(1000, 5, 900, 4, 1000, "raw_short", 0)[0] == "bad",
             "⑮i kind=raw_short 但业务层比旧库多 ⇒ 必红（方向矛盾必须红，不许被事实层背书救）")
         # ⑮j 🔴 2026-11-04 实测抓到的**我自己引入的假红**：重构时漏了"逐日完全一致就跳过"，
