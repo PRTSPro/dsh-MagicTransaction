@@ -292,7 +292,43 @@
         "fail"
       ],
       "stdoutTailKiB": 512,
-      "doc": "🔴 新建：Windows 上原本不存在；老板 2026-11-02/11-03 定「加密统一每日一整日」、小时更新作废"
+      "doc": "🔴 新建：Windows 上原本不存在；老板 2026-11-02/11-03 定「加密统一每日一整日」、小时更新作废｜2026-12-20（DEF-20261203-06 老板拍板③）：本任务只跑取数/元数据 b0/b0b/b0c/b0d；事实链 7 步拆到独立任务 crypto-fact（10:40，--phase cryptofact）。"
+    },
+    {
+      "id": "crypto-fact",
+      "title": "加密事实链（每天 10:40：b1~b4 + b7~b9）",
+      "createdAt": "2026-12-20T12:20:00+08:00",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "40 10 * * *"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\日更机械.py",
+          "--phase",
+          "cryptofact"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 10800,
+      "retries": 1,
+      "retryDelaySec": 60,
+      "catchUp": "once",
+      "maxCatchUpMinutes": 240,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "🔴 2026-12-20（DEF-20261203-06，老板拍板③「拆任务」）：把 b1 事实层 / b2 期望清单 / b3 day_source / b4 入库 / b7 自愈 / b8 质检 / b9 维护 从 08:30 的 crypto-batch 拆出来，独立相位 cryptofact、独立任务、独立预算（timeoutSec 10800；步超时之和 6600 + 等待 2400 = 9000 ≤ 10800）。依据：b0 单步 p95 6061.9s（--budget 7320）已吃掉 08:30→10:1x 的整段，b1 1800s 长期贴线（12-05 1741.4s=96.7%；12-07/12-08 连续 rc=124）⇒ b2/b3/b4/b7 全 skipped。10:40 在 crypto-batch 之后；crypto-retry-1115/1515 的「闸开=整条日链」= cryptobatch+cryptofact 切片（逐字不变）。 ｜ 另设 retries=1（失败 60s 后自动重试一次）⇒ acceptance②「b1 超时后仍能自动续做该日链」的落点。"
     },
     {
       "id": "crypto-archive-1400",

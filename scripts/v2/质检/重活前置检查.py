@@ -28,7 +28,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(r"E:\A-data")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # scripts\v2
+from 路径 import ROOT                                              # noqa: E402（路径单一来源，D1）
+
 STATE = ROOT / "_state"
 PY = ROOT / ".venv" / "Scripts" / "python.exe"
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")

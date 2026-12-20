@@ -117,6 +117,7 @@ PHASE_LOCK = {
     # 🔴 2026-10-31（老板令：废每小时日更，改「每天一次整日批处理」）：`cryptobatch` 同样写
     #    `ducklake_crypto`（b0 落原始层 / b4 入库 / b5 归档 / b9 维护）⇒ 与 `crypto` 同键互斥。
     "cryptobatch": "crypto",
+    "cryptofact": "crypto",                 # 2026-12-20：事实链从 cryptobatch 拆出，同写 ducklake_crypto（同键互斥）
     "rawbackfill": "global",                 # 见下方 🔴 注释（原写 "raw" 是错的）
 }
 
@@ -387,8 +388,8 @@ def lockfile_holders(exclude_key: str) -> list:
 # 判据：`scripts\v2\质检\日更自动化体检.py`（核任务在挂 + 载体覆盖配方步骤 + 关键参数）；
 #       `%PY% scripts\v2\日更机械.py --plan` 打印本表实况（读 schtasks + schedule.json）。
 # ══════════════════════════════════════════════════════════════════════════════
-PHASES = ("main", "ingest", "derive", "crypto", "cryptonight", "cryptobatch", "cryptoarchive",
-          "futures", "research", "rawbackfill", "pools")
+PHASES = ("main", "ingest", "derive", "crypto", "cryptonight", "cryptobatch", "cryptofact",
+          "cryptoarchive", "futures", "research", "rawbackfill", "pools")
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 相位 → 载体（2026-11-18 加，**DEF-20261110-89**）
@@ -414,7 +415,9 @@ PHASE_CARRIERS: dict[str, tuple[str, str]] = {
     "ingest":      ("cron", "17:00 工作日（daily-ingest）"),
     "derive":      ("cron", "01:30 + 18:30（derive-0130 / derive-1830）"),
     "crypto":      ("cron", "11:15 / 15:15 带闸重试（crypto-retry-1115 / -1515）"),
-    "cryptobatch": ("cron", "08:30 每天一次（crypto-batch，加密主载体）"),
+    "cryptobatch": ("cron", "08:30 每天一次（crypto-batch，加密主载体：只取数 b0/b0b/b0c/b0d）"),
+    "cryptofact": ("cron", "10:40 每天一次（crypto-fact）：b1/b2/b3/b4/b7/b8/b9 事实链"
+                           "（2026-12-20 从 cryptobatch 拆出，DEF-20261203-06 老板拍板③）"),
     "cryptoarchive": ("cron", "14:00 每天一次（crypto-archive-1400）：b5/b5b/b6 归档补跑"
                               "（2026-11-19 从 cryptobatch 拆出，老板拍板 A）"),
     "cryptonight": ("manual", "**无 cron = 设计**（DEF-20261110-89）：手动补跑/夜间兜底；"
@@ -3051,10 +3054,12 @@ GATE_LOCK_WAIT_S = 4800      # = `门禁.py::LOCK_WAIT_MAX_S`（60+120+240+480+9
 #   判据 = `--self-test` ㉘a~㉘d（收窄算术 / 尾段不碰 / 零余量 / 仿真记账）。
 CRYPTO_TAIL_RESERVE_S = 600.0
 TAIL_RESERVE: dict[str, tuple[tuple[str, ...], float]] = {
-    "cryptobatch": (("b7", "b8", "b9"), CRYPTO_TAIL_RESERVE_S),
+    # 🔴 2026-12-20（DEF-20261203-06 拆任务）：b7/b8/b9 的尾段随事实链搬到 cryptofact
+    "cryptofact": (("b7", "b8", "b9"), CRYPTO_TAIL_RESERVE_S),
 }
 PHASE_TASK_ID: dict[str, str] = {
     "cryptobatch": "crypto-batch",
+    "cryptofact": "crypto-fact",
     "cryptoarchive": "crypto-archive-1400",
 }
 
@@ -3834,6 +3839,14 @@ def _crypto_steps_all() -> list:
 #:   （判据 = 自检 ⑬y-3：`cryptoarchive` 三步的 argv 必须与整表**逐字相同**）。
 CRYPTO_ARCHIVE_IDS = ("b5", "b5b", "b6")
 
+#: 🔴 2026-12-20（DEF-20261203-06，老板拍板③「拆任务」不是加预算）：**事实链** 7 步
+#: 从 `cryptobatch`（08:30）拆到独立相位 `cryptofact`（独立任务 `crypto-fact`，10:40 起）。
+#: 依据（实测 c8 轮）：b0 单步 p95 6,061.9s（--budget 7,320）吃满 08:30→10:1x；b1（事实层）
+#: 的 1,800s 预算长期贴线（12-05 1,741.4s=96.7%；12-07/12-08 连续 rc=124）⇒ b2/b3/b4/b7 全 skipped、
+#: 当日加密业务层零推进。整轮 timeoutSec=9,000 里 b0 就占 5,914~6,062s ⇒ 拆任务把「取数」与
+#: 「事实/入库」各自变成独立时间窗，各有独立预算与（catchUp=once）补跑机会。
+CRYPTO_FACT_IDS = ("b1", "b2", "b3", "b4", "b7", "b8", "b9")
+
 
 def _crypto_archive_steps() -> list:
     """`cryptoarchive` 相位（14:00 独立任务）的三步：b5 / b5b / b6，顺序与整表一致。
@@ -3849,12 +3862,28 @@ def _crypto_archive_steps() -> list:
 
 
 def _crypto_batch_steps() -> list:
-    """`cryptobatch` 相位（08:30 主入口 / `crypto` 闸开后的强制入口）= 整表 **减** 归档补跑三步。
+    """`cryptobatch` 相位（08:30 主入口）= 整表 **减** 归档补跑三步 **减** 事实链 7 步。
 
-    ⚠️ 只切片、不另写：argv/超时全部来自 `_crypto_steps_all()`
-    （自检 ⑬b/⑬i 钉住"两份入口同一份"，⑬y-2 钉住"cryptobatch 不再含 b5/b5b/b6"）。
+    ⚠️ 只切片、不另写：argv/超时全部来自 `_crypto_steps_all()`。
+    2026-12-20（DEF-20261203-06，老板拍板③「拆任务」）：只保留**取数/元数据**四步
+    （b0 / b0b / b0c / b0d）；事实层→期望清单→day_source→入库→自愈→质检→维护
+    （`CRYPTO_FACT_IDS`）搬到独立相位 `cryptofact`（10:40 任务 `crypto-fact`）。
     """
-    return [s for s in _crypto_steps_all() if s[0] not in CRYPTO_ARCHIVE_IDS]
+    moved = set(CRYPTO_ARCHIVE_IDS) | set(CRYPTO_FACT_IDS)
+    return [s for s in _crypto_steps_all() if s[0] not in moved]
+
+
+def _crypto_fact_steps() -> list:
+    """`cryptofact` 相位（10:40 独立任务 `crypto-fact`）：事实链 7 步 = b1/b2/b3/b4/b7/b8/b9。
+
+    只切片、不另写：argv/超时全部来自 `_crypto_steps_all()`；deps 夹到子集内
+    （b1 依赖 b0 = **跨相位事实**，由 cron 时点保证：10:40 在 08:30 之后；不许写 `["b0"]`
+    否则在本相位里 `unmet_deps` 永远"满足"、只会误导读者 —— 同 `_crypto_archive_steps` 的口径）。
+    """
+    keep = [s for s in _crypto_steps_all() if s[0] in CRYPTO_FACT_IDS]
+    return [(sid, name, argv,
+             [d for d in deps if d.lstrip("~") in CRYPTO_FACT_IDS], crit, tmo)
+            for sid, name, argv, deps, crit, tmo in keep]
 
 
 #: b5 **补跑通道**要跑的步（2026-11-05，DEF-20261105-01；2026-11-16 扩到 b5b/b6）。
@@ -3881,7 +3910,8 @@ def _crypto_batch_steps_subset(ids: tuple) -> list:
     ⚠️ 不许"另写一份 b5 步骤"：那必然与整表的 argv 漂移（预算/额度改一处漏一处）。
     判据 = `--self-test` ⑬n-2（子集里 b5 的 argv 必须与整表里**逐字相同**）。
     """
-    _all = {s[0]: s for s in (_crypto_batch_steps() + _crypto_archive_steps())}
+    _all = {s[0]: s for s in (_crypto_batch_steps() + _crypto_archive_steps()
+                               + _crypto_fact_steps())}
     # ⚠️ 按 `ids` 的顺序取（不是按步表顺序）：通道的步序 = 调用方声明的步序。
     #    若按步表顺序，b5/b5b/b6 搬去 cryptoarchive 后通道会变成 b8→b5→b5b→b6（顺序静默漂移，⑬n-2 当场红）。
     keep = [_all[i] for i in ids if i in _all]
@@ -3979,7 +4009,16 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
             print(f"  ↳ b5 独立补跑通道：本次只跑 {'/'.join(s[0] for s in _sub)}"
                   f"（该日 kline 已齐 ⇒ 不重跑 b0 取数 / b1 事实层 / b4 入库）", flush=True)
             return _sub
-        return _crypto_batch_steps()
+        # 🔴 2026-12-20（拆任务后）：闸开=整条日链 = 取数（cryptobatch 切片）+ 事实链（cryptofact 切片）
+        #    —— 与拆前逐字同一份（19 步表只切片，未增删）；否则 11:15/15:15 的带闸重试只补 b0 不补事实。
+        return _crypto_batch_steps() + _crypto_fact_steps()
+    if phase == "cryptofact":
+        # 🔴 2026-12-20（DEF-20261203-06，老板拍板③）：事实链独立相位 / 独立任务 `crypto-fact`（10:40）。
+        #   10:40 在 08:30 crypto-batch（b0 取数 p95 ~101 分钟，最迟 ~10:2x 完成）之后。
+        _fact = _crypto_fact_steps()
+        print(f"  ↳ cryptofact 相位：只跑 {'/'.join(s[0] for s in _fact)}"
+              f"（b1 超时 1800s 曾连续撞满 ⇒ 从 cryptobatch 拆出，独立预算窗口）", flush=True)
+        return _fact
     if phase == "cryptoarchive":
         # 🔴 2026-11-19（老板拍板 A）：b5/b5b/b6 单独相位、14:00 独立任务（`crypto-archive-1400`）。
         #    只在 08:30 主链装不下时才拆（整轮 p95 99.3%）—— 拆的是**时间窗**，不是覆盖率：
@@ -6345,7 +6384,7 @@ def _selftest() -> int:
     # ── ⑯ b1 顺带补 metrics 待补日（DEF-20261120-09）──
     #    负例化身：把 `--pending-catchup` 从 b1 argv 拿掉 ⇒ ⑯ 必红（待补台账再没人探）；
     #              把 b1 改成 critical=False ⇒ 也红（b1 是真入库步，不许顺手降级）。
-    _b1s = ({s[0]: s for s in build_steps("cryptobatch", "20260101", "2026-01-01")}.get("b1") or (None, None, [], None, None, None))
+    _b1s = ({s[0]: s for s in build_steps("cryptofact", "20260101", "2026-01-01")}.get("b1") or (None, None, [], None, None, None))
     _b1argv = list(_b1s[2] or [])
     chk("⑯ b1 顺带探 metrics 待补（`--pending-catchup --pending-max 1 --pending-budget <N>`），"
         "且 b1 仍是 critical、超时未改（待补失败不许把 b1 打成红）",
@@ -6377,9 +6416,9 @@ def _selftest() -> int:
     #    旧形态是 c1+c1b 同 phase；现在拆成 crypto（只取数）与 cryptonight（入库+归档+质检）。
     #    这两条判据存在的意义：**谁把写库的东西加回每小时机械，谁就必须看见它变红**。
     _cst = {s[0]: s for s in build_steps("crypto", "20260101", "2026-01-01", gate=False)}
-    _bst_ids = [s[0] for s in _crypto_batch_steps()]
-    chk("⑬b crypto phase = **加密批处理入口（带闸）**：闸开时与 cryptobatch **同一份步骤**"
-        "（b0..b9），闸关时 0 步 —— 不许再回到「每小时取 2 档」的滚动形态",
+    _bst_ids = [s[0] for s in (_crypto_batch_steps() + _crypto_fact_steps())]
+    chk("⑬b crypto phase = **加密批处理入口（带闸）**：闸开时与「cryptobatch+cryptofact」**同一份步骤**"
+        "（2026-12-20 拆任务后 = 取数切片 + 事实链切片），闸关时 0 步 —— 不许再回到「每小时取 2 档」的滚动形态",
         [s[0] for s in _cst.values()] == _bst_ids
         and any("--raw-only" in x[2] for x in _cst.values())
         and "--load-day" in " ".join(a for x in _cst.values() for a in x[2]),
@@ -6438,7 +6477,8 @@ def _selftest() -> int:
                 _m1 == "b5" and _t1.get("b5_attempts") == 1 and _t1.get("attempts") == 0,
                 (_m1, _w1, _t1))
             _sub = _crypto_batch_steps_subset(CRYPTO_B5_CHANNEL)
-            _full = {s[0]: s for s in (_crypto_batch_steps() + _crypto_archive_steps())}
+            _full = {s[0]: s for s in (_crypto_batch_steps() + _crypto_archive_steps()
+                                       + _crypto_fact_steps())}
             chk("⑬n-2 b5 通道 = 只跑 b5/b5b/b6/b8，且各步 argv 与整表（11 步，b5/b5b/b6 现属"
                 " cryptoarchive 切片）里**逐字相同**"
                 "（不另写一份 ⇒ 预算/额度不会漂）；b6 **必须**在通道里（否则它每天只有 08:30 "
@@ -6539,16 +6579,19 @@ def _selftest() -> int:
     #   直接 `B1 质量标记缺失（day_source 对不上）`（2026-10-31 实测）；漏了 b2，新日根本不进台账。
     #   负例：删掉 b2/b3 任一 ⇒ 下面 all(...) 立刻 False ⇒ 红。
     _bst = {s[0]: s for s in build_steps("cryptobatch", "20260101", "2026-01-01")}
+    _fst = {s[0]: s for s in build_steps("cryptofact", "20260101", "2026-01-01")}
     _b0_days = [a for a in _bst.get("b0", ("", "", []))[2]
                 if re.fullmatch(r"\d{4}-\d{2}-\d{2}", a)]
-    chk("⑬i cryptobatch 关键步齐备（b0 取数 / b1 事实层 / b2 期望清单 / b3 day_source / "
-        "b4 入库 / b8 质检 / b9 维护），且 b0 的日 = UTC 昨天（已收线）",
-        all(k in _bst for k in ("b0", "b1", "b2", "b3", "b4", "b8", "b9"))
-        and any("--emit-day-source" in a for a in _bst["b3"][2])
-        and any("--refresh-inventory" in a for a in _bst["b2"][2])
+    chk("⑬i 加密关键步齐备（cryptobatch=取数 b0/b0b/b0c/b0d；cryptofact=事实链 b1 事实层 / b2 期望清单 / "
+        "b3 day_source / b4 入库 / b7 自愈 / b8 质检 / b9 维护），且 b0 的日 = UTC 昨天（已收线）",
+        all(k in _bst for k in ("b0", "b0b", "b0c", "b0d"))
+        and all(k in _fst for k in ("b1", "b2", "b3", "b4", "b7", "b8", "b9"))
+        and any("--emit-day-source" in a for a in _fst["b3"][2])
+        and any("--refresh-inventory" in a for a in _fst["b2"][2])
         and _b0_days and set(_b0_days) == {crypto_batch_day()}
         and "--raw-only" in _bst["b0"][2],
-        f"实得步={sorted(_bst)} b0 日={_b0_days} 期望={[crypto_batch_day()]}")
+        f"实得 cryptobatch={sorted(_bst)} cryptofact={sorted(_fst)} b0 日={_b0_days} "
+        f"期望={[crypto_batch_day()]}")
     # ⑬i' **b0b = symbol_meta 注册表刷新步**（2026-11-18，DEF-20261117-01 + DEF-20261118-03）：
     #   为什么必须有这条：b0 恒 `--raw-only`（= 原始层不碰 duckdb 的契约）⇒ 注册表只有 b0b 会写。
     #   若有人把 b0b 删掉、或图省事把它并回 b0（去掉 b0 的 `--raw-only`），表 `updated_at` 与
@@ -6646,16 +6689,30 @@ def _selftest() -> int:
     _arc = build_steps("cryptoarchive", "20260101", "2026-01-01")
     _arc_ids = [s[0] for s in _arc]
     _cbt_ids = [s[0] for s in build_steps("cryptobatch", "20260101", "2026-01-01")]
+    _cft_ids = [s[0] for s in build_steps("cryptofact", "20260101", "2026-01-01")]
     _pcar_arc = PHASE_CARRIERS.get("cryptoarchive") or ("", "")
     chk("⑬y-1 `cryptoarchive` = **cron 载体**（声明 + tasks.json 实况 + PHASE_TASK_ID 三处对上）",
         _pcar_arc[0] == "cron" and bool(phase_carrier_tasks("cryptoarchive"))
         and PHASE_TASK_ID.get("cryptoarchive", "") == "crypto-archive-1400",
         f"kind={_pcar_arc[0]!r} tasks={phase_carrier_tasks('cryptoarchive')} "
         f"task_id={PHASE_TASK_ID.get('cryptoarchive')!r}")
-    chk("⑬y-2 `cryptobatch` **不再含** b5/b5b/b6（只减不加：拆走的三个不许留在 08:30 主链）",
-        not ({"b5", "b5b", "b6"} & set(_cbt_ids)),
+    chk("⑬y-2 `cryptobatch` 只取数（b0/b0b/b0c/b0d）—— 不再含 b5/b5b/b6（归档）也不再含 "
+        "b1..b4/b7..b9（事实链，2026-12-20 拆去 cryptofact）",
+        not ((set(CRYPTO_ARCHIVE_IDS) | set(CRYPTO_FACT_IDS)) & set(_cbt_ids))
+        and set(_cbt_ids) == {"b0", "b0b", "b0c", "b0d"},
         f"cryptobatch={_cbt_ids}")
+    _pcar_fact = PHASE_CARRIERS.get("cryptofact") or ("", "")
+    chk("⑬y-3a `cryptofact` = **cron 载体**（声明 + tasks.json 实况 + PHASE_TASK_ID 三处对上）",
+        _pcar_fact[0] == "cron" and bool(phase_carrier_tasks("cryptofact"))
+        and PHASE_TASK_ID.get("cryptofact", "") == "crypto-fact",
+        f"kind={_pcar_fact[0]!r} tasks={phase_carrier_tasks('cryptofact')} "
+        f"task_id={PHASE_TASK_ID.get('cryptofact')!r}")
     _all_ref = {s[0]: s for s in _crypto_steps_all()}
+    chk("⑬y-2b `cryptofact` = CRYPTO_FACT_IDS 且顺序/argv 与整表逐字相同（只切片不另写）",
+        _cft_ids == list(CRYPTO_FACT_IDS)
+        and all(s[2] == (_all_ref.get(s[0]) or (None, None, []))[2]
+                for s in build_steps("cryptofact", "20260101", "2026-01-01")),
+        _cft_ids)
     chk("⑬y-3 `cryptoarchive` **恰好** = b5/b5b/b6 且顺序不变、argv 与整表逐字相同、deps 夹空",
         _arc_ids == list(CRYPTO_ARCHIVE_IDS)
         and all(s[2] == (_all_ref.get(s[0]) or (None, None, []))[2] for s in _arc)
@@ -6669,6 +6726,13 @@ def _selftest() -> int:
         _arc_tmo > 0 and _arc_wait + _arc_sum <= _arc_tmo,
         f"wait={_arc_wait}s + 步超时={_arc_sum}s = {_arc_wait + _arc_sum}s"
         f" vs 任务 timeoutSec={_arc_tmo}s")
+    _fact_wait = phase_wait_budget("cryptofact")
+    _fact_sum = sum(s[5] for s in build_steps("cryptofact", "20260101", "2026-01-01"))
+    _fact_tmo = _task_timeout_sec(PHASE_TASK_ID.get("cryptofact", ""))
+    chk("⑬y-5 `cryptofact` 墙钟上界 = 锁等待 + 步超时之和 ≤ 该任务的 timeoutSec（真读 tasks.json）",
+        _fact_tmo > 0 and _fact_wait + _fact_sum <= _fact_tmo,
+        f"wait={_fact_wait}s + 步超时={_fact_sum}s = {_fact_wait + _fact_sum}s"
+        f" vs 任务 timeoutSec={_fact_tmo}s")
     # ⑬z **探测失败必须留痕**（2026-11-19，Lead 批）：fail-open 照跑是行为、留痕是判据面。
     #   负例化身：①把 `_PROBE_ALERTS.append(rec)` 删掉 ⇒ ⑬z-1 红（台账 `alerts` 永远空）；
     #            ②把 `write_alarm(...)` 删掉 ⇒ ⑬z-2 红（`--alarms` 查不到 probe_failed）；
@@ -7509,16 +7573,17 @@ def _selftest() -> int:
     _t4, _c4 = effective_step_timeout(1200.0, 1000.0, 500.0, 600.0, False)
     chk("㉘c 余量 ≤0 ⇒ 返回 0 + capped（调用方据此**不启动**该步）",
         _t4 == 0.0 and _c4 is True, (_t4, _c4))
-    _tails_x, _res_x = tail_reserve_of("cryptobatch")
-    chk("㉘c' 尾段登记 = b7/b8/b9 + 600s；crypto-batch 的任务预算**真读** tasks.json = 9000",
+    _tails_x, _res_x = tail_reserve_of("cryptofact")
+    chk("㉘c' 尾段登记（cryptofact）= b7/b8/b9 + 600s；crypto-fact 的任务预算**真读** tasks.json = 10800",
         _tails_x == ("b7", "b8", "b9") and _res_x == 600.0
-        and _task_timeout_sec("crypto-batch") == 9000.0,
-        (_tails_x, _res_x, _task_timeout_sec("crypto-batch")))
+        and _task_timeout_sec("crypto-fact") == 10800.0,
+        (_tails_x, _res_x, _task_timeout_sec("crypto-fact")))
     # ㉘d 仿真（**不执行真进程**）：把 b6 的**自身预算**人为拖到 7200s，
     #   按真实步表 + 真实预算走一遍"收窄 → 超时 → 尾段照跑"的算术。
     #   2026-11-19：b5/b5b/b6 已搬去 `cryptoarchive` ⇒ 仿真要取**两相位并集**，
     #   否则步表里根本没有 b6，这条断言会变成"永远拿不到 state ⇒ 恒红"的假判据。
     _sim_steps = (build_steps("cryptobatch", "20261112", "2026-11-12", gate=False)
+                  + build_steps("cryptofact", "20261112", "2026-11-12", gate=False)
                   + _crypto_archive_steps())
     _sim_deadline, _sim_now, _sim = 9000.0, 0.0, {}
     _sim_elapsed = {"b0": 5700.0, "b1": 60.0, "b2": 10.0, "b3": 5.0, "b4": 30.0,

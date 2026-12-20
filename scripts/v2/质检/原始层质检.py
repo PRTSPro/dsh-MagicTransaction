@@ -1116,9 +1116,17 @@ def covers_day(cover: dict, day: str, *, fut_like: bool = False) -> bool:
     if days:
         want = {day}
         if fut_like:
-            from datetime import date as _d, timedelta as _t
-            y, m, dd = (int(x) for x in day.split("-"))
-            want.add((_d(y, m, dd) - _t(days=1)).isoformat())
+            # 🔴 2026-12-20（DEF-20261207-02，老板批）：夜盘归**下一个交易日** ⇒ 它的 bar 日历日
+            #    是「该交易日的上一个**开市日**」，不是日历日 `day-1`。周五夜盘 bar 的日历日 =
+            #    周五、trading_day = 下周一 ⇒ 旧口径 {day, day-1} 把「周五→周一」判成没覆盖
+            #    （2026-12-07 V0.DCE 实测）。日历取不到 ⇒ 回落旧口径 day-1（不扩范围，fail-closed）。
+            prev = _prev_open_day(day)
+            if prev:
+                want.add(prev)
+            else:
+                from datetime import date as _d, timedelta as _t
+                y, m, dd = (int(x) for x in day.split("-"))
+                want.add((_d(y, m, dd) - _t(days=1)).isoformat())
         return any(d in want for d in days)
     st, en = str(cover.get("start") or ""), str(cover.get("end") or "")
     return bool(st) and st <= day <= (en or st)
@@ -1589,6 +1597,16 @@ def _open_days_cal() -> list:
 _OPENDAYS_CACHE: list | None = None
 
 
+def _prev_open_day(day: str) -> str | None:
+    """`day` 之前**最近的开市日**（`YYYY-MM-DD`）；日历取不到 / 没有更早的开市日 ⇒ None。"""
+    cal = _open_days_cal()
+    if not cal:
+        return None
+    import bisect as _b                                              # noqa: PLC0415
+    i = _b.bisect_left(cal, day) - 1
+    return cal[i] if i >= 0 else None
+
+
 def split_night_label(missing: list, have, open_days) -> tuple:
     """把「夜盘归属 ⇒ 未来交易日标签」从缺口里摘出来 → `(真缺, 待判日)`。
 
@@ -1709,6 +1727,7 @@ def check_rw1(con, ledger: dict) -> dict:
         covered_elsewhere: list[dict] = []
         ev_counts: dict = {}          # 取证方式 → 条数（**全量计数**，不受"例最多 50 条"限制）
         n_covered_period = 0          # 其中命中目录是**期日**（整年/整月落地目录）的条数
+        n_covered_back = 0            # 其中命中目录**早于**交易日（夜盘归下一交易日，DEF-20261207-02）
         detail_days: list[str] = []
         n_ids_checked = 0
         alt_hits = 0                  # 靠"另一种归档形态"（ident_alts）命中的条数
@@ -1774,6 +1793,8 @@ def check_rw1(con, ledger: dict) -> dict:
                             ev_counts[ch["evidence"]] = ev_counts.get(ch["evidence"], 0) + 1
                             if ch.get("scope") == "period":
                                 n_covered_period += 1
+                            if str(ch.get("dir") or "") < d:
+                                n_covered_back += 1
                             if len(covered_elsewhere) < 50:
                                 covered_elsewhere.append({
                                     "date": d, "ident": ident, "bytes_in": ch["dir"],
@@ -1823,6 +1844,9 @@ def check_rw1(con, ledger: dict) -> dict:
             # 它与 `missing_detail_total` **分开报**：一个是"真缺"，一个是"字节在别处"。
             "covered_elsewhere": len(covered_elsewhere),
             "covered_period": n_covered_period,
+            # 🔴 2026-12-20（DEF-20261207-02）：其中「命中目录**早于**交易日」的条数 ——
+            # 期货夜盘归属（周五夜盘 bar 属周一 trading_day，字节在周五目录）的单列读数。
+            "covered_back": n_covered_back,
             "covered_elsewhere_examples": covered_elsewhere[:50],
             # 取证方式的全量计数（`bytes` = 真解析过载荷；`meta` = 只有元数据）——
             # ⚠️ 不能从 examples 里数：examples 上限 50 条，会把 2497 条报成 50 条（实测踩到）。
@@ -3604,7 +3628,7 @@ def _self_test() -> int:
                       ('/*x*/var _t=([{"d":"%s 09:00:00","c":"1"}]);' % d1).encode("utf-8"))
             RAW.write("fut", _dX, "SELF1.DCE",
                       ('/*x*/var _t=([{"d":"%s 09:00:00","c":"1"}]);'
-                       % _me._shift(d1, -3)).encode("utf-8"))
+                       % _me._shift(d1, -5)).encode("utf-8"))
             _me._DIR_CACHE.clear()
             _me._RAWDAYS_CACHE.clear()
             _me._COVER_CACHE.clear()
@@ -3698,14 +3722,37 @@ def _self_test() -> int:
                   f"tencent={sorted(pt or [])}；认不出=None）：", "OK" if good11 else "FAIL")
             ok &= bool(good11)
 
-            # ⑫ 期货的**夜盘口径**：日历日 D-1 的夜盘 bar 属于交易日 D
-            #    （`covers_day(fut_like=True)`）—— 没有它，只有夜盘那半天的合约会被误判成缺。
-            cov_night = {"days": [_me._shift(d1, -1)]}
-            good12 = (_me.covers_day(cov_night, d1, fut_like=True)
+            # ⑫ 期货的**夜盘口径**：夜盘 bar 的日历日 = 该交易日的**上一个开市日**
+            #    （2026-12-20 DEF-20261207-02 起不再用日历日 day-1 —— 周五夜盘属周一）
+            _prev_op = _me._prev_open_day(d1)
+            cov_night = {"days": [_prev_op]} if _prev_op else {"days": [_me._shift(d1, -1)]}
+            good12 = (bool(_prev_op) and _me.covers_day(cov_night, d1, fut_like=True)
                       and not _me.covers_day(cov_night, d1, fut_like=False))
-            print(f"  ⑫ 期货夜盘归下一交易日（日历日 {_me._shift(d1, -1)} 罩得住交易日 {d1}）：",
+            print(f"  ⑫ 期货夜盘归下一交易日（上一个开市日 {_prev_op} 罩得住交易日 {d1}）：",
                   "OK" if good12 else "FAIL")
             ok &= bool(good12)
+            # ⑫b（DEF-20261207-02）：周五夜盘 → 周一交易日。**不设 cover_back_days**（缺省 0 =
+            #    无下界，所有更早目录都在窗口里）就已经能搜到 12-04 目录；改的是 covers_day 的
+            #    日历日映射（上一开市日，不是 day-1）。负例：字节日历日与目标无关 ⇒ 仍不认。
+            _fr, _mo = "2026-12-04", "2026-12-07"
+            RAW.write("fut", _fr, "SELF6.DCE",
+                      b'/*x*/var _t=([{"d":"2026-12-04 21:05:00","c":"1"}]);')
+            RAW.write("fut", _fr, "SELF7.DCE",
+                      b'/*x*/var _t=([{"d":"2026-11-28 21:05:00","c":"1"}]);')
+            _me._DIR_CACHE.clear()
+            _me._RAWDAYS_CACHE.clear()
+            _me._COVER_CACHE.clear()
+            _h6 = _me.cover_hit("fut", _mo, "SELF6.DCE", _fut_rule)
+            _h7 = _me.cover_hit("fut", _mo, "SELF7.DCE", _fut_rule)
+            good12b = (bool(_h6) and _h6.get("dir") == _fr and _h6.get("evidence") == "bytes"
+                       and _h7 is None
+                       and _me.covers_day({"days": [_fr]}, _mo, fut_like=True)
+                       and not _me.covers_day({"days": ["2026-12-06"]}, _mo, fut_like=True))
+            print(f"  ⑫b 周五夜盘覆盖周一（{_fr} 字节罩住 {_mo} ⇒ {bool(_h6)}，dir="
+                  f"{( _h6 or {}).get('dir')}；旧口径 12-06（周日）⇒ 不认；不含该日 bar ⇒ "
+                  f"{bool(_h7)} 必须 False）：",
+                  "OK" if good12b else "FAIL")
+            ok &= bool(good12b)
             # ⑬ **RW-3 必须读应答体**（2026-10-23 加，DEF-20261021-05）：
             #    旧口径 = `raw_days_of(domain)[-1]`，即"目录里有文件就算新鲜" ⇒ 东财那 89 字节的
             #    `{"version":null,"result":null,"success":false,...,"code":9201}` 空壳，把湖里
@@ -4923,6 +4970,8 @@ def main(argv: list[str]) -> int:
                 f"RW-1 {name}：{v['covered_elsewhere']} 个 (交易日 × 标识) 的字节**在邻日/期日目录**、"
                 f"覆盖区间对得上（取证 {warn_ev}"
                 + (f"；其中 **{v['covered_period']} 个落在期日目录**" if v.get("covered_period") else "")
+                + (f"；其中 **{v['covered_back']} 个为『更早目录覆盖』（夜盘归下一交易日）**"
+                   if v.get("covered_back") else "")
                 + "）—— 不算缺；例："
                 f"{[(x.get('date'), x.get('ident'), x.get('bytes_in')) for x in (v.get('covered_elsewhere_examples') or [])[:2]]}")
         # ⚠️ 派生薄日（Lead m03625 定：**必须打一行 WARN**，不能只躺在 `--json` 里）：
