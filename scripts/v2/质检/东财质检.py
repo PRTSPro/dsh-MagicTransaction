@@ -65,6 +65,16 @@ G5「每条已知异常必须指向一个存在的判据」）：
 `_exception_checks()` 给这五条各配一个**能变红**的反例，并作为真跑档的一个判据项
 （`A4.例外机制`）执行 —— 摘行逻辑一旦被改松，本域立刻红，不会静默产假绿。
 
+## A4 的「成文规则」：`em_margin.rzche == −1` 占位（2026-12-20，老板签，DEF-20261210-01）
+
+11-04 → 12-14 共 **7 处** `em_margin.rzche` 恰为 −1（逐条满足
+`RZCHE = 前一日 RZYE + 当日 RZMRE − 当日 RZYE`）⇒ 源侧按余额差算出来的占位，不是漏取/解析错。
+6 周 7 处，逐行 KE 追不上 ⇒ 老板 2026-12-20 批「升格为成文规则」：**同时**满足三条才放行 ——
+① 表 = `em_margin`、列 = `rzche`、值恰为 −1；② 恒等式成立（缺 prev RZYE / 缺 rzmre ⇒ fail-closed）；
+③ 只对这一格生效（别的票/列、−2 或其它负值照旧判红）。开关 = `A4_RZCHE_PLACEHOLDER_RULE`。
+命中在 A4 行里**显式列出**（「成文规则命中 N 条」），不许静默摘；`_exception_checks()` 另配 7 条
+反例（规则关掉⇒红 / 恒等式不成立⇒红 / 值 −2⇒红 / 无 prev⇒红 / 缺 rzmre⇒红 / 别的列⇒红）。
+
 跑法：%PY% scripts\v2\质检\东财质检.py [--json]
 """
 from __future__ import annotations
@@ -392,9 +402,57 @@ def split_known(tbl: str, col: str, rows: list, known: list[dict]) -> tuple[list
     return rest, hits
 
 
+# ── A4「成文规则」：东财两融 `rzche == −1` 占位（2026-12-20，老板签，DEF-20261210-01）──────
+# 事实：`em_margin.rzche` 11-04 → 12-14 共 **7 处** 恰为 −1（920427.BJ / 920145.BJ / 159356.SZ /
+# 515380.SH / 920926.BJ / 920792.BJ / 920266.BJ），逐条都满足恒等式
+#     RZCHE = 前一日 RZYE + 当日 RZMRE − 当日 RZYE
+# ⇒ 源侧按余额差算出来的 −1 占位（不是漏取、不是解析错）。6 周 7 处，逐行登记 KE 追不上
+# ⇒ 老板 2026-12-20 批「升格为成文规则」：**同时**满足下面三条才放行，其余负值照旧判红：
+#   ① 表 = `em_margin`、列 = `rzche`、值**恰为 −1**；
+#   ② 恒等式成立（`rzche == prev(rzye) + rzmre − rzye`；缺 prev / 缺 rzmre ⇒ 放不过，fail-closed）；
+#   ③ 只对这一格生效 —— 别的票 / 别的列 / −2 或其它负值，照旧 A4 判红。
+# 原有 KE 条目（KE-006..009）保留不动，仍走既有的五元组+源字节 sha 勾稽；本规则管剩下的新行。
+A4_RZCHE_PLACEHOLDER_RULE = True
+
+
+def _rzche_placeholder_ok(con, tbl: str, col: str, day, code, val) -> bool:
+    """成文规则：`em_margin.rzche == −1` 且 `prev(RZYE) + RZMRE − RZYE == −1` ⇒ 源侧占位。
+
+    只对 `(em_margin, rzche, 值 == −1)` 且恒等式**严格成立**的行返回 True；
+    其它（别的表/列、值 ≠ −1、无前一日 RZYE、缺 rzmre、查询异常）一律 False（fail-closed）。
+    """
+    if not A4_RZCHE_PLACEHOLDER_RULE:
+        return False
+    if tbl != "em_margin" or col != "rzche":
+        return False
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return False
+    if abs(v + 1.0) > 1e-9:
+        return False
+    try:
+        cur = con.execute(
+            "SELECT rzye, rzmre FROM em_margin WHERE CAST(trade_date AS VARCHAR)=? AND ts_code=?",
+            [str(day)[:10], str(code)]).fetchone()
+        if not cur or cur[0] is None or cur[1] is None:
+            return False
+        prev = con.execute(
+            "SELECT rzye FROM em_margin WHERE ts_code=? AND trade_date < CAST(? AS DATE) "
+            "ORDER BY trade_date DESC LIMIT 1", [str(code), str(day)[:10]]).fetchone()
+        if not prev or prev[0] is None:
+            return False
+        ident = float(prev[0]) + float(cur[1]) - float(cur[0])
+    except Exception:                                          # noqa: BLE001
+        return False
+    return abs(ident - v) < 1e-6
+
+
 def judge_nonneg(con, tbl: str, dcol: str, nonneg: list[str],
-                 known: list[dict], limit: int = 200) -> tuple[dict, list[dict]]:
-    """A4 非负判据（**行级已登记例外**在此摘除）→ `({列: 未登记负值行数}, 命中明细)`。
+                 known: list[dict], limit: int = 200) -> tuple[dict, list[dict], list[dict]]:
+    """A4 非负判据（**行级已登记例外** + **成文规则 rzche=−1 占位**在此摘除）
+
+    → `({列: 未登记负值行数}, KE 命中明细, 成文规则命中明细)`。
 
     ⚠️ 只在某列真出现负值时才拉明细（正常路径零额外开销）；明细 `LIMIT` 只影响
     "举例"的条数，**不影响计数**（未登记数 = count − 命中数，明细被截断也不失真）。
@@ -402,6 +460,7 @@ def judge_nonneg(con, tbl: str, dcol: str, nonneg: list[str],
     cols = {r[0] for r in con.execute(f"DESCRIBE {tbl}").fetchall()}
     neg: dict = {}
     hits: list = []
+    ph_hits: list = []
     for c in nonneg:
         if c not in cols:
             continue
@@ -413,10 +472,21 @@ def judge_nonneg(con, tbl: str, dcol: str, nonneg: list[str],
             f"ORDER BY {dcol} DESC LIMIT {int(limit)}").fetchall()
         _rest, hit = split_known(tbl, c, rows, known)
         hits += hit
-        n_rest = int(k) - len(hit)
+        _ph = []
+        if _rest:
+            _keep = []
+            for _d, _code, _val in _rest:
+                if _rzche_placeholder_ok(con, tbl, c, _d, _code, _val):
+                    _ph.append({"表": tbl, "列": c, "日期": str(_d)[:10],
+                                "ts_code": str(_code), "值": float(_val)})
+                else:
+                    _keep.append((_d, _code, _val))
+            _rest = _keep
+            ph_hits += _ph
+        n_rest = int(k) - len(hit) - len(_ph)
         if n_rest:
             neg[c] = n_rest
-    return neg, hits
+    return neg, hits, ph_hits
 
 
 def _exception_checks() -> list[tuple[str, bool, str]]:
@@ -452,13 +522,36 @@ def _exception_checks() -> list[tuple[str, bool, str]]:
         con = duckdb.connect()
         try:
             con.execute("CREATE TABLE em_margin (trade_date DATE, ts_code VARCHAR, "
-                        "rzche DOUBLE, rzye DOUBLE)")
+                        "rzche DOUBLE, rzye DOUBLE, rzmre DOUBLE)")
             for d_, c_, a_, b_ in rows:
-                con.execute("INSERT INTO em_margin VALUES (CAST(? AS DATE), ?, ?, ?)",
+                con.execute("INSERT INTO em_margin VALUES (CAST(? AS DATE), ?, ?, ?, NULL)",
                             [d_, c_, a_, b_])
-            return judge_nonneg(con, "em_margin", "trade_date", ["rzche", "rzye"], known)
+            neg_, h_, _ph = judge_nonneg(con, "em_margin", "trade_date",
+                                         ["rzche", "rzye"], known)
+            return neg_, h_
         finally:
             con.close()
+
+    def run_ph(rows, enabled=True):
+        """成文规则用例：rows = [(日, 票, rzche, rzye, rzmre)] → (neg, ph_hits)。"""
+        global A4_RZCHE_PLACEHOLDER_RULE
+        old = A4_RZCHE_PLACEHOLDER_RULE
+        A4_RZCHE_PLACEHOLDER_RULE = bool(enabled)
+        try:
+            con = duckdb.connect()
+            try:
+                con.execute("CREATE TABLE em_margin (trade_date DATE, ts_code VARCHAR, "
+                            "rzche DOUBLE, rzye DOUBLE, rzmre DOUBLE)")
+                for d_, c_, a_, b_, m_ in rows:
+                    con.execute("INSERT INTO em_margin VALUES (CAST(? AS DATE), ?, ?, ?, ?)",
+                                [d_, c_, a_, b_, m_])
+                neg_, _h, ph_ = judge_nonneg(con, "em_margin", "trade_date",
+                                             ["rzche", "rzye"], [])
+                return neg_, ph_
+            finally:
+                con.close()
+        finally:
+            A4_RZCHE_PLACEHOLDER_RULE = old
 
     base = [("2026-11-04", "920427.BJ", -1.0, None)]
     out = []
@@ -501,6 +594,41 @@ def _exception_checks() -> list[tuple[str, bool, str]]:
                                      day, reader=lambda *a: payload)
     out.append(("A4 例外：**台账不存在** ⇒ 零例外（fail-closed，不给静默降级留口子）",
                 got == [] and bool(why2), str(why2[:1])[:60]))
+
+    # ── 2026-12-20（DEF-20261210-01，老板签的「成文规则」）：rzche == −1 且恒等式成立 ──
+    #    RZCHE = prev(RZYE) + RZMRE − RZYE。**只放行这一形态**；下列负例逐条钉死边界。
+    _ok_rows = [("2026-11-03", "920427.BJ", 0.0, 1383323.0, 0.0),
+                ("2026-11-04", "920427.BJ", -1.0, 1403301.0, 19977.0)]
+    neg, ph = run_ph(_ok_rows)
+    out.append(("A4 成文规则：rzche=−1 且恒等式成立（prev 1383323+19977−1403301=−1）⇒ 放行",
+                neg == {} and len(ph) == 1 and ph[0]["ts_code"] == "920427.BJ",
+                f"neg={neg} ph={len(ph)}"))
+    neg, ph = run_ph(_ok_rows, enabled=False)
+    out.append(("A4 成文规则负例：**规则被关掉**（= 删掉该规则）⇒ 同一行重新判红",
+                neg == {"rzche": 1} and ph == [], f"neg={neg}"))
+    _bad_id = [("2026-11-03", "920427.BJ", 0.0, 1383323.0, 0.0),
+               ("2026-11-04", "920427.BJ", -1.0, 1403301.0, 20000.0)]   # 恒等式 = +2
+    neg, _ph = run_ph(_bad_id)
+    out.append(("A4 成文规则负例：rzche=−1 但**恒等式不成立**（rzmre=20000 ⇒ +2）⇒ 仍判红",
+                neg == {"rzche": 1}, f"neg={neg}"))
+    _bad_val = [("2026-11-03", "920427.BJ", 0.0, 1383323.0, 0.0),
+                ("2026-11-04", "920427.BJ", -2.0, 1403301.0, 19976.0)]   # 恒等式 = −2，但值≠−1
+    neg, _ph = run_ph(_bad_val)
+    out.append(("A4 成文规则负例：值 = **−2**（就算恒等式也等于 −2）⇒ 仍判红（规则只认 −1）",
+                neg == {"rzche": 1}, f"neg={neg}"))
+    _no_prev = [("2026-11-04", "920427.BJ", -1.0, 1403301.0, 19977.0)]
+    neg, _ph = run_ph(_no_prev)
+    out.append(("A4 成文规则负例：**无前一日 RZYE**（算不了恒等式）⇒ 不放行、仍判红",
+                neg == {"rzche": 1}, f"neg={neg}"))
+    _no_mre = [("2026-11-03", "920427.BJ", 0.0, 1383323.0, 0.0),
+               ("2026-11-04", "920427.BJ", -1.0, 1403301.0, None)]
+    neg, _ph = run_ph(_no_mre)
+    out.append(("A4 成文规则负例：**缺 rzmre**（NULL）⇒ 不放行、仍判红",
+                neg == {"rzche": 1}, f"neg={neg}"))
+    neg, _ph = run_ph([("2026-11-03", "920427.BJ", 0.0, 1383323.0, 0.0),
+                       ("2026-11-04", "920427.BJ", 0.0, -1.0, 0.0)])
+    out.append(("A4 成文规则负例：**别的列**（rzye=−1）⇒ 规则只管 rzche ⇒ 仍判红",
+                neg == {"rzye": 1}, f"neg={neg}"))
     return out
 
 
@@ -837,17 +965,24 @@ def main(as_json: bool = False) -> int:
         add(f"{tbl}.ts_code", badcode == 0, f"非法 ts_code {badcode} 行", bad=badcode)
         # A4 非负（**已登记例外**只摘五元组全等的那一行；别的负值照旧判红）
         cols = {r[0] for r in con.execute(f"DESCRIBE {tbl}").fetchall()}
-        neg, ke_hits = judge_nonneg(con, tbl, dcols[0], nonneg, known_neg)
+        neg, ke_hits, ph_hits = judge_nonneg(con, tbl, dcols[0], nonneg, known_neg)
         msg = f"负值列 {neg or '无'}"
         if ke_hits:
             msg += ("｜已登记例外 %d 条（%s）" % (len(ke_hits), "；".join(
                 f"{h['id']}：{h['列']} {h['日期']} {h['ts_code']}={h['值']:.10g}"
                 f"（源字节 sha 相符·复核日 {h['复核日']}）" for h in ke_hits)))
-        elif neg and ke_skipped:
+        if ph_hits:
+            # 成文规则（老板 2026-12-20 签：DEF-20261210-01）—— 必须显式露面，不许静默摘
+            msg += ("｜成文规则命中 %d 条（rzche=−1 且 prev(RZYE)+RZMRE−RZYE 成立：%s）"
+                    % (len(ph_hits), "；".join(
+                        f"{h['列']} {h['日期']} {h['ts_code']}={h['值']:.10g}"
+                        for h in ph_hits[:8])))
+        if not (ke_hits or ph_hits) and neg and ke_skipped:
             # 有负值、台账里又有未生效的 A4 条目 ⇒ 把"为什么没豁免"说出来（不静默）
             msg += "｜台账 A4 条目未生效：" + "；".join(
                 f"{i}（{why}）" for i, why in ke_skipped[:3])
-        add(f"{tbl}.非负", not neg, msg, neg=neg, ke=ke_hits)
+        add(f"{tbl}.非负", not neg, msg, neg=neg, ke=ke_hits,
+            rule_hits=len(ph_hits))
         # A5 主键重复（allow_dup 只报不判）
         if all(c in cols for c in keys):
             dup = con.execute(
