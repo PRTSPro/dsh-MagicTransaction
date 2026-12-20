@@ -1956,6 +1956,29 @@ HEAL_DECL: dict = {
         "why": ("r1 研报日更 `--补漏` + r2 研报汇总（今日 + 补漏窗口 7 天）⇒ "
                 "每轮台账**自带声明窗口** `--start … --end …`（11-11 02:51 那轮 = 11-05~11-11）"),
     },
+    # 🔴 2026-12-20（P2，DEF-20261204-01 / DEF-20261208-01，老板「按推荐方式」批准）：
+    #   原先 HEAL_DECL 只登记 research ⇒ daily-ingest / crypto-batch 两类 `catchUp=once` 的
+    #   中断槽位**即使有覆盖轮也不肯愈合**（自检 ⑫aa 钉死「白名单之外没有出口」）。
+    #   登记口径**按实测台账**（`_state\日更\机械_ingest_*.json` / `机械_cryptobatch_*.json`）：
+    #   · daily-ingest：17:00 槽位的业务日 = 槽位**当天**（12-03 17:00 槽：12-03 19:10 轮 day=20261203、
+    #     12-04 17:00 轮 day=20261203；12-01 17:04 轮 day=20261130 等同形）—— 覆盖轮由 `day` 字段声明；
+    #   · crypto-batch：08:30 槽位的业务日 = 槽位日 **−1**（12-05 08:30 轮 day=20261204、
+    #     12-03 08:30 轮 day=20261202）⇒ `business_day="prev_day"`。
+    #   ⚠️ 只加登记 ≠ 自动愈合：仍要 `_round_success` + `round_covers` 全部成立（覆盖轮的数据步全 ok）。
+    #      crypto-batch 的覆盖轮（12-04 10:21，day=20261203）仍挂 `b8`（加密质检离线）⇒ 暂不愈合，
+    #      属 DEF-20261208-01 的 P3（b8 是另一条线的红，不绕）。
+    "daily-ingest": {
+        "phase": "ingest",
+        "business_day": "same_day",
+        "why": ("17:00 `--phase ingest` 轮台账 `day` = 槽位当天（实测 12-03 17:00 槽："
+                "12-03 19:10 轮 day=20261203、12-04 17:00 轮 day=20261203）"),
+    },
+    "crypto-batch": {
+        "phase": "cryptobatch",
+        "business_day": "prev_day",
+        "why": ("08:30 `--phase cryptobatch` 轮台账 `day` = 槽位日 −1（实测 12-05 08:30 轮 "
+                "day=20261204、12-03 08:30 轮 day=20261202）"),
+    },
 }
 
 #: 每任务最多回看多少份台账（7 天窗口 × 每日 1~2 份，留足余量；防目录长毛时读爆）。
@@ -2177,6 +2200,10 @@ def mech_rounds(phase: str | None, mech_dir=None, since=None,
         out.append({"path": str(p), "started": started,
                     "day": str(j.get("day")) if j.get("day") else None,
                     "exit_code": j.get("exit_code"), "verdict": j.get("verdict"),
+                    # 🆕 2026-12-20（P1，DEF-20261204-01 / DEF-20261208-01 老板批「按推荐」）：
+                    #   `failed` = 台账里失败步 id 列表 —— `_round_success` 用它认「只挂 step 0」的覆盖轮。
+                    #   缺字段 ⇒ None ⇒ `_round_success` False（fail-closed）。
+                    "failed": j.get("failed"),
                     "windows": wins, "catchup": "补漏" in txt})
     return out
 
@@ -2238,10 +2265,18 @@ def mech_latest_brief(mech_dir=None) -> list:
 
 
 def slot_business_day(slot, decl: dict | None):
-    """槽位的**业务日**；`decl` 没声明口径 ⇒ None（= 该任务不启用"已自愈"降级）。"""
+    """槽位的**业务日**；`decl` 没声明口径 ⇒ None（= 该任务不启用"已自愈"降级）。
+
+    `prev_day`（2026-12-20，P2）：槽位日**前一天**（= 该槽位那轮会处理的业务日标签）。
+    实测（`_state\日更\机械_cryptobatch_*.json`）：12-05 08:30 轮 `day=20261204`、
+    12-03 08:30 轮 `day=20261202`（crypto-batch 的 `day` 恒 = 槽位日 −1）。
+    """
     rule = (decl or {}).get("business_day")
     if rule == "same_day":
         return slot.date()
+    if rule == "prev_day":
+        from datetime import timedelta as _td2                        # noqa: PLC0415
+        return slot.date() - _td2(days=1)
     return None
 
 
@@ -2265,11 +2300,31 @@ def round_covers(day, rnd: dict) -> tuple[bool, str]:
     return False, "处理日 %s、%s 都不含 %s" % (have, win, day.isoformat())
 
 
+def _round_success(rnd: dict) -> bool:
+    """覆盖轮是否为「成功轮」：`exit_code == 0`，**或** `failed == ["0"]`（只挂 step 0 前置检查自身）。
+
+    🔴 P1（2026-12-20，DEF-20261204-01 / DEF-20261208-01，老板「按推荐方式」批准）：
+      `日更机械.py` 的 step 0 = 日更自动化体检（`critical=False`，但 rc≠0 仍进 `failed_any`
+      ⇒ 整轮 `exit_code=1`）；而 ⑫ 红 ⇒ step0 rc=1 ⇒ 整轮 FAIL/exit 1 ⇒ `find_healing_round`
+      原先只认 `exit_code==0` ⇒ **永远没有「成功轮」去愈合 ⑫**（闭环自锁：12-03 起每夜
+      derive/ingest FAIL 半月，直到槽位滚出 7 天窗）。
+      ⇒ 「覆盖轮成功」的判据**加一条可证等价**：整轮失败的步**只有 step 0**（数据步全 ok）。
+      ⚠️ 不放宽的部分：`failed` 里含**任何其它步**（任何数据步/检查步）⇒ False；
+         `failed` 缺字段 / 非列表 / 空列表（而 exit_code≠0）⇒ False（fail-closed）。
+         `round_covers` 三条覆盖判据一字不动（仍须台账自己声明覆盖该业务日）。
+    """
+    if rnd.get("exit_code") == 0:
+        return True
+    failed = rnd.get("failed")
+    return (isinstance(failed, list) and len(failed) == 1 and str(failed[0]) == "0")
+
+
 def find_healing_round(slot, rounds, decl: dict | None):
-    """在**中断槽位之后**找一次**成功（rc=0）且覆盖该业务日**的轮次（纯函数，自检直接喂夹具）。
+    """在**中断槽位之后**找一次**成功且覆盖该业务日**的轮次（纯函数，自检直接喂夹具）。
 
     返回 `(healing_round|None, tried)`：`tried` = 每个"之后成功了但不覆盖"的说明（负例要看得见）。
-    口径：**严格晚于槽位** + `exit_code == 0` + `round_covers(...)`；按时间取最早满足的那一轮。
+    口径：**严格晚于槽位** + `_round_success(...)`（`exit_code == 0` 或 `failed == ["0"]`，P1）
+    + `round_covers(...)`；按时间取最早满足的那一轮。
     """
     day = slot_business_day(slot, decl)
     if day is None:
@@ -2279,14 +2334,15 @@ def find_healing_round(slot, rounds, decl: dict | None):
         st = rnd.get("started")
         if st is None or st <= slot:
             continue
-        if rnd.get("exit_code") != 0:
-            tried.append("%s 跑过但 rc=%s（要成功终态）"
-                         % (st.strftime("%m-%d %H:%M"), rnd.get("exit_code")))
+        if not _round_success(rnd):
+            tried.append("%s 跑过但 rc=%s failed=%s（要成功终态：rc=0 或只挂 step0）"
+                         % (st.strftime("%m-%d %H:%M"), rnd.get("exit_code"),
+                            rnd.get("failed")))
             continue
         covered, why = round_covers(day, rnd)
         if covered:
             return rnd, tried
-        tried.append("%s rc=0 但%s" % (st.strftime("%m-%d %H:%M"), why))
+        tried.append("%s 成功但%s" % (st.strftime("%m-%d %H:%M"), why))
     return None, tried
 
 
@@ -4009,21 +4065,23 @@ def self_test() -> int:
        and any("rc=1" in f for f in _f33)
        and (_i33["rows"][0].get("healed") or []) == [])
     # ⑫aa **未登记的任务不许自愈**（`HEAL_DECL` 是白名单，不是"所有任务都行"）
+    #    ⚠️ 2026-12-20（P2）：crypto-batch 已登记进 HEAL_DECL ⇒ 本夹具改用**未登记任务** `unregistered-x`
+    #    （id 不在 HEAL_DECL）—— 白名单语义照旧（未登记 ⇒ 给覆盖轮也不愈合）。
     _cb_slot, _cb_old = _dt11(2026, 11, 10, 8, 15), _dt11(2026, 11, 9, 8, 15)
-    _cb = {"crypto-batch": {"id": "crypto-batch", "enabled": True,
-                            "schedule": {"kind": "cron", "expr": "15 8 * * *"},
-                            "command": {"args": ["日更机械.py", "--phase", "cryptobatch"]}}}
+    _cb = {"unregistered-x": {"id": "unregistered-x", "enabled": True,
+                              "schedule": {"kind": "cron", "expr": "15 8 * * *"},
+                              "command": {"args": ["日更机械.py", "--phase", "cryptobatch"]}}}
     _f34, _i34 = judge_slot_freshness(
-        _cb, {"crypto-batch": [_cb_old]}, _d11(2026, 11, 4), _d11(2026, 11, 10),
+        _cb, {"unregistered-x": [_cb_old]}, _d11(2026, 11, 4), _d11(2026, 11, 10),
         _dt11(2026, 11, 10, 12, 0), mech_dir=_nodir,
-        sched_state={"crypto-batch": {"lastScheduledAt": _cb_slot,
-                                      "lastRun": {"status": "success", "at": _cb_old}}},
-        runs={"crypto-batch": [{"startedAt": _cb_old, "status": "success", "runId": "old"}]},
-        mech_rounds={"crypto-batch": [{"started": _dt11(2026, 11, 10, 9, 0), "day": "20261110",
-                                      "exit_code": 0, "verdict": "PASS",
-                                      "windows": [(_d11(2026, 11, 8), _d11(2026, 11, 10))],
-                                      "catchup": True, "path": "x"}]})
-    ck("⑫aa **未登记任务（crypto-batch）不许自愈**：给它一条覆盖窗口的 rc=0 轮次，仍判红"
+        sched_state={"unregistered-x": {"lastScheduledAt": _cb_slot,
+                                        "lastRun": {"status": "success", "at": _cb_old}}},
+        runs={"unregistered-x": [{"startedAt": _cb_old, "status": "success", "runId": "old"}]},
+        mech_rounds={"unregistered-x": [{"started": _dt11(2026, 11, 10, 9, 0), "day": "20261110",
+                                         "exit_code": 0, "verdict": "PASS",
+                                         "windows": [(_d11(2026, 11, 8), _d11(2026, 11, 10))],
+                                         "catchup": True, "path": "x"}]})
+    ck("⑫aa **未登记任务（unregistered-x）不许自愈**：给它一条覆盖窗口的 rc=0 轮次，仍判红"
        "（白名单之外没有「已自愈」这条出口）",
        bool(_f34) and any("触发后中断" in f for f in _f34)
        and (_i34["rows"][0].get("healed") or []) == []
@@ -4035,6 +4093,62 @@ def self_test() -> int:
        "对真覆盖的轮次必须返回该轮次",
        find_healing_round(_slot, _heal_bad["research"], HEAL_DECL["research"])[0] is None
        and find_healing_round(_slot, _heal_ok["research"], HEAL_DECL["research"])[0] is not None)
+
+    # ── ⑫ac~⑫ae P1/P2（2026-12-20，DEF-20261204-01 / DEF-20261208-01，老板批「按推荐」）────────
+    #    P1：覆盖轮成功口径 = `exit_code==0` **或** `failed==["0"]`（只挂 step0、数据步全 ok）；
+    #        其它 failed / 缺字段 ⇒ 不算（fail-closed）。
+    #    P2：HEAL_DECL 增 `daily-ingest`（same_day）/ `crypto-batch`（prev_day，实测 day=槽位日−1）。
+    _slot_ing = _dt11(2026, 12, 3, 17, 0)
+    _p1_ok = {"started": _dt11(2026, 12, 3, 19, 10), "day": "20261203", "exit_code": 1,
+              "verdict": "FAIL", "failed": ["0"], "windows": [], "catchup": False, "path": "x"}
+    _p1_bad = dict(_p1_ok, failed=["0", "7"])
+    _p1_nof = dict(_p1_ok, failed=None)
+    ck("⑫ac P1：只挂 step0（failed==['0']）的覆盖轮算成功轮 ⇒ find_healing_round 返回该轮；"
+       "failed 含其它步 / 缺字段 / 空列表而 rc≠0 ⇒ 不算（fail-closed）",
+       find_healing_round(_slot_ing, [_p1_ok], HEAL_DECL["daily-ingest"])[0] is _p1_ok
+       and find_healing_round(_slot_ing, [_p1_bad], HEAL_DECL["daily-ingest"])[0] is None
+       and find_healing_round(_slot_ing, [_p1_nof], HEAL_DECL["daily-ingest"])[0] is None
+       and _round_success(_p1_ok) and not _round_success(_p1_bad)
+       and not _round_success(_p1_nof)
+       and not _round_success({"exit_code": 1, "failed": []}))
+    ck("⑫ad P2：HEAL_DECL 已登记 daily-ingest（same_day）与 crypto-batch（prev_day）；"
+       "crypto-batch 12-04 08:30 槽位业务日 = 2026-12-03",
+       HEAL_DECL["daily-ingest"]["business_day"] == "same_day"
+       and HEAL_DECL["crypto-batch"]["business_day"] == "prev_day"
+       and slot_business_day(_slot_ing, HEAL_DECL["daily-ingest"]) == _d11(2026, 12, 3)
+       and slot_business_day(_dt11(2026, 12, 4, 8, 30), HEAL_DECL["crypto-batch"])
+       == _d11(2026, 12, 3))
+    _ing2 = {"daily-ingest": {"id": "daily-ingest", "enabled": True,
+                              "schedule": {"kind": "cron", "expr": "0 17 * * 1-5"},
+                              "command": {"args": ["日更机械.py", "--phase", "ingest"]}}}
+    _ing_runs = {"daily-ingest": [{"startedAt": _slot_ing, "status": "interrupted",
+                                   "runId": "x2"}]}
+    _f_p1, _i_p1 = judge_slot_freshness(
+        _ing2, {"daily-ingest": [_slot_ing]}, _d11(2026, 12, 3), _d11(2026, 12, 3),
+        _dt11(2026, 12, 3, 23, 0), mech_dir=_nodir,
+        sched_state={"daily-ingest": {"lastScheduledAt": _slot_ing}},
+        runs=_ing_runs, mech_rounds={"daily-ingest": [_p1_ok]})
+    _f_p1b, _i_p1b = judge_slot_freshness(
+        _ing2, {"daily-ingest": [_slot_ing]}, _d11(2026, 12, 3), _d11(2026, 12, 3),
+        _dt11(2026, 12, 3, 23, 0), mech_dir=_nodir,
+        sched_state={"daily-ingest": {"lastScheduledAt": _slot_ing}},
+        runs=_ing_runs, mech_rounds={"daily-ingest": [_p1_bad]})
+    ck("⑫ae daily-ingest 12-03 17:00 中断槽位：覆盖轮 day=20261203 且 failed==['0'] ⇒ healed（留痕）；"
+       "同轮 failed 含数据步 ⇒ 仍红（负例必须能红）",
+       _f_p1 == [] and len(_i_p1["rows"][0].get("healed") or []) == 1
+       and _i_p1["rows"][0]["interrupted"] == ["2026-12-03 17:00"]
+       and _i_p1["rows"][0]["unresolved_interrupted"] == []
+       and bool(_f_p1b) and (_i_p1b["rows"][0].get("healed") or []) == []
+       and _i_p1b["rows"][0]["unresolved_interrupted"] == ["2026-12-03 17:00"])
+    _cb2_round = {"started": _dt11(2026, 12, 4, 10, 21), "day": "20261203", "exit_code": 1,
+                  "verdict": "FAIL", "failed": ["b8"], "windows": [], "catchup": False,
+                  "path": "x"}
+    ck("⑫af crypto-batch 的覆盖轮挂 b8（failed 不止 step0）⇒ 不愈合（不绕数据判据）；"
+       "同形状 failed=['0'] 才认",
+       find_healing_round(_dt11(2026, 12, 4, 8, 30), [_cb2_round],
+                          HEAL_DECL["crypto-batch"])[0] is None
+       and find_healing_round(_dt11(2026, 12, 4, 8, 30), [dict(_cb2_round, failed=["0"])],
+                              HEAL_DECL["crypto-batch"])[0] is not None)
 
     # ── ⑫ai~⑫al **中断归因证据必须持久**（2026-11-11 23:32 回退事故，DEF-20261111-24）──────
     #    真实形态：17:00 仍判 `interrupted + healed`；同日 22:40 那轮成功收尾把
