@@ -22,6 +22,7 @@ r"""test_magic_lock.py —— **magic 单飞锁 × 调度器**的变红回归（
 | T2 | `--json` 的跳过返回体含 `env`/`exec_on`/`dry_run` | 删掉任一字段 ⇒ 红 |
 | T3 | **外部**（另一个真进程）并发跑 magic 仍被拒，且 rc=0 | 去掉引擎级锁 ⇒ 红（单飞锁原始目的不能丢） |
 | T3c | 反证：同一探针在**没人持锁**时必须能抢到 | 探针本身失效（永远 HELD）⇒ 红（防假绿） |
+| T4 | 持锁的轮内调 `_fills_sync` 返回真实结果（三键） | 把 @_single_flight_magic 挂回 `_fills_sync` ⇒ 回 LOCK_HELD ⇒ 红 |
 | S1 | **调度器拉起的子进程能真抢到锁**（本次事故的回归主线） | 把 `_guarded(st,"magic",…)` 加回调度器 ⇒ 子进程 HELD ⇒ 红 |
 | S2 | 子进程成功后 `_LAST_ROUND.ok=True`（`--once-strict` 据此判通过） | 不把 rc 写进 `_LAST_ROUND` ⇒ 红 |
 | S3 | 子进程的命令仍是 `live_crypto.magic`（别靠"换个入口"绕过） | 改成别的模块 ⇒ 红 |
@@ -154,6 +155,28 @@ def main() -> int:
             chk("T3b 外部并发进程打印 [skip] + 拒跑原因",
                 ("[skip]" in (p3.stdout or ""))
                 and ("已有另一轮在跑" in (p3.stdout or "")), True)
+
+            # T4（DEF-20261207-04 acceptance ④）嵌套负例：**在持锁的 run_round 内**调
+            #    `_fills_sync` 必须返回真实同步结果（fetched/added/symbols 三键），不得回
+            #    LOCK_HELD 字典。修法前 `_fills_sync` 自己挂 @_single_flight_magic ⇒ 恒 LOCK_HELD。
+            class _NoTradeClient:
+                def user_trades(self, symbol, start_ms=0, end_ms=0):
+                    return []
+
+            class _EmptyLedger:
+                def recent_orders(self):
+                    return []
+
+                def record_fills(self, rows):
+                    return len(rows)
+
+            r4 = magic._fills_sync(_NoTradeClient(), _EmptyLedger(),
+                                   positions=[], tgts={"BTCUSDT": 0.1})
+            chk("T4 持锁内 _fills_sync 返回真实同步结果（code 不是 LOCK_HELD）",
+                r4.get("code"), None)
+            chk("T4b 含 fetched/added/symbols 三键",
+                all(k in r4 for k in ("fetched", "added", "symbols")), True)
+            chk("T4c 符号数按目标计（该轮确实同步了 BTCUSDT）", r4.get("symbols"), 1)
 
         # T3c：反证 —— 没人持锁时同一个探针必须能抢到（否则 T3 是假绿）
         st_free = tmp / "free"

@@ -2769,7 +2769,6 @@ def _filter_tradable(client: Any, symbols: list[str]) -> tuple[list[str], list[s
         return list(symbols), []
 
 
-@_single_flight_magic
 def _fills_sync(client, led, *, positions=None, tgts=None, early_exit: bool = False) -> dict:
     """把交易所成交同步进台账（**早退轮与主路径共用这一份**，避免两处逻辑漂移）。
 
@@ -2794,6 +2793,7 @@ def _fills_sync(client, led, *, positions=None, tgts=None, early_exit: bool = Fa
     return res
 
 
+@_single_flight_magic
 def run_round(*, env: str = "testnet", strategy_path: str | None = None,
               dry_run: bool = False, limit: int = DEFAULT_LIMIT,
               now_ms: int | None = None,
