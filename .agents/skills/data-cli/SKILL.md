@@ -55,6 +55,9 @@ description: 'A-data 数据层(E:\A-data)CLI 驱动手册——覆盖跑日更/�
   `.agents\prompts\`，2026-11-26 起均为 **dev 直跑**（不依赖 `spawn_teammate`）；
   时点以 `scripts\v2\质检\日更自动化体检.py::EXPECT_TASKS` 与 `--plan` 实况为准。
 - 实况/排障：`日更机械.py --plan`（总表）· `--phase <族> --dry-run`（逐步）· `--status N`（执行台账）· `--pause-status`。
+- 长停机补数（2026-12-20 加，DEF-20261220-01）：`日更机械.py --catchup-since <YYYYMMDD> [--dry-run]` ——
+  按 `数据水位.py --json` 实测缺日出「按源窗口从紧到松」的补数计划并持锁执行；引擎存活判据 =
+  `质检\调度引擎存活.py`（门禁域「调度引擎存活」：runs.jsonl 末条 >24h / engine.lock pid 已死 ⇒ 红）。
 - **暂停机制**：写 `_state\日更\暂停_<phase>.json`（必填 `reason`/`approved_by`/`until`，到期自动失效）⇒ 该 phase
   `SKIP(paused)` + rc=0 并单列台账；**暂停 ≠ 故障**但**绝不静默**（每轮打印 + 体检 ⑨ 可见）。口径 `.agents\docs\日更编排.md` §3.0。
 - 🔴 这类自动化的失效形态是**静默消失**：2026-10-04 实测 DSH `schedule.json` 的 tasks 曾为空而无人发现

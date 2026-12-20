@@ -77,7 +77,7 @@ const STARTS_LEDGER_NAME = 'runs_started.jsonl'
 /** 引擎代码版本 —— 启动日志里打出来，热重载后据此确认**新代码真的生效**（不是"以为生效"）。
  *  ⚠️ 前缀 `catchup-window/3` 被 `日更自动化体检.py` 的 ⑭ 当"能力已上线"的判据（子串匹配），
  *     只许**追加**说明，不许改名；2026-11-19 P0 追加 `+ reject-only`（内存兜底文案只认 ✗）。 */
-const ENGINE_CODE_VERSION = 'catchup-window/3 + skip-memory + reject-only + forslot-startedAt (2026-11-19)'
+const ENGINE_CODE_VERSION = 'catchup-window/3 + skip-memory + reject-only + forslot-startedAt + over-window-alarm (2026-12-20)'
 
 /**
  * 终态 reason 的**封闭枚举**（DEF-20261118-07）。
@@ -135,6 +135,14 @@ function isoLocal(ms) {
     ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) +
     ' ' + sign + pad(Math.floor(abs / 60)) + ':' + pad(abs % 60)
   )
+}
+
+/** 本地日期 YYYYMMDD（给 `日更机械.py --catchup-since` 用，DEF-20261220-01）。 */
+function yyyymmddLocal(ms) {
+  if (ms === undefined || ms === null) return ''
+  const d = new Date(ms)
+  const pad = (n) => String(n).padStart(2, '0')
+  return d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate())
 }
 
 /** 时长人读。 */
@@ -805,11 +813,13 @@ export async function start(ctx, config = {}) {
     const now = nowMs()
     let missed = 0
     let lastMissedAt = null
+    let firstMissedAt = null
     if (task.schedule.kind === 'every') {
       const intervalMs = task.schedule.seconds * 1000
       const k = Math.floor((now - from) / intervalMs)
       missed = k - 1
       if (k >= 1) lastMissedAt = from + k * intervalMs
+      if (k >= 2) firstMissedAt = from + intervalMs
     } else {
       const probe = new Date(from)
       probe.setSeconds(0, 0)
@@ -818,6 +828,7 @@ export async function start(ctx, config = {}) {
         if (probe.getTime() > now) break
         if (task.schedule.cron.match(probe)) {
           missed += 1
+          if (firstMissedAt === null) firstMissedAt = probe.getTime()
           lastMissedAt = probe.getTime()
         }
       }
@@ -838,8 +849,33 @@ export async function start(ctx, config = {}) {
       const detail = lastMissedAt === null
         ? ''
         : `，最近一次 ${isoLocal(lastMissedAt)}（距现在 ${humanMs(now - lastMissedAt)}）`
-      log('warn', `${task.id}: 漏跑 ${rt.lastMissed} 次${detail} 已超出补跑窗口（${task.maxCatchUpMinutes} 分钟），不补`)
+      // 🔴 2026-12-20（DEF-20261220-01）：超窗不补 = **明确的告警 + 一条补数命令**（原先只有一句
+      //    "不补"，5 天积压被重启后静默吞掉，没人知道该怎么补）。
+      const sinceDay = yyyymmddLocal(firstMissedAt ?? lastMissedAt ?? from)
+      const catchupCommand = `E:\\A-data\\.venv\\Scripts\\python.exe E:\\A-data\\scripts\\v2\\日更机械.py --catchup-since ${sinceDay} --dry-run`
+      log('warn', `${task.id}: 漏跑 ${rt.lastMissed} 次${detail} 已超出补跑窗口（${task.maxCatchUpMinutes} 分钟），不补`
+        + ` ⇒ [超窗漏跑·需人工补数] 补数计划：${catchupCommand}`)
       st.lastRun = { ...(st.lastRun ?? {}), status: 'skipped', note: '漏跑 ' + rt.lastMissed + ' 次超窗未补', at: nowMs() }
+      try {
+        appendFileSync(alertsLedger, JSON.stringify({
+          at: nowMs(),
+          atLocal: isoLocal(nowMs()),
+          task: task.id,
+          runId: null,
+          status: 'missed_over_window',
+          reason: {
+            code: 'missed_over_window',
+            msg: `漏跑 ${rt.lastMissed} 次已超出补跑窗口（${task.maxCatchUpMinutes} 分钟）未补`
+              + ` ⇒ 补数计划：${catchupCommand}`,
+          },
+          missed: rt.lastMissed,
+          firstMissedAt,
+          lastMissedAt,
+          catchupCommand,
+        }) + '\n', 'utf8')
+      } catch (error) {
+        log('error', 'alerts.jsonl 追加失败: ' + String(error))
+      }
     }
   }
 

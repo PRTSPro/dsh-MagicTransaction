@@ -546,7 +546,7 @@ def _check_business(role: str, st: Path | None = None) -> str | None:
         base = Path(st) if st is not None else Path(
             os.environ.get("ADATA_STATE_DIR") or "/state")
         try:
-            import duckdb
+            import pyarrow.parquet as _pq                       # noqa: PLC0415
         except ImportError:                                    # pragma: no cover
             return judge_business("crypto", n_rows=None, err=None)
         found = None
@@ -563,12 +563,10 @@ def _check_business(role: str, st: Path | None = None) -> str | None:
         err: str | None = None
         n: int | None = None
         try:
-            con = duckdb.connect()
-            try:
-                n = int(con.execute(
-                    "SELECT count(*) FROM read_parquet(?)", [str(found)]).fetchone()[0])
-            finally:
-                con.close()
+            # 只读 parquet footer 取行数（DEF-20261208-04 H13：原来的
+            # `SELECT count(*) FROM read_parquet(?)` 无 WHERE 被 H13 记成无界读；
+            # 这里连数据页都不读，比 count(*) 更省，语义相同「能不能读 / 有没有行」）
+            n = int(_pq.ParquetFile(str(found)).metadata.num_rows)
         except Exception as e:                                 # noqa: BLE001
             err = f"{type(e).__name__}: {e}"[:240]
         return judge_business("crypto", n_rows=n, err=err, plane=f"crypto 数据面 {found.name}")

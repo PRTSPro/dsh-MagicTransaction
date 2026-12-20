@@ -236,6 +236,15 @@ test('② 槽位距 now > maxCatchUpMinutes ⇒ 仍然不补（反向断言：�
 
     const state = JSON.parse(readFileSync(path.join(fx.stateDir, 'state.json'), 'utf8'))
     assert.equal(state.tasks['derive-1830'].lastRun?.status, 'skipped', '超窗要记 skipped 留痕')
+
+    // 🔴 2026-12-20（DEF-20261220-01）：超窗不补 = **明确告警 + 一条补数命令**（不能只有一句"不补"）
+    assert.match(log, /\[超窗漏跑·需人工补数\].*--catchup-since \d{8}/,
+      '超窗必须给出一条可执行的补数命令（--catchup-since <停摆起始日>）')
+    const alerts = readJsonl(path.join(fx.stateDir, 'alerts.jsonl'))
+      .filter((a) => a.task === 'derive-1830' && a.status === 'missed_over_window')
+    assert.equal(alerts.length, 1, '超窗漏跑要写 alerts.jsonl 一条（机器可读）')
+    assert.equal(alerts[0].missed, 1)
+    assert.match(alerts[0].catchupCommand, /--catchup-since \d{8}/)
   })
 })
 

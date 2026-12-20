@@ -910,7 +910,10 @@ def classify_short(path: Any = None, symbols: Sequence[str] | None = None, *, ne
         out["short"] = list(syms)
         return out
     try:
-        df = pd.read_parquet(p, columns=["ts_code", "time"])
+        df = pd.read_parquet(p, columns=["ts_code", "time"],
+                             filters=[("ts_code", "in", sorted(set(syms)))])
+        # 受控读（DEF-20261208-04）：只读 `ts_code`/`time` 两列 + 把标的集合下推成
+        # parquet 谓词（等价 SQL `WHERE ts_code IN (…)`）——不是无界读。
     except Exception:                                          # noqa: BLE001
         out["kinds"] = {s: "EMPTY" for s in syms}
         out["short"] = list(syms)

@@ -1241,6 +1241,16 @@ GATES = [
      "L4 registration.code_sha256 绑定当前 .py · L5 迭代版不许自称 registered；"
      "SQL 裸数字只列 WARN；`--self-test` 7 例变异实证（~1s）",
      True),
+    # 🔴 2026-12-20 新增（DEF-20261220-01）：**调度引擎存活** —— data-daily 调度引擎 12-16 02:36
+    #    启动后即死、5 天没人拉起，而所有既有判据都跑在链内（链停判据也停）⇒ 没有任何判据看它。
+    #    本域**独立于调度**：只读引擎自己的三份账（runs.jsonl 末条 endedAt / engine.lock pid /
+    #    scheduler.log 末行）。runs 连续 >24h 无记录 ⇒ 红；engine.lock 内 pid 已死或缺锁 ⇒ 红；
+    #    `--self-test` 含三红 + 2 边界（23.9h 过 / 24.1h 红）+ fail-closed（缺 runs 文件必红）。
+    ("调度引擎存活", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "调度引擎存活.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
+     "data-daily 调度引擎独立探活：runs.jsonl 最近一条 >24h ⇒ 红 · engine.lock 内 pid 已死/缺锁 ⇒ 红 · "
+     "scheduler.log 末行只报（归因）；只读、不依赖链内步骤；`--self-test` 三红 2 边界（~0.1s）",
+     True),
 ]
 
 
@@ -2202,6 +2212,9 @@ DOMAIN_CLASS: dict[str, str] = {
     # 2026-11-12：数据水位是**生产数据现状**判据（查库，与代码改动无因果）⇒ data；
     # 8s 级、不拖 `--sec/--dev`，只在 `--full/--affect/--only` 跑。
     "数据水位（九域）": "data",
+    # 🔴 2026-12-20（DEF-20261220-01）：调度引擎存活 = 生产运行现状（随时间漂移、与代码改动无因果）
+    #    ⇒ data 档：`--full/--affect/--only` 跑；10:00 轮首屏直接调同一脚本（不依赖门禁）。~0.1s。
+    "调度引擎存活": "data",
     # ── external（5）
     "内存红线（占用 ≤85%）": "external", "日更载体": "external", "备份域": "external", "实盘容器": "external",
     "磁盘水位": "external",
@@ -2414,6 +2427,11 @@ DOMAIN_INPUTS: dict = {
     #    ⚠️ 登记输入面 **只让这些域在改日历后被跑到**，不改任何判据逻辑、不放宽任何阈值
     #    （与 2026-11-05 仪表台/跨域 ledger 那两笔同形）。
     "日更编排（自检）": ["scripts/v2/日更机械.py", "元数据/交易日历.csv"],
+    # 🔴 2026-12-20（DEF-20261220-01）：**调度引擎存活**域没有"载体推得出"的输入面 ——
+    #    判据脚本自身 + data-daily 插件（引擎代码 tasks.json）+ 10:00 轮任务书（首屏调本判据）。
+    #    不登记 ⇒ 改引擎/任务书后 `--affect` 不会跑到本域（fail-closed 或静默不验）。
+    "调度引擎存活": ["scripts/v2/质检/调度引擎存活.py", "apps/dsh_data_daily",
+                 ".agents/prompts/每日运维_1000.md"],
     # 🔴 2026-10-30：夜间任务搬回 DSH schedule 后，**口径正本落 `.agents/prompts/*.md`**，
     #    判据（日更自动化体检 ④c/④d）读它、`schedule.json` 只是载体 ⇒ 这两类输入必须能触发本域，
     #    否则"改了任务书/判据却不跑该域 = 静默不验"（实测：--affect 对它们直接 rc=4 拒绝）。

@@ -222,8 +222,11 @@ def main(argv: list[str] | None = None) -> int:
     spec = intraday.load_spec(a.strategy)
     need = magic.live_need(spec)
     if a.bars_parquet:
-        import pandas as pd                                   # noqa: PLC0415
-        bars = pd.read_parquet(a.bars_parquet)
+        from . import bars_cache                             # noqa: PLC0415
+        # 经 bars_cache.load 读（受控入口：列/类型白名单 `_norm(where=…)`，DEF-20261208-04），
+        # 不在本文件另起一份无界 read_parquet。
+        bars = bars_cache.load(a.bars_parquet,
+                               bar_ms=int(spec.get("bar_ms") or bars_cache.BAR_MS))
     elif a.state:
         bars = _load_bars_from_cache(Path(a.state), spec)
     else:

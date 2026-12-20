@@ -8639,6 +8639,46 @@ def _selftest() -> int:
     finally:
         shutil.rmtree(_stm, ignore_errors=True)
 
+    # ㊱ `--catchup-since`（DEF-20261220-01）：缺日算法 / 顺序 / ISO 日期 / 负例
+    _cc_since = datetime(2026, 12, 16).date()
+    _cc_cal = {"2026-12-16", "2026-12-17", "2026-12-18", "2026-12-19", "2026-12-21"}
+    _cc_rows = [
+        {"domain": "biz", "measured": "2026-12-15", "expected": "2026-12-18", "verdict": "FAIL"},
+        {"domain": "crypto", "measured": "2026-12-14", "expected": "2026-12-19", "verdict": "FAIL"},
+        {"domain": "fut", "measured": "2026-12-18", "expected": "2026-12-18", "verdict": "PASS"},
+        {"domain": "rep", "measured": "2026-12-19", "expected": "2026-12-19", "verdict": "PASS"},
+        {"domain": "idx", "measured": "2026-12-18", "expected": "2026-12-18", "verdict": "PASS"},
+        {"domain": "etf", "measured": "2026-12-18", "expected": "2026-12-18", "verdict": "PASS"},
+        {"domain": "ann", "measured": "2026-12-18", "expected": "2026-12-18", "verdict": "PASS"},
+        {"domain": "fin", "measured": "2026-09-30", "expected": "20260930", "verdict": "PASS"},
+    ]
+    _cc = catchup_plan(_cc_since, _cc_rows, _cc_cal)
+    _cc_ids = [s["id"] for s in _cc]
+    _cc_by_id = {s["id"]: s for s in _cc}
+    chk("㊱a --catchup-since：biz 缺日 12-16..12-18（交易日过滤），a1m 的 --date 是逗号列表",
+        "a1m" in _cc_by_id and "20261216,20261217,20261218" in _cc_by_id["a1m"]["argv"],
+        _cc_ids)
+    chk("㊱b 计划顺序：a1m 在 c_raw 之前（源窗口从紧到松）",
+        "a1m" in _cc_by_id and "c_raw" in _cc_by_id
+        and _cc_ids.index("a1m") < _cc_ids.index("c_raw"), _cc_ids)
+    chk("㊱c 加密事实层 --date 用 ISO（date.fromisoformat 才认）",
+        "c_fact20261216" in _cc_by_id and "2026-12-16" in _cc_by_id["c_fact20261216"]["argv"],
+        _cc_by_id.get("c_fact20261216"))
+    _cc_late = catchup_plan(datetime(2026, 12, 19).date(), _cc_rows, _cc_cal)
+    _cc_late_ids = [s["id"] for s in _cc_late]
+    _cc_late_craw = next((s for s in _cc_late if s["id"] == "c_raw"), None)
+    chk("㊱d 负例：since 推到 12-19 ⇒ biz 不出 a1m，crypto 只补 12-19",
+        "a1m" not in _cc_late_ids and _cc_late_craw is not None
+        and "2026-12-19" in _cc_late_craw["argv"] and "2026-12-16" not in _cc_late_craw["argv"],
+        (_cc_late_ids, _cc_late_craw))
+    _cc_rows_ok = [dict(r, measured=r["expected"]) for r in _cc_rows]
+    chk("㊱e 正例：九域都到 expected ⇒ 计划为空（无缺日不补）",
+        catchup_plan(_cc_since, _cc_rows_ok, _cc_cal) == [], "")
+    chk("㊱f parse_catchup_since：两种写法都收，非法值 ⇒ None（bad_args）",
+        parse_catchup_since("20261216") == _cc_since
+        and parse_catchup_since("2026-12-16") == _cc_since
+        and parse_catchup_since("2026-13-40") is None and parse_catchup_since("") is None, "")
+
     print("  ==> 自检 " + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
@@ -8742,6 +8782,298 @@ def memory_gate(check=None) -> tuple[int, dict]:
     return 75, stats
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# `--catchup-since` 长停机补数入口（DEF-20261220-01；2026-12-20 老板拍板「建一等入口」）
+#
+# 场景：调度引擎停摆 N 天（12-16~12-20 实测 5 天），重启后「漏跑超补跑窗口 ⇒ 不补」，
+# 只能手工逐条补（2026-12-20 09:20 起手工跑 10 余条命令、1m 窗口差一天就永久丢）。
+# 本入口 = 一条命令出「按 数据水位 实测缺日」的补数计划（按源窗口从紧到松排序）并可执行：
+#     %PY% scripts\v2\日更机械.py --catchup-since 20261216 --dry-run
+#     %PY% scripts\v2\日更机械.py --catchup-since 20261216
+# 口径：
+#   · 缺日 = 数据水位 九域各自 (measured, expected] 与 >= since 的交集（A 股族过滤交易日，
+#     crypto/rep 用日历日）—— **不猜**，直接读 数据水位.py 的 --json 输出同口径；
+#   · 步骤 argv 与日更链同款（同一批脚本），顺序：A 股 1m（腾讯 800 根 ≈3.3 交易日，窗口最紧）
+#     → 复权/入库/派生/指标 → 指数/ETF/东财 → 公告 → 期货 → 研报 → 加密 raw/事实/重建 → 财务；
+#   · 每步持 `global` 写锁（别的写方在跑就排队等，缺省最多 2400s），持锁期间心跳照常；
+#   · 结果写 `_state\日更\补数_<stamp>.json`（**不带 `机械_` 前缀**：别被 `--status`/体检当日常轮）。
+# ══════════════════════════════════════════════════════════════════════════════
+
+CATCHUP_FREQS = "1m,5m,15m,30m,1h,4h,8h,1d"
+
+
+def parse_catchup_since(text):
+    """`--catchup-since` 的值 → date；接受 `YYYYMMDD` / `YYYY-MM-DD`，非法 ⇒ None（bad_args）。"""
+    s = str(text or "").strip()
+    for fmt in ("%Y%m%d", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _row_date(x):
+    """数据水位 的日期字段（`YYYYMMDD` 或 `YYYY-MM-DD`）→ date；解析不了 ⇒ None。"""
+    s = str(x or "").strip().replace("-", "")
+    if len(s) != 8 or not s.isdigit():
+        return None
+    try:
+        return datetime.strptime(s, "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
+def catchup_water_rows():
+    """跑 `数据水位.py --json` 取九域 measured/expected（只读；~25s）。失败 ⇒ (None, why)。"""
+    cmd = [PY, str(ROOT / "scripts" / "v2" / "质检" / "数据水位.py"), "--json"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=600)
+    except Exception as e:                                             # noqa: BLE001
+        return None, f"数据水位 起不来：{e}"
+    out = (r.stdout or "").strip()
+    try:
+        doc = json.loads(out)
+        rows = (doc.get("data") or {}).get("domains")
+        if not isinstance(rows, list) or not rows:
+            return None, "数据水位 输出缺 data.domains"
+        return rows, ""
+    except Exception as e:                                             # noqa: BLE001
+        return None, f"数据水位 输出不是合法 JSON：{e}；tail={out[-200:]!r}"
+
+
+def catchup_plan(since_d, rows, open_days):
+    """数据水位实测 → 补数步骤表（纯函数；自检直接喂夹具）。
+
+    open_days = ISO 字符串（`YYYY-MM-DD`）集合（交易日历），A 股族只在这些日上补。
+    每步 = dict(id, name, argv, timeout)。
+    """
+    by = {str(r.get("domain")): r for r in rows}
+
+    def missing(domain, *, calendar=False):
+        row = by.get(domain) or {}
+        m = _row_date(row.get("measured"))
+        e = _row_date(row.get("expected"))
+        if m is None or e is None:
+            return []
+        out = []
+        d = max(m + timedelta(days=1), since_d)
+        while d <= e:
+            if calendar or d.isoformat() in open_days:
+                out.append(d.strftime("%Y%m%d"))
+            d += timedelta(days=1)
+        return out
+
+    def iso(day):
+        return f"{day[:4]}-{day[4:6]}-{day[6:]}"
+
+    P = lambda *a: [PY, str(ROOT / "scripts" / "v2" / Path(*a))]           # noqa: E731
+    plan = []
+
+    biz = missing("biz")
+    if biz:
+        days = ",".join(biz)
+        first, last = biz[0], biz[-1]
+        plan += [
+            {"id": "a1m", "name": f"①分钟腾讯日更（{days}）",
+             "argv": P("落地", "分钟腾讯日更.py") + ["--date", days], "timeout": 3600},
+            {"id": "a3xdxr", "name": "③复权因子",
+             "argv": P("落地", "复权因子xdxr.py"), "timeout": 1800},
+            {"id": "a4biz", "name": "④复权入库 build-biz --auto",
+             "argv": [MDT, "build-biz", "--auto"], "timeout": 1800},
+        ]
+        for d in biz:
+            plan.append({"id": f"a5f{d}", "name": f"⑤派生频率落地 {d}",
+                         "argv": P("落地", "派生频率落地.py") + ["--date", d], "timeout": 1800})
+        plan += [
+            {"id": "a7indd", "name": f"⑦指标 day（{first}..{last}）",
+             "argv": [MDT, "build-ind", "--freq", "day", "--start", first, "--end", last],
+             "timeout": 1800},
+            {"id": "a7ind30", "name": f"⑦指标 30min（{first}..{last}）",
+             "argv": [MDT, "build-ind", "--freq", "30min", "--start", first, "--end", last],
+             "timeout": 1800},
+            {"id": "a6em", "name": f"⑥d 东财数据中心六族（{first}..{last}）",
+             "argv": P("落地", "东财落地.py") + ["--start", first, "--end", last], "timeout": 1200},
+        ]
+
+    idx = missing("idx")
+    if idx:
+        plan.append({"id": "a6idx", "name": f"⑥指数日线腾讯（{','.join(idx)}）",
+                     "argv": P("落地", "指数日线腾讯.py") + ["--日期", ",".join(idx)],
+                     "timeout": 900})
+
+    etf = missing("etf")
+    if etf:
+        plan.append({"id": "a6etf", "name": "⑥c ETF 日线",
+                     "argv": P("落地", "ETF日更.py"), "timeout": 1200})
+
+    ann = missing("ann")
+    if ann:
+        plan.append({"id": "a8ann", "name": f"⑧公告日更（{ann[0]}..{ann[-1]}）",
+                     "argv": P("落地", "公告日更.py") + ["--起", ann[0], "--止", ann[-1],
+                                                  "--md-limit", "1200"], "timeout": 2400})
+        plan.append({"id": "a8ann_ev", "name": "⑧公告事件派生",
+                     "argv": P("落地", "公告事件派生.py"), "timeout": 900})
+
+    fut = missing("fut")
+    if fut:
+        plan.append({"id": "fut", "name": f"期货日更（{iso(fut[0])}..{iso(fut[-1])}）",
+                     "argv": P("落地", "期货日更.py") + ["--since", iso(fut[0]), "--until", iso(fut[-1])],
+                     "timeout": 3600})
+
+    rep = missing("rep", calendar=True)
+    if rep:
+        plan.append({"id": "rep", "name": f"研报日更（{iso(rep[0])}..{iso(rep[-1])}）",
+                     "argv": P("落地", "研报日更.py") + ["--start", iso(rep[0]), "--end", iso(rep[-1])],
+                     "timeout": 2400})
+
+    crypto = missing("crypto", calendar=True)
+    if crypto:
+        c0, c1 = iso(crypto[0]), iso(crypto[-1])
+        plan.append({"id": "c_raw", "name": f"加密 raw-only（{c0}..{c1}，8 档）",
+                     "argv": P("落地", "加密日更.py") + [
+                         "--raw-only", "--symbols", "all", "--freqs", CATCHUP_FREQS,
+                         "--start", c0, "--end", c1, "--budget", "7320"], "timeout": 8220})
+        for d in crypto:
+            plan.append({"id": f"c_fact{d}", "name": f"加密事实层（--from-raw --date {iso(d)}）",
+                         "argv": P("落地", "加密事实层.py") + ["--from-raw", "--date", iso(d)],
+                         "timeout": 1800})
+        plan.append({"id": "c_plan", "name": "加密期望清单（--plan --refresh-inventory）",
+                     "argv": P("落地", "加密事实层.py") + ["--plan", "--refresh-inventory"],
+                     "timeout": 900})
+        plan.append({"id": "c_daysrc", "name": "加密 day_source 台账（--emit-day-source）",
+                     "argv": P("落地", "加密事实层.py") + ["--emit-day-source"], "timeout": 600})
+        for d in crypto:
+            plan.append({"id": f"c_load{d}", "name": f"加密入库（--load-day {iso(d)}）",
+                         "argv": P("落地", "加密重建.py") + ["--load-day", iso(d)],
+                         "timeout": 900})
+
+    fin_row = by.get("fin") or {}
+    if str(fin_row.get("verdict")) == "FAIL":
+        plan.append({"id": "fin", "name": "⑧财务免费源日更",
+                     "argv": P("落地", "财务免费源日更.py"), "timeout": 2400})
+        plan.append({"id": "fin_ind", "name": "⑧财务指标工厂",
+                     "argv": P("落地", "财务指标工厂.py"), "timeout": 1800})
+
+    return plan
+
+
+def run_catchup_since(since_text, *, dry_run=False, as_json=False, priority=50,
+                      only=None, skip=None):
+    """`--catchup-since` 的**一等入口**实现：出计划（--dry-run）或持锁顺序执行。
+
+    rc：0 = 全部步 rc=0（或无缺日）；1 = 有步失败；2 = bad_args；3 = 拿不到写锁（未执行）。
+    """
+    from _cli import emit_envelope as _emit_env   # noqa: PLC0415（D3：envelope 只许一份实现）
+    since_d = parse_catchup_since(since_text)
+    if since_d is None:
+        print(f"bad_args：--catchup-since {since_text!r} 不是 YYYYMMDD / YYYY-MM-DD", file=sys.stderr)
+        return 2
+    now = datetime.now()
+    if since_d > now.date():
+        print(f"bad_args：--catchup-since {since_d} 在未来（今天 {now.date()}）", file=sys.stderr)
+        return 2
+    rows, err = catchup_water_rows()
+    if rows is None:
+        print(f"✗ 取 数据水位 失败：{err}", file=sys.stderr)
+        return 1
+    try:
+        sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+        import 交易日历 as _calmod  # noqa: PLC0415
+        _cal = _calmod.load_calendar_or_exit(cmd="日更机械 --catchup-since")
+        open_days = {f"{s[:4]}-{s[4:6]}-{s[6:8]}" for s in _calmod.open_days(_cal)}
+    except SystemExit as e:
+        return int(e.code or 1)
+    plan = catchup_plan(since_d, rows, open_days)
+    _only = {x for x in (only or "").split(",") if x}
+    _skip = {x for x in (skip or "").split(",") if x}
+    if _only:
+        plan = [s for s in plan if s["id"] in _only or any(s["id"].startswith(o) for o in _only)]
+    if _skip:
+        plan = [s for s in plan if s["id"] not in _skip]
+
+    print("=" * 88)
+    print(f"日更机械 --catchup-since {since_d}  {now:%Y-%m-%d %H:%M:%S}  共 {len(plan)} 步")
+    print("  数据水位（同口径实测）：")
+    for r in rows:
+        print(f"    {str(r.get('domain')):<8} measured={str(r.get('measured')):<12}"
+              f" expected={str(r.get('expected')):<12} {r.get('verdict')}")
+    for i, st in enumerate(plan, 1):
+        print(f"  [{i:>2}] {st['id']:<16} {st['name']}  (timeout {st['timeout']}s)")
+        print(f"       {subprocess.list2cmdline(st['argv'])}")
+
+    if dry_run:
+        print("\n（--dry-run：只看计划，未执行任何步）")
+        if as_json:
+            _emit_env("日更机械 --catchup-since", True,
+                      data={"since": str(since_d), "dry_run": True, "steps": plan})
+        return 0
+
+    if not plan:
+        print("✅ 无缺日：数据水位 九域都在 expected 上（since 起没有缺日）⇒ 无需补数")
+        if as_json:
+            _emit_env("日更机械 --catchup-since", True,
+                      data={"since": str(since_d), "steps": [], "verdict": "NO_GAP"})
+        return 0
+
+    _mrc, _ = memory_gate()
+    if _mrc:
+        return _mrc
+
+    set_lock_key("global")
+    res = acquire_queued(name="catchup-since", phase="catchup", priority=priority,
+                         max_wait=phase_wait_budget("catchup", None),
+                         yield_max=DEFAULT_YIELD_S, poll=POLL_S,
+                         check_external=lambda k="global": other_writer_running() + lockfile_holders(k))
+    if not res["ok"]:
+        print(f"✗ 拿不到写锁（{res.get('why')}）⇒ 未执行任何步，rc=3", file=sys.stderr)
+        return 3
+    print(f"  ✓ 拿到写锁（priority={priority}，等待 {res.get('waited')}s）", flush=True)
+    hb = LockHeartbeat(token=res.get("token")).start()
+    env = build_step_env("global")
+    started = datetime.now()
+    t_all = time.time()
+    results = []
+    try:
+        for i, st in enumerate(plan, 1):
+            t0 = time.time()
+            print(f"\n▶ [{i}/{len(plan)}] {st['id']} {st['name']}", flush=True)
+            print("   " + subprocess.list2cmdline(st["argv"]), flush=True)
+            try:
+                rc = subprocess.run(st["argv"], cwd=str(ROOT), env=env).returncode
+            except Exception as e:                                     # noqa: BLE001
+                rc = 125
+                print(f"  启动失败：{type(e).__name__}: {e}", file=sys.stderr)
+            el = round(time.time() - t0, 1)
+            results.append({**st, "rc": rc, "elapsed_s": el})
+            print(f"  ⇒ {st['id']} rc={rc}  {el}s", flush=True)
+    finally:
+        hb.stop()
+        release_lock(res.get("token"))
+
+    elapsed = round(time.time() - t_all, 1)
+    failed = [r["id"] for r in results if r.get("rc") != 0]
+    verdict = "PASS" if not failed else "FAIL"
+    stamp = started.strftime("%Y%m%d-%H%M%S")
+    lp = STATE / f"补数_{stamp}.json"
+    try:
+        _atomic_write_json(lp, {
+            "schema": 1, "since": str(since_d),
+            "started": started.isoformat(timespec="seconds"),
+            "elapsed_s": elapsed, "verdict": verdict, "failed": failed, "steps": results})
+    except Exception as e:                                             # noqa: BLE001
+        print(f"⚠️ 补数台账写入失败：{e}")
+    print("=" * 88)
+    print(f"补数结论 {verdict}：{len(results) - len(failed)}/{len(results)} 步 rc=0"
+          + (f"；失败 {failed}" if failed else "") + f"；耗时 {elapsed}s；台账：{lp}")
+    if as_json:
+        _emit_env("日更机械 --catchup-since", not failed,
+                  data={"since": str(since_d), "verdict": verdict, "failed": failed,
+                        "steps": results, "ledger": str(lp)})
+    return 0 if not failed else 1
+
+
 def main() -> int:
     _force_utf8()          # 🔴 必须最先：否则 GBK 控制台/管道下打印 ⏳ 会崩（见 _force_utf8 的事故注）
     from _cli import emit_envelope as _emit_env   # noqa: PLC0415（D3：envelope 只许一份实现）
@@ -8836,6 +9168,9 @@ def main() -> int:
                     # 这条潜伏至今 —— 因为从来没人跑过本脚本的 `--help`；现已纳入体检 ⑧ 判据）。
                     help="忽略内存红线前置自检（**只在确认机器状态可控时用**；默认必须过 85%% 红线）")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--catchup-since", default=None, metavar="YYYYMMDD",
+                    help="长停机补数一等入口（DEF-20261220-01）：按 数据水位 实测缺日，出"
+                         "「按源窗口从紧到松」的补数计划并持锁顺序执行；配 --dry-run 只看计划")
     try:
         a = ap.parse_args()
     except SystemExit as e:
@@ -8851,6 +9186,11 @@ def main() -> int:
 
     if a.self_test:
         return _selftest()
+
+    if a.catchup_since is not None:
+        return run_catchup_since(a.catchup_since, dry_run=a.dry_run, as_json=a.json,
+                                 priority=(a.priority if a.priority else 50),
+                                 only=a.only, skip=a.skip)
 
     if a.plan:
         return show_plan(as_json=a.json)
