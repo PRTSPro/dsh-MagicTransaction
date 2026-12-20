@@ -103,6 +103,77 @@ META_COLS = ("symbol", "base_asset", "quote_asset", "contract_type", "underlying
 KLINE_COLS = ("symbol", "date", "open", "high", "low", "close", "volume",
               "quote_volume", "trades", "src", "session_marker", "fetched_at")
 
+#: 源侧「已知不可用」登记表（DEF-20261209-01）：`symbol → {code, first_seen, last_seen, evidence}`。
+#: 只登记源侧**自己声明**的 `-1122 Invalid symbol status`；其它取数错误（超时/5xx/限频）照旧判死。
+#: 每轮仍会重试全部登记标的：一旦取数成功（恢复）⇒ **自动摘除**并在台账留痕（不许变成永久屏蔽）。
+UNAVAIL_PATH = ROOT / "_state" / "tradfi" / "known_unavailable.json"
+
+
+def is_source_unavailable(msg: str) -> bool:
+    """源侧自己声明「该标的当前不可用」的**唯一**形态：HTTP 400 + `-1122 Invalid symbol status`。
+
+    负例（必须仍判死，不许一刀切吞错）：超时 / HTTP 5xx / 限频 / 其它错误码 ⇒ False。
+    """
+    s = str(msg or "")
+    return ("-1122" in s) or ("Invalid symbol status" in s)
+
+
+def classify_fetch_errors(errs: list[dict], known: dict, run_day: str):
+    """把取数错误分成「源侧不可用（登记/续期）」与「真失败（仍判死）」。
+
+    返回 `(still_errs, known_new, skipped)`：
+      · `still_errs` = 非 -1122 的错误 ⇒ 调用方照旧 `return 1`（负例钉住）；
+      · `known_new` = 合并后的登记表（`first_seen` **保持首次**，`last_seen` 刷新）；
+      · `skipped` = 本轮因源侧不可用而跳过的条目（含 first_seen，供台账点名）。
+    """
+    still: list[dict] = []
+    out = dict(known or {})
+    skipped: list[dict] = []
+    for e in (errs or []):
+        sym = str(e.get("symbol") or "")
+        if sym and is_source_unavailable(e.get("error", "")):
+            prev = out.get(sym) or {}
+            rec = {"code": -1122,
+                   "first_seen": prev.get("first_seen") or run_day,
+                   "last_seen": run_day,
+                   "evidence": str(e.get("error") or "")[:200]}
+            out[sym] = rec
+            skipped.append({"symbol": sym, **rec})
+        else:
+            still.append(e)
+    return still, out, skipped
+
+
+def apply_recovered(known: dict, ok_symbols: list[str]) -> tuple[dict, list[str]]:
+    """登记表里**本轮取数成功**的标的 ⇒ 自动摘除（恢复），返回 `(登记表, 恢复名单)`。"""
+    ok = set(ok_symbols or ())
+    recovered = sorted(s for s in (known or {}) if s in ok)
+    out = {s: v for s, v in (known or {}).items() if s not in ok}
+    return out, recovered
+
+
+def _load_unavail(path: Path | None = None) -> dict:
+    """读登记表；缺文件/坏 JSON ⇒ **空表**（fail-closed：不许因为读坏了就吞掉取数错误）。"""
+    p = Path(path) if path is not None else UNAVAIL_PATH
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        syms = doc.get("symbols") if isinstance(doc, dict) else None
+        return dict(syms) if isinstance(syms, dict) else {}
+    except Exception:                                      # noqa: BLE001
+        return {}
+
+
+def _save_unavail(known: dict, path: Path | None = None) -> None:
+    p = Path(path) if path is not None else UNAVAIL_PATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    doc = {"schema": 1,
+           "updated_at": datetime.now(_UTC).replace(tzinfo=None).isoformat(timespec="seconds"),
+           "note": "源侧 -1122 Invalid symbol status 登记（DEF-20261209-01）；恢复（取数成功）即摘除",
+           "symbols": known or {}}
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+
 
 # ---------------------------------------------------------------- 纯函数（自检覆盖）
 def utc_today() -> date:
@@ -254,6 +325,7 @@ def fetch_klines(http, symbols: list[dict], *, backfill: bool, start: date, end:
         end_dt = now
     by_day: dict[date, list[dict]] = {}
     errs: list[dict] = []
+    ok_syms: list[str] = []
     fetched_at = now.replace(tzinfo=None)
     for i, m in enumerate(symbols, 1):
         sym = m["symbol"]
@@ -269,6 +341,7 @@ def fetch_klines(http, symbols: list[dict], *, backfill: bool, start: date, end:
                 s_dt = datetime.combine(start, dtime.min, tzinfo=_UTC)
             rows = CS.binance_klines(http, sym, "1d", s_dt, end_dt, market="um",
                                      limit=500, raw_key=f"{sym}.klines.1d")
+            ok_syms.append(sym)
             for r in kline_rows_of(sym, rows, fetched_at):
                 by_day.setdefault(r["date"], []).append(r)
         except Exception as e:  # noqa: BLE001
@@ -279,7 +352,7 @@ def fetch_klines(http, symbols: list[dict], *, backfill: bool, start: date, end:
         if i % 25 == 0 or i == len(symbols):
             print(f"  取数 {i}/{len(symbols)}；数据日 {len(by_day)}；错误 {len(errs)}；"
                   f"weight={http.weight_used}", flush=True)
-    return by_day, errs
+    return by_day, errs, ok_syms
 
 
 # ---------------------------------------------------------------- 业务层
@@ -434,6 +507,31 @@ def self_test() -> int:
     case("kline_rows_of 正常行打 normal",
          krows[0]["session_marker"] == "normal")
 
+    # 🔴 DEF-20261209-01：源侧 -1122 不可用登记（正例 / 负例 / 恢复）
+    _e1122 = {"symbol": "ANDDUSDT",
+              "error": "CryptoSourceError: um:ANDDUSDT klines 返回 HTTP 400："
+                       "{\"code\":-1122,\"msg\":\"Invalid symbol status.\"}"}
+    _etimeout = {"symbol": "XAUUSDT", "error": "TimeoutError: timed out"}
+    case("is_source_unavailable 认 -1122", is_source_unavailable(_e1122["error"]))
+    case("is_source_unavailable 不认超时（负例：照旧判死）",
+         not is_source_unavailable(_etimeout["error"]))
+    _still, _known1, _skipped = classify_fetch_errors([_e1122, _etimeout], {}, "2026-12-20")
+    case("classify：-1122 登记并跳过，首次见日写今天",
+         len(_skipped) == 1 and _skipped[0]["symbol"] == "ANDDUSDT"
+         and _known1["ANDDUSDT"]["first_seen"] == "2026-12-20"
+         and _skipped[0]["first_seen"] == "2026-12-20")
+    case("classify 负例：超时仍进 still（不许一刀切吞错）",
+         len(_still) == 1 and _still[0]["symbol"] == "XAUUSDT")
+    _s2, _known2, _sk2 = classify_fetch_errors([_e1122], _known1, "2026-12-21")
+    case("classify 续期：first_seen 保持首次、last_seen 刷新",
+         _known2["ANDDUSDT"]["first_seen"] == "2026-12-20"
+         and _known2["ANDDUSDT"]["last_seen"] == "2026-12-21")
+    _rec2, _recov = apply_recovered(_known2, ["ANDDUSDT"])
+    case("恢复：取数成功即自动摘除", _rec2 == {} and _recov == ["ANDDUSDT"])
+    _rec3, _recov3 = apply_recovered(_known2, ["XAUUSDT"])
+    case("未恢复：不在成功名单就不摘除",
+         "ANDDUSDT" in _rec3 and _recov3 == [])
+
     ok = sum(1 for _n, c, _d in ck if c)
     for n, c, d in ck:
         print(f"  {'✓' if c else '✗'} {n}" + (f"（{d}）" if d and not c else ""))
@@ -508,6 +606,8 @@ def main(argv: list[str]) -> int:
     con.execute("SET autoinstall_known_extensions=false")
     con.execute("SET autoload_known_extensions=false")
     try:
+        skipped: list[dict] = []
+        recovered: list[str] = []
         # ① 元数据
         if a.from_fact:
             latest = latest_meta_fact()
@@ -560,10 +660,24 @@ def main(argv: list[str]) -> int:
             d0 = min((r["date"] for r in rows), default=start_day)
             d1 = max((r["date"] for r in rows), default=end_day)
         else:
-            by_day, errs = fetch_klines(http, symbols, backfill=bool(a.backfill),
-                                        start=start_day, end=end_day, pause_s=float(a.pause))
-            if errs:
-                print(f"[fail] 取数失败 {len(errs)} 只：{json.dumps(errs[:5], ensure_ascii=False)}",
+            by_day, errs, ok_syms = fetch_klines(http, symbols, backfill=bool(a.backfill),
+                                                start=start_day, end=end_day,
+                                                pause_s=float(a.pause))
+            # 🔴 DEF-20261209-01：源侧自己声明「-1122 Invalid symbol status」的标的 ⇒ 登记 + 点名跳过，
+            #    **不判死整步**（其余标的照常落盘）；其它错误（超时/5xx/限频）仍走 errs ⇒ rc=1。
+            _known = _load_unavail()
+            still, _known, skipped = classify_fetch_errors(errs, _known, str(run_day))
+            _known, recovered = apply_recovered(_known, ok_syms)
+            _save_unavail(_known)
+            if skipped:
+                _txt = "、".join(f"{s['symbol']}（首次见 {s['first_seen']}）" for s in skipped)
+                print(f"[skip] 源侧不可用 {len(skipped)} 只（HTTP 400 -1122 Invalid symbol status）⇒ "
+                      f"登记并跳过，不判死：{_txt}", flush=True)
+            if recovered:
+                print(f"[recover] 原登记「源侧不可用」已恢复 {len(recovered)} 只（本轮取数成功）⇒ "
+                      f"从登记表摘除：{', '.join(recovered)}", flush=True)
+            if still:
+                print(f"[fail] 取数失败 {len(still)} 只：{json.dumps(still[:5], ensure_ascii=False)}",
                       file=sys.stderr)
                 return 1
             if not by_day:
@@ -588,7 +702,8 @@ def main(argv: list[str]) -> int:
                "fact_rows": len(rows), "date_from": str(d0), "date_to": str(d1),
                "lake": loaded, "raw": {"domain": RAW_DOMAIN, "files": http.raw_files,
                                       "chunks": http.raw_written, "failed": http.raw_failed},
-               "errors": 0}
+               "errors": 0,
+               "skipped_source_unavailable": skipped, "recovered_symbols": recovered}
         if a.json:
             emit_envelope(CMD, True, out)
         else:
