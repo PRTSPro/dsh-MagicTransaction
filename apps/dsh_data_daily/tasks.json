@@ -440,11 +440,11 @@
     },
     {
       "id": "backup-auto",
-      "title": "快照自动备份（每天 23:30）",
+      "title": "快照自动备份（每天 23:40）",
       "enabled": true,
       "schedule": {
         "kind": "cron",
-        "expr": "30 23 * * *"
+        "expr": "40 23 * * *"
       },
       "command": {
         "exe": "E:\\A-data\\scripts\\md_tools\\target\\release\\md_tools.exe",
@@ -472,7 +472,7 @@
         "fail"
       ],
       "stdoutTailKiB": 128,
-      "doc": "原 Windows 任务「A-data backup auto」（每 2 小时）⇒ 老板改成一天一次；`--min-interval 1440` = 策略下限（backup.rs:3711 一天一份），无变化时秒级返回不产出快照"
+      "doc": "原 Windows 任务「A-data backup auto」（每 2 小时）⇒ 老板改成一天一次；`--min-interval 1440` = 策略下限（backup.rs:3711 一天一份），无变化时秒级返回不产出快照。2026-12-20（DEF-20261209-03）：cron 30 23 → 40 23 —— 上次快照目录 mtime ≈23:31，次日 23:30 只差 1438.6min < 1440 会被节流（实测 12-08 整天无快照）；23:40 跨过 1440 下限且不与 03:30 rawbackfill / 08:30 crypto-batch 冲突"
     },
     {
       "id": "backup-raw",

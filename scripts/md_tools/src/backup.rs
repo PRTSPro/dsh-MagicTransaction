@@ -3812,7 +3812,9 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     (None, _) => "pid 不可知（老格式锁文件）".to_string(),
                 };
                 let msg = format!(
-                    "另一个 backup 正在打快照：{holder_txt} ⇒ 背压 skip（不抢锁；锚点由它记录）。\
+                    "另一个 backup 正在打快照：{holder_txt} ⇒ 背压 skip（不抢锁）。\
+                     ⚠ 对方若走 throttled/unchanged 分支跳过**不会**记录锚点 ⇒ 若 24h 内仍无新快照，\
+                     人工 `md_tools backup snapshot`（DEF-20261209-03）。\
                      ⚠ 它期间占着 md_tools.exe ⇒ `build.py build --release` 会 LNK1104（已知陷阱 #15）\
                      —— 要编译就等它跑完或先结束它"
                 );
