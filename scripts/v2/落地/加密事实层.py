@@ -1937,6 +1937,16 @@ def _pq_rows(p: Path) -> int:
 #     "实测说了算"，等于**用数据给台账背书**（老板与 lead 都明确不许）。
 # ---------------------------------------------------------------------------
 _GAP_DELTA_KINDS: tuple[str, ...] = ("raw_only", "raw_fuller")
+#: DEF-20261220-02 ①（2026-12-20 Leader 授权「按你推荐的方式」）：`raw_short` 的后置合并写
+#: 扩张重标 kind。语义 = **旧库侧（`_meta.source_kind='lake_baseline'`）在「事实层 ⊇ 账本」的
+#: 合并写（mark 修复 / 归档源叠加层）之后比旧库更全**。证据 = `_meta.ledger_gap_attested`
+#: （2026-11-20 老板签字的 F5 分支 3：gap == fact − lake_rows、reason ∈ LEDGER_GAP_REASONS、
+#: `_meta.rows == fact`）+ 刷新时实读 fact footer。证据不全 ⇒ **不重标**（仍 raw_short、判据照旧红）。
+#: 不写成 `raw_fuller`：那个 kind 的 F5/F10 口径要求 `source_kind == 'raw'`（raw 版），
+#: 这些单元是 `lake_baseline` 合并写，写 raw_fuller 会把 F5 整片打红（语义也不对）。
+MERGED_FULLER_KIND: str = "baseline_merged_fuller"
+#: `refresh_conflict_deltas()` 重算 delta 的 kind（新 kind 也要持续跟事实层同步）。
+_GAP_DELTA_KINDS = ("raw_only", "raw_fuller", MERGED_FULLER_KIND)
 
 
 def _fact_unit_rows(ds: str, fq: str, day: str, root: Path | None = None) -> int | None:
@@ -1953,14 +1963,23 @@ def _fact_unit_rows(ds: str, fq: str, day: str, root: Path | None = None) -> int
 
 def refresh_conflict_deltas(cdoc: dict, *, root: Path | None = None,
                             kinds: tuple[str, ...] = _GAP_DELTA_KINDS) -> dict:
-    r"""把差异账本里 `raw_only` / `raw_fuller` 的 `delta` 重算成「事实层 − 旧库」。
+    r"""把差异账本里 `raw_only` / `raw_fuller` / `baseline_merged_fuller` 的 `delta` 重算成
+    「事实层 − 旧库」；并做 DEF-20261220-02 ① 的 `raw_short` 证据重标。
 
-    只动这两类：它们是 `加密重建.py::day_verdict()` 里唯一会拿 `delta` 做**严格相等**的
-    kind（`raw_short` 走"行数本应相等"分支、`raw_half_shard` 不看 delta）。
-    `raw_rows`/`lake_rows`/`kind`/`detail` 一律不动；新写 `fact_rows` 与 `delta_basis` 留痕。
+    ① `delta` 重算：这三类是 `加密重建.py::day_verdict()` 里会拿 `delta` 做**严格相等**的
+       kind（`raw_short` 走"行数本应相等"分支、`raw_half_shard` 不看 delta）。
+       `raw_rows`/`lake_rows`/`kind`/`detail` 一律不动；新写 `fact_rows` 与 `delta_basis` 留痕。
+    ② **`raw_short` → `baseline_merged_fuller` 重标**（2026-12-20，Leader 授权）：
+       360 条 funding `raw_short` 是 REST 回放段的结构性短（raw_rows < lake_rows），之后
+       「事实层 ⊇ 账本」的合并写（mark 修复 / 归档源叠加层）把事实层扩得比旧库大
+       （fact_rows > lake_rows）。当且仅当 `_meta.ledger_gap_attested` **五条全成立**
+       （dict；`gap == fact_rows − lake_rows` 现场重算；`reason ∈ LEDGER_GAP_REASONS`；
+       `_meta.rows == fact_rows`；`fact > lake_rows`）⇒ 重标 `baseline_merged_fuller`，
+       带 `reclassified_from='raw_short'` + `reclass_evidence` 快照。证据不全 ⇒ **不动**
+       （仍 raw_short，对拍照旧判红 —— 不是"大就绿"）。
 
-    返回 `{checked, changed, skipped_no_fact, by_kind, samples}` —— `changed` 为 0 表示
-    台账已经是新口径（幂等，可反复跑）。
+    返回 `{checked, changed, skipped_no_fact, by_kind, samples, reclassified,
+    reclassified_samples}` —— `changed` 为 0 表示台账已经是新口径（幂等，可反复跑）。
     """
     items = cdoc.get("items") or []
     checked = changed = skipped = 0
@@ -1992,8 +2011,59 @@ def refresh_conflict_deltas(cdoc: dict, *, root: Path | None = None,
             samples.append({"dataset": ds, "freq": fq, "day": day, "kind": kind,
                             "raw_rows": it.get("raw_rows"), "lake_rows": lake,
                             "fact_rows": int(fact), "delta": new_delta})
+    # ---- ② `raw_short` 的后置合并写扩张重标（DEF-20261220-02 ①） ----
+    reclassified = 0
+    r_samples: list[dict] = []
+    for it in items:
+        if str(it.get("kind") or "") != "raw_short":
+            continue
+        ds = str(it.get("dataset") or "")
+        fq = str(it.get("freq") or "")
+        day = str(it.get("day") or "")[:10]
+        fact = _fact_unit_rows(ds, fq, day, root)
+        lake = int(it.get("lake_rows") or 0)
+        if fact is None or int(fact) <= lake:
+            continue
+        md = _meta_doc(ds, fq, day, root) or {}
+        att = md.get("ledger_gap_attested")
+        if not isinstance(att, dict):
+            continue
+        try:
+            att_gap = int(att.get("gap"))
+            meta_rows = int(md.get("rows"))
+        except Exception:                                        # noqa: BLE001
+            continue
+        if (att_gap != int(fact) - lake
+                or str(att.get("reason") or "") not in LEDGER_GAP_REASONS
+                or meta_rows != int(fact)):
+            continue                     # 证据不满足 ⇒ 不重标（仍 raw_short）
+        it["reclassified_from"] = "raw_short"
+        it["kind"] = MERGED_FULLER_KIND
+        it["fact_rows"] = int(fact)
+        it["delta"] = int(fact) - lake
+        it["delta_basis"] = "fact_all_periods"
+        it["reclassified_at"] = _now()
+        it["reclass_evidence"] = {
+            "source_kind": md.get("source_kind"),
+            "meta_generated_at": md.get("generated_at"),
+            "meta_rows": meta_rows,
+            "ledger_gap_attested": att,
+            "raw_rows_old": it.get("raw_rows"),
+            "lake_rows": lake,
+            "fact_rows": int(fact),
+            "authority": "DEF-20261220-02 ① / Leader 2026-12-20 授权",
+        }
+        reclassified += 1
+        changed += 1
+        by_kind[MERGED_FULLER_KIND] = by_kind.get(MERGED_FULLER_KIND, 0) + 1
+        if len(r_samples) < 5:
+            r_samples.append({"dataset": ds, "freq": fq, "day": day,
+                              "from": "raw_short", "to": MERGED_FULLER_KIND,
+                              "lake_rows": lake, "fact_rows": int(fact),
+                              "gap_reason": att.get("reason")})
     return {"checked": checked, "changed": changed, "skipped_no_fact": skipped,
-            "by_kind": by_kind, "samples": samples}
+            "by_kind": by_kind, "samples": samples,
+            "reclassified": reclassified, "reclassified_samples": r_samples}
 
 
 # ---------------------------------------------------------------------------
@@ -5441,6 +5511,64 @@ def self_test() -> int:
             chk("㉗e 事实层没有该日档 ⇒ 跳过不猜（delta 原样、计入 skipped_no_fact）",
                 _r27c["skipped_no_fact"] == 1 and _d27c["items"][0].get("delta") == 12528,
                 f"实得 skipped={_r27c['skipped_no_fact']} / delta={_d27c['items'][0].get('delta')}")
+
+            # ㉗f~i（DEF-20261220-02 ①）：`raw_short` 的后置合并写扩张 **有 ledger_gap_attested 证据才重标**；
+            #   缺证据 / gap 对不上 ⇒ 不得重标（负例）。重标带 reclassified_from + reclass_evidence 快照，幂等。
+            _p27f = fact_path("funding", "", "2026-11-03", _root27)
+            _p27f.parent.mkdir(parents=True, exist_ok=True)
+            if _p27f.exists():
+                _p27f.unlink()
+            _c27.execute(
+                f"COPY (SELECT 'AAAUSDT' AS symbol, TIMESTAMP '2026-11-03 00:00:00' AS funding_time, "
+                f"0.0001 AS funding_rate, 100.0 AS mark_price FROM range(5)) "
+                f"TO '{_p27f.as_posix()}' (FORMAT PARQUET)")
+
+            def _rawshort27() -> dict:
+                return {"dataset": "funding", "freq": "", "day": "2026-11-03",
+                        "kind": "raw_short", "raw_rows": 3, "lake_rows": 4, "delta": -1}
+
+            def _meta27(att) -> None:
+                mp = meta_path("funding", "", "2026-11-03", _root27)
+                mp.parent.mkdir(parents=True, exist_ok=True)
+                mp.write_text(json.dumps({
+                    "source_kind": "lake_baseline", "rows": 5, "generated_at": "2026-11-20 07:00:00",
+                    **({"ledger_gap_attested": att} if att is not None else {})},
+                    ensure_ascii=False), encoding="utf-8")
+
+            _meta27({"gap": 1, "reason": "source_window_expired",
+                     "by": "attest-ledger-gap", "at": "2026-11-20 08:12:12"})
+            _d27f = {"items": [_rawshort27()]}
+            _r27f = refresh_conflict_deltas(_d27f, root=_root27)
+            _it27f = _d27f["items"][0]
+            chk("㉗f raw_short + fact>lake + ledger_gap_attested 自洽 ⇒ 重标 baseline_merged_fuller"
+                "（reclassified_from/证据快照/delta=fact−lake 齐）",
+                _it27f.get("kind") == MERGED_FULLER_KIND
+                and _it27f.get("reclassified_from") == "raw_short"
+                and _it27f.get("delta") == 1 and _it27f.get("fact_rows") == 5
+                and isinstance(_it27f.get("reclass_evidence"), dict)
+                and _r27f.get("reclassified") == 1,
+                f"实得 kind={_it27f.get('kind')} reclassified={_r27f.get('reclassified')} "
+                f"delta={_it27f.get('delta')}")
+            _r27f2 = refresh_conflict_deltas(_d27f, root=_root27)
+            chk("㉗g 重标后幂等：再跑一次 changed=0 / reclassified=0",
+                _r27f2["changed"] == 0 and _r27f2.get("reclassified") == 0,
+                f"实得 changed={_r27f2['changed']} reclassified={_r27f2.get('reclassified')}")
+            _meta27(None)                                        # 负例 1：无 attestation
+            _d27g = {"items": [_rawshort27()]}
+            _r27g = refresh_conflict_deltas(_d27g, root=_root27)
+            chk("㉗h 负例：无 ledger_gap_attested ⇒ 不重标（仍 raw_short、delta 原样）",
+                _d27g["items"][0].get("kind") == "raw_short"
+                and _d27g["items"][0].get("delta") == -1
+                and _r27g.get("reclassified") == 0,
+                f"实得 {_d27g['items'][0]}")
+            _meta27({"gap": 2, "reason": "source_window_expired",   # 负例 2：gap 现场重算=1 ≠ 2
+                     "by": "attest-ledger-gap"})
+            _d27h = {"items": [_rawshort27()]}
+            _r27h = refresh_conflict_deltas(_d27h, root=_root27)
+            chk("㉗i 负例：attestation gap 与现场重算不等 ⇒ 不重标（缺/假证据不算过）",
+                _d27h["items"][0].get("kind") == "raw_short"
+                and _r27h.get("reclassified") == 0,
+                f"实得 {_d27h['items'][0].get('kind')} reclassified={_r27h.get('reclassified')}")
             _c27.close()
     except Exception as e:                                       # noqa: BLE001
         fail += 1
@@ -5745,6 +5873,8 @@ LEDGER_GAP_REASONS: tuple[str, ...] = ("source_window_expired", "single_channel_
 _LEDGER_GAP_ROWS_COL: dict[str, str] = {
     "raw_short": "lake_rows", "raw_half_shard": "lake_rows",
     "raw_fuller": "raw_rows", "raw_only": "raw_rows",
+    # DEF-20261220-02 ①：重标 kind 是「旧库侧（lake_baseline）合并写后比旧库全」⇒ 账本侧取 lake_rows。
+    MERGED_FULLER_KIND: "lake_rows",
 }
 
 
@@ -5992,8 +6122,6 @@ def emit_day_source() -> dict:
         citems = cdoc.get("items") or []
     except Exception:                                            # noqa: BLE001
         citems = []
-    ckind = {(it.get("dataset"), it.get("freq") or "", it.get("day")): str(it.get("kind") or "")
-             for it in citems}
     # 🔴 DEF-20261120-10：台账 `delta` 先按「事实层（全部 period）− 旧库」刷新一次。
     #   必须在写 `day_source`（`emitted_at`）**之前**做：`加密事实层质检.py` 的陈旧判据要求
     #   `day_source.emitted_at >= source_conflicts.generated_at`，反了就会红。
@@ -6005,15 +6133,25 @@ def emit_day_source() -> dict:
             cdoc["generated_at"] = _now()
             atomic_write_json(CONFLICT_PATH, cdoc)
             print(f"  ℹ 差异账本 delta 改口径（含派生 period）：改 {_dr['changed']} 条"
-                  f" / 核对 {_dr['checked']} 条"
+                  f" / 核对 {_dr['checked']} 条（其中 raw_short→{MERGED_FULLER_KIND} "
+                  f"重标 {_dr.get('reclassified', 0)} 条）"
                   f"（{_dr['by_kind']}；无事实层跳过 {_dr['skipped_no_fact']} 条）⇒ "
                   f"{CONFLICT_PATH.name} 已重写")
             for _s in _dr.get("samples") or []:
                 print(f"      · {_s['dataset']}/{_s['freq'] or '-'}/{_s['day']} "
                       f"{_s['kind']}：raw {_s['raw_rows']} / lake {_s['lake_rows']} / "
                       f"事实层 {_s['fact_rows']:,} ⇒ delta {_s['delta']:+,}")
+            for _s in _dr.get("reclassified_samples") or []:
+                print(f"      · 重标 {_s['dataset']}/{_s['freq'] or '-'}/{_s['day']} "
+                      f"{_s['from']}→{_s['to']}：lake {_s['lake_rows']:,} / "
+                      f"事实层 {_s['fact_rows']:,}（gap 归因 {_s['gap_reason']}）")
         else:
             print(f"  ℹ 差异账本 delta 已是新口径（核对 {_dr['checked']} 条 / 无改动）")
+    # 🔴 DEF-20261220-02 ①：`refresh_conflict_deltas()` 可能**重标** kind（raw_short→
+    #   baseline_merged_fuller）⇒ `ckind` 必须在刷新**之后**再建，否则 day_source 仍写旧 kind
+    #   （F9「day_source 与差异账本逐条同步」会红 360 条 —— 2026-12-20 实跑当场抓到）。
+    ckind = {(it.get("dataset"), it.get("freq") or "", it.get("day")): str(it.get("kind") or "")
+             for it in citems}
     # 「原始层覆盖到的 (ds,fq,day)」—— 从**原始层窗口缓存**（`--plan` 写的）取，
     # 只用来区分 `source_skipped`（当天根本没分片）与 `raw_short`（有分片但不够）。
     _raw_covered: set[tuple[str, str, str]] = set()

@@ -971,14 +971,19 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report,
         #    是**单通道/旧库视图**（REST 窗口过期、归档月档把旧库没有的标的补回来、派生补粒度），
         #    事实层合法地比它多 ⇒ 差额有「算术 + 封闭枚举归因」attestation 的单元判绿；
         #    缺任一条件 ⇒ 回落下面的原严格等式（照旧红，缺证据不算过）。
-        _ledger3 = int((it.get("lake_rows") if kind in ("raw_short", "raw_half_shard")
+        #    🔴 DEF-20261220-02 ①（2026-12-20 Leader 授权）：`raw_short` 被 refresh 按同一份
+        #    `ledger_gap_attested` 证据重标成 `baseline_merged_fuller`（旧库侧 lake_baseline 合并写
+        #    后比旧库全）⇒ 与 raw_short/raw_half_shard 同族：账本侧行数仍取 `lake_rows`、侧别仍
+        #    `lake_baseline`；证据判据一字不降（缺/假证据仍回落严格等式 ⇒ 红）。
+        _LAKE_SIDE = ("raw_short", "raw_half_shard", "baseline_merged_fuller")
+        _ledger3 = int((it.get("lake_rows") if kind in _LAKE_SIDE
                         else it.get("raw_rows")) or 0)
         _ok3, _errs3, _why3 = f5_ledger_gap_evidence(root, ds, fq, str(d), md, _ledger3)
         if _ok3:
             # 差额归因只解释"行数"，**不解释"落在哪一侧"** ⇒ 原来那侧的断言仍然要成立
-            #（raw_short/半截 ⇒ 基线版；raw_fuller/raw_only ⇒ raw 版）。这不是放宽：
+            #（raw_short/半截/重标 ⇒ 基线版；raw_fuller/raw_only ⇒ raw 版）。这不是放宽：
             # 分支 3 只替代"行数等式"，侧别检查一字未动。
-            _side3 = "lake_baseline" if kind in ("raw_short", "raw_half_shard") else "raw"
+            _side3 = "lake_baseline" if kind in _LAKE_SIDE else "raw"
             if md.get("source_kind") != _side3:
                 bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 差额已归因但落在错误一侧（实际 "
                            f"{md.get('source_kind')}，应 {_side3}；{_why3}）")
@@ -988,7 +993,7 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report,
                 n_gap += 1
             continue
         _gap_note = "" if "不大于" in _why3 else f"（差额未归因：{_why3}）"
-        if kind in ("raw_short", "raw_half_shard"):
+        if kind in _LAKE_SIDE:
             # 半截分片（2026-10-29）/ 缺口（raw_short）：有基线 ⇒ 必须是**基线版**；            # 无基线（旧库本来没这个单元）⇒ raw 版。两种都不许"半截还标更全"。
             #
             # 🔴 期望行数（DEF-20261111-16）：改前一律 `rows == 账本 lake_rows`，而**合并写**
@@ -1358,8 +1363,9 @@ def f11_kind_four_classes(root: Path, rep: Report) -> None:
     if not p.exists():
         rep.add("F11", "rebuildable=False 必须归类", "SKIP", f"没有 {p.name}（先 --emit-day-source）")
         return
-    # 六类：前三类是**差异**，后三类是**事实标注**（账本里没有对应条目，F9 已排除）
-    OK = {"raw_short", "raw_half_shard", "raw_only",
+    # 七类：前三类+重标类是**差异**，后三类是**事实标注**（账本里没有对应条目，F9 已排除）
+    # `baseline_merged_fuller`：DEF-20261220-02 ① 重标 kind（旧库侧合并写后比旧库全，raises raw_short）
+    OK = {"raw_short", "raw_half_shard", "raw_only", "baseline_merged_fuller",
           "source_never_had", "source_skipped", "source_window_expired"}
     try:
         import duckdb

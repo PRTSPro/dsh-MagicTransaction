@@ -362,6 +362,10 @@ OLD_KEY = "crypto"
 #: 两库同连接时必须错开，否则 `__ducklake_metadata_<别名>` 撞车）
 V2_ALIAS = "v2"
 OLD_ALIAS = "old"
+#: DEF-20261220-02 ①：差异账本里 `raw_short` 被 `加密事实层.refresh_conflict_deltas()` 按
+#: `_meta.ledger_gap_attested` 证据**重标**后的 kind（旧库侧 lake_baseline 合并写后比旧库全）。
+#: 语义 = 「事实层比旧库全」⇒ 与 raw_fuller/raw_only 走同一条判据（业务层==事实层 + 台账日总量）。
+MERGED_FULLER_KIND = "baseline_merged_fuller"
 
 # ---------------------------------------------------------------- DDL（冻结）
 # 来源：`scripts\v2\落地\加密日更.py::DDL`（7 张）+ `加密归档源.py::METRICS_DDL`（metrics_5m）
@@ -1253,6 +1257,71 @@ def _nsym(t: tuple) -> int | None:
     return int(t[1]) if len(t) > 1 else None
 
 
+# ---------------------------------------------------------------- 零量裁剪证据（DEF-20261220-02 ②）
+#: 2026-12-20（Leader 授权）：kline 旧库遗留的「零量假 bar」（退市后 `volume=quote_volume=0` 的
+#: 复制行）已被零量裁剪删掉 ⇒ 业务层/事实层比旧库**少**这些行。只认「旧库多出的行逐行零量 且
+#: 业务层==事实层 且 差额行数 == 缺行标的数 且业务层没有多出符号」；非零量缺行 / 多出符号 /
+#: 事实层不等 ⇒ 一律仍 bad（负例见 `--self-test` ⑮k/⑮k1/⑮k2）。
+def zero_vol_trim_ok(v2_rows: int, old_rows: int | None, fact_rows: int | None,
+                     missing_rows: list[tuple[str, float, float]],
+                     extra_syms: list[str] | tuple = ()) -> tuple[bool, str]:
+    r"""**零量裁剪证据（纯函数）**：`v2 < 旧库` 的差额是否全部是「旧库零量假 bar 被裁掉」。
+
+    `missing_rows` = 旧库有、业务层没有的标的在**旧库**的行值
+    `[(symbol, volume, quote_volume), …]`；`extra_syms` = 业务层有、旧库没有的标的（必须为空）。
+    要求（全满足才 True）：
+      ① 业务层 == 事实层（`fact_rows is not None and v2_rows == fact_rows`）；
+      ② 旧库 > 业务层，且 `old_rows − v2_rows == len(missing_rows) > 0`；
+      ③ `extra_syms` 为空（业务层没有多出来的符号 —— 否则差额不是"零量裁剪"能解释的）；
+      ④ 每一个缺失行在旧库 `volume == 0` 且 `quote_volume == 0`（零量假 bar）。
+    """
+    if fact_rows is None or int(v2_rows) != int(fact_rows):
+        return False, f"业务层 {int(v2_rows):,} 行 ≠ 事实层（{fact_rows}）⇒ 不是零量裁剪"
+    if old_rows is None:
+        return False, "旧库无该日 ⇒ 不适用"
+    old_n, v2_n = int(old_rows), int(v2_rows)
+    if old_n <= v2_n:
+        return False, f"旧库 {old_n:,} ≤ 业务层 {v2_n:,} ⇒ 不适用"
+    if len(missing_rows) <= 0:
+        return False, "旧库多出但取不到缺行集合 ⇒ 无证据"
+    if extra_syms:
+        return False, f"业务层另有旧库没有的标的 {list(extra_syms)[:5]} ⇒ 不是零量裁剪"
+    if old_n - v2_n != len(missing_rows):
+        return False, (f"旧库−业务层 = {old_n - v2_n} 行 ≠ 缺行标的数 {len(missing_rows)}"
+                       f"（不是一天一符号一行的形态）⇒ 无证据")
+    nz = [m for m in missing_rows if not (float(m[1]) == 0 and float(m[2]) == 0)]
+    if nz:
+        return False, (f"缺的 {len(missing_rows)} 行里有 {len(nz)} 行旧库**非零量**"
+                       f"（例 {[(m[0], m[1], m[2]) for m in nz[:3]]}）⇒ 必红")
+    syms = [m[0] for m in missing_rows]
+    return True, (f"旧库多出 {len(missing_rows)} 行且逐行零量（volume=quote_volume=0）："
+                  f"{syms[:6]}{'…' if len(syms) > 6 else ''}；业务层=事实层 {v2_n:,} 行")
+
+
+def day_zero_vol_missing(con, spec: Spec, fq: str | None, day: str) -> tuple[list, list] | None:
+    r"""查一日旧库有、业务层无的 kline 行值 `[(symbol, volume, quote_volume), …]` 与反向差集。
+
+    只对 kline 做（零量裁剪只作用于 kline；其它数据集不适用）。取不到 ⇒ 返回 None（不猜）。
+    """
+    if spec.name != "kline":
+        return None
+    w = f"{spec.ts} >= ? AND {spec.ts} < ?"
+    nxt = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+    params: list = [f"{day} 00:00:00", f"{nxt} 00:00:00"]
+    if fq:
+        w += " AND freq = ?"
+        params.append(fq)
+    old_rows = con.execute(
+        f"SELECT symbol, volume, quote_volume FROM {OLD_ALIAS}.kline WHERE {w}", params).fetchall()
+    v2_syms = {str(r[0]) for r in con.execute(
+        f"SELECT DISTINCT symbol FROM {V2_ALIAS}.kline WHERE {w}", params).fetchall()}
+    old_syms = {str(r[0]) for r in old_rows}
+    missing = [(str(r[0]), float(r[1] or 0), float(r[2] or 0)) for r in old_rows
+               if str(r[0]) not in v2_syms]
+    extra = sorted(v2_syms - old_syms)
+    return missing, extra
+
+
 def day_verdict(v2_rows: int, v2_nsym: int | None, old_rows: int | None,
                 old_nsym: int | None, fact_rows: int | None, kind: str,
                 jdelta: int, *, led_fact_rows: int | None = None,
@@ -1264,7 +1333,10 @@ def day_verdict(v2_rows: int, v2_nsym: int | None, old_rows: int | None,
     `dv` = 该日"预期正差"行数（bad / stale_ledger 时无意义）。
 
     允许的两种"预期正差"（**只有这两种**；`stale_ledger` 是**红**，只是与「真差」分开点名）：
-      · `raw_ledger`：差异台账把这一天登记成 `raw_only` / `raw_fuller`，且下列之一：
+      · `raw_ledger`：差异台账把这一天登记成 `raw_only` / `raw_fuller`，或
+        **`baseline_merged_fuller`**（DEF-20261220-02 ①：`raw_short` 在「事实层 ⊇ 账本」合并写后
+        按 `_meta.ledger_gap_attested` 证据重标 —— 旧库侧 lake_baseline 合并写后比旧库全），
+        且下列之一：
           (a) `delta == 0`（台账未给逐日 delta）或 `delta == dv`（逐值相符）；
           (b) **日总量口径**（DEF-20261208-03 / 20261210-03，2026-12-20 新增）：
               业务层该日行数 == 事实层该日行数 == 台账 `fact_rows`
@@ -1301,7 +1373,7 @@ def day_verdict(v2_rows: int, v2_nsym: int | None, old_rows: int | None,
         return ("bad", 0,
                 f"{zz}（台账 raw_short =「保留基线」⇒ 行数本应相等，方向矛盾必红；"
                 f"事实层该日 {('无文件' if fact_rows is None else f'{int(fact_rows):,} 行')}）")
-    if kind in ("raw_fuller", "raw_only"):
+    if kind in ("raw_fuller", "raw_only", MERGED_FULLER_KIND):
         if dv > 0 and (jdelta == 0 or dv == jdelta):
             return ("raw_ledger", dv, f"{zz}（台账 {kind} delta={jdelta}）")
         fact_live = None if fact_rows is None else int(fact_rows)
@@ -1856,7 +1928,7 @@ def cmd_verify(con, args) -> int:
     if args.month:
         months = [args.month]
     hrs = ["数据集", "档", "月份", "v2 行", "旧库行", "差", "天数(v2/旧)", "未解释日",
-           "台账过期日", "raw_fuller 日"]
+           "台账过期日", "raw_fuller 日", "零量裁剪日"]
 
     # —— 阶段 1：列出要对拍的 (数据集, 档, 月) 单元 —— **两侧并集**
     #    🔴 只取 v2 侧会漏掉"旧库有、v2 还没重建"的单元（典型假绿）；只取旧库侧则会把
@@ -1939,6 +2011,8 @@ def cmd_verify(con, args) -> int:
     unexplained: list[str] = []
     #: 台账过期（DEF-20261207-03 A3）：业务层=事实层，但台账 delta/fact_rows 落后 ⇒ 红、单独点名
     stale_ledger: list[str] = []
+    #: 零量裁剪证据（DEF-20261220-02 ②）：业务层/事实层 < 旧库，但旧库多出的行逐行零量
+    zero_trim: list[str] = []
     #: 事实层背书（2026-11-04，DEF-20261104-02）："业务层该日行数 == 事实层该日行数" 的天数与行数
     fact_delta = 0
     n_fact_days = 0
@@ -1949,7 +2023,7 @@ def cmd_verify(con, args) -> int:
         old = day_counts(con, OLD_ALIAS, spec, m, fq, with_content=not args.no_content)
         nv = sum(int(v[0]) for v in v2.values())
         no = sum(int(v[0]) for v in old.values())
-        daybad, daystale, dayexpected, dayfact = [], [], [], []
+        daybad, daystale, dayexpected, dayfact, daytrim = [], [], [], [], []
         for d in sorted(set(v2) | set(old)):
             if d not in v2:
                 daybad.append(f"{d}: 缺 v2（旧库 {int(old[d][0]):,} 行）")
@@ -1972,6 +2046,24 @@ def cmd_verify(con, args) -> int:
                 led_fact_rows=cinfo.get("fact_rows"),
                 led_lake_rows=cinfo.get("lake_rows"),
                 led_delta_basis=str(cinfo.get("delta_basis") or ""))
+            if verdict == "bad" and d in old and int(v2[d][0]) < int(old[d][0]):
+                # DEF-20261220-02 ②：v2 < 旧库 ⇒ 先看「旧库多出的行是否逐行零量假 bar」（纯证据判据）
+                try:
+                    _zv = day_zero_vol_missing(con, spec, fq, d)
+                except Exception:                              # noqa: BLE001
+                    _zv = None
+                if _zv is not None:
+                    _miss, _extra = _zv
+                    _fr2 = fr if fr is not None else fact_day_rows(
+                        args.fact_root, ds, fq, d, con, _fact_cache)
+                    _okz, _whyz = zero_vol_trim_ok(
+                        int(v2[d][0]), int(old[d][0]), _fr2, _miss, _extra)
+                    if _okz:
+                        verdict, detail = "zero_vol_trim", (
+                            f"{d_txt(int(v2[d][0]), _nsym(v2[d]))} vs 旧库 {int(old[d][0]):,} 行/"
+                            f"{'-' if _nsym(old[d]) is None else int(_nsym(old[d]))} 只"
+                            f"（差 {int(v2[d][0]) - int(old[d][0]):+,}）"
+                            f"（零量裁剪证据：{_whyz}）")
             if verdict == "bad":
                 # 2026-11-06：判红必须**点得出名**，包括"差在哪一段时间"。
                 # 只对 bad 日多跑两次 `GROUP BY hour`（一天一个 parquet/一个日区间），
@@ -1986,6 +2078,9 @@ def cmd_verify(con, args) -> int:
                     except Exception:                          # noqa: BLE001
                         _hint = ""                             # 诊断不许把判据搞崩
                 daybad.append(f"{d}: {detail}" + (f"｜{_hint}" if _hint else ""))
+            elif verdict == "zero_vol_trim":
+                # 零量裁剪证据（DEF-20261220-02 ②）：旧库零量假 bar 被裁掉 ⇒ 业务层/事实层少行
+                daytrim.append(f"{d}: {detail}")
             elif verdict == "stale_ledger":
                 # 台账过期（修法 = --emit-day-source）：红，但**不算**「未解释数据差」
                 daystale.append(f"{d}: {detail}")
@@ -1998,15 +2093,16 @@ def cmd_verify(con, args) -> int:
             else:                                        # "raw_ledger"
                 dayexpected.append(f"{d}: {detail}")
                 explained_delta += dv
-        if nv != no and not daybad and not daystale and not dayexpected:
+        if nv != no and not daybad and not daystale and not dayexpected and not daytrim:
             daybad.append(f"合计 {nv:,} vs {no:,}")
         if daybad or daystale:
             bad += 1
             unexplained.extend(f"{ds}/{fq or '-'}/{x}" for x in daybad[:20])
             stale_ledger.extend(f"{ds}/{fq or '-'}/{x}" for x in daystale[:20])
+        zero_trim.extend(f"{ds}/{fq or '-'}/{x}" for x in daytrim[:20])
         rows_out.append((ds, fq or "-", m, nv, no, nv - no,
                          f"{len(v2)}/{len(old)}", len(daybad), len(daystale),
-                         len(dayexpected)))
+                         len(dayexpected), len(daytrim)))
         details.append({"dataset": ds, "freq": fq, "month": m, "v2_rows": nv,
                         "old_rows": no, "row_diff": nv - no,
                         "days_v2": len(v2), "days_old": len(old),
@@ -2016,6 +2112,8 @@ def cmd_verify(con, args) -> int:
                         "n_day_true_mismatches": len(daybad),
                         "day_stale_ledger": daystale[:50],
                         "n_day_stale_ledger": len(daystale),
+                        "day_zero_vol_trim": daytrim[:50],
+                        "n_day_zero_vol_trim": len(daytrim),
                         "day_expected_raw_fuller": dayexpected[:50],
                         "n_day_expected": len(dayexpected),
                         "day_expected_fact": dayfact[:50],
@@ -2027,11 +2125,11 @@ def cmd_verify(con, args) -> int:
 
     widths = [max(w(r[i]) for r in ([tuple(hrs)] + rows_out)) for i in range(len(hrs))] \
         if rows_out else [w(h) for h in hrs]
-    hr("  " + "  ".join(pad(h, widths[i], i in (3, 4, 5, 6, 7, 8)) for i, h in enumerate(hrs)))
+    hr("  " + "  ".join(pad(h, widths[i], i in (3, 4, 5, 6, 7, 8, 9)) for i, h in enumerate(hrs)))
     hr("  " + "  ".join("-" * x for x in widths))
     for r in rows_out:
-        mark = "✓" if r[7] == 0 and r[8] == 0 else "✗"
-        hr("  " + "  ".join(pad(r[i], widths[i], i in (3, 4, 5, 6, 7, 8, 9))
+        mark = "✓" if r[7] == 0 and r[8] == 0 and r[10] == 0 else "✗"
+        hr("  " + "  ".join(pad(r[i], widths[i], i in (3, 4, 5, 6, 7, 8, 9, 10))
                             for i in range(len(r))) + f"  {mark}")
     if not rows_out:
         hr("  （无可对拍单元：v2 与旧库都没有数据）")
@@ -2062,9 +2160,12 @@ def cmd_verify(con, args) -> int:
             hr(f"    其中**事实层背书** {fmt_n(fact_delta)} 行 / {n_fact_days} 天"
                f"（不是台账说的，是拿事实层 parquet 逐日 count(*) 比出来的）")
     hr(f"  结论：{'✓ 全部一致（含预期正差）' if bad == 0 else f'✗ {bad} 个单元不一致'}"
-       f"（判据 = 逐日行数 + 内容指纹；行数不等只允许 raw_fuller/raw_only 登记，"
-       f"或业务层该日 == 事实层该日且比旧库多；"
+       f"（判据 = 逐日行数 + 内容指纹；行数不等只允许 raw_fuller/raw_only/baseline_merged_fuller 登记，"
+       f"或业务层该日 == 事实层该日且比旧库多，或 kline 零量裁剪（旧库多出的行逐行零量、业务层==事实层）；"
        f"raw_* 台账按**日总量**核 fact_rows/事实层，delta 只核语义）")
+    if zero_trim:
+        hr(f"  ℹ 零量裁剪（DEF-20261220-02 ②：业务层=事实层、旧库多出的行逐行零量 ⇒ 按证据认，"
+           f"不是数据差）：{len(zero_trim)} 天，例：{zero_trim[:3]}")
     if bad:
         if unexplained:
             _shown = unexplained[:8]
@@ -2095,6 +2196,9 @@ def cmd_verify(con, args) -> int:
               "stale_ledger": stale_ledger,
               "n_stale_ledger": len(stale_ledger),
               "stale_ledger_fix": "加密事实层.py --emit-day-source",
+              # 2026-12-20（DEF-20261220-02 ②）：零量裁剪证据单列（不进 unexplained）
+              "zero_vol_trim": zero_trim,
+              "n_zero_vol_trim": len(zero_trim),
               # 🔴 2026-10-29（lead）：**机器接口不截断**（能拿全就拿全），
               #    人读输出才截断 —— 但**必须说清"共 N 条、完整清单怎么拿"**，
               #    否则只是把 8 条截断换成 200 条截断，病灶没除。
@@ -5915,6 +6019,29 @@ def cmd_self_test(args) -> int:
             "⑮h4 台账对不上且业务层≠事实层 ⇒ 判【真差】必红（与台账过期分开）")
         chk(_vd(1000, 5, 900, 4, 1000, "raw_short", 0)[0] == "bad",
             "⑮i kind=raw_short 但业务层比旧库多 ⇒ 必红（方向矛盾必须红，不许被事实层背书救）")
+        # ⑮i2/i3（DEF-20261220-02 ①）：重标 kind `baseline_merged_fuller`（旧库侧合并写后比旧库全）
+        #    —— 只在**业务层==事实层且台账日总量逐值相符**时认，不比 raw_fuller 宽；
+        #    正确/错误两向各一条（去掉日总量校验 ⇒ i3 红）。
+        chk(_vd(1000, 5, None, None, 1000, MERGED_FULLER_KIND, 1000)[0] == "raw_ledger",
+            "⑮i2 重标 kind baseline_merged_fuller：旧库无该日、v2=事实层=台账 delta ⇒ 认预期正差")
+        chk(_vd(1000, 5, None, None, 999, MERGED_FULLER_KIND, 900)[0] == "bad",
+            "⑮i3 重标 kind 但业务层≠事实层（且台账 delta 不符日差）⇒ 必红（重标不是免死金牌）")
+        # ⑮k（DEF-20261220-02 ②）：kline 零量裁剪证据纯函数 —— 只认「旧库多出的行逐行零量
+        #    + 业务层==事实层 + 差额行数==缺行数 + 无多出符号」；任一不满足必红（负例 k1~k5）。
+        _miss0 = [("1000000BOB", 0.0, 0.0), ("PROMPT", 0.0, 0.0), ("PUMPBTC", 0.0, 0.0)]
+        _k0 = zero_vol_trim_ok(525, 528, 525, _miss0, [])
+        chk(_k0[0] is True, f"⑮k 零量裁剪正例（旧库 528 vs 业务层/事实层 525，缺 3 行全零量）⇒ 认：{_k0[1][:60]}")
+        chk(zero_vol_trim_ok(525, 528, 525,
+                             [("A", 0.0, 0.0), ("B", 1.0, 2.0), ("C", 0.0, 0.0)], [])[0] is False,
+            "⑮k1 负例：缺的行里有旧库**非零量**行 ⇒ 必红（非零量缺行仍 bad）")
+        chk(zero_vol_trim_ok(525, 528, 524, _miss0, [])[0] is False,
+            "⑮k2 负例：业务层≠事实层（事实层 524）⇒ 必红（零量裁剪放不过真差）")
+        chk(zero_vol_trim_ok(525, 528, 525, _miss0, ["NEWUSDT"])[0] is False,
+            "⑮k3 负例：业务层另有旧库没有的符号 ⇒ 必红（不是零量裁剪）")
+        chk(zero_vol_trim_ok(525, 528, 525, _miss0[:2], [])[0] is False,
+            "⑮k4 负例：旧库−业务层 3 行 ≠ 缺行数 2（差额对不上）⇒ 必红")
+        chk(zero_vol_trim_ok(528, 528, 528, _miss0, [])[0] is False,
+            "⑮k5 负例：旧库不大于业务层 ⇒ 不适用零量裁剪")
         # ⑮j 🔴 2026-11-04 实测抓到的**我自己引入的假红**：重构时漏了"逐日完全一致就跳过"，
         #    于是 2019-09 那 23 天（行数、内容全等）被判成"内容指纹不同"。
         #    负例化身：把 `if v2[d] == old[d]: continue` 删掉 ⇒ 快档立刻 60 条假红（实得）。
