@@ -145,6 +145,18 @@ def check_first_dates(source_first: dict[str, str], lake_min: dict[str, str],
             "missing_source_first": [s for s, v in source_first.items() if not v][:20]}
 
 
+def trading_first_map(src_rows: list[dict], src_first: dict[str, str]) -> dict[str, str]:
+    """T2 的检查对象：**只含 TRADING 状态**的源侧标的 → 首根日。
+
+    🔴 2026-12-20（DEF-20261209-01）：`PENDING_TRADING`（尚未开盘）在源侧 klines 返回
+    HTTP 400 **-1122 Invalid symbol status** ⇒ 它本来就没有首根，不该被 T2 判红
+    （实测 12-20：SNDKUSDC / SOXLUSDC / XAGUSDC / XAUUSDC 四只 PENDING_TRADING 无 raw 字节，
+    旧口径把它们当「缺首根」判红）。TRADING 标的仍逐只查（负例见自检）。
+    """
+    return {r["symbol"]: src_first.get(r["symbol"], "")
+            for r in (src_rows or []) if r.get("status") == "TRADING"}
+
+
 def _days_between(d0: date, d1: date):
     d = d0
     while d <= d1:
@@ -346,6 +358,16 @@ def self_test() -> int:
     case("T2 首根日线差一天 ⇒ 必红", fd["n_bad"] == 1, json.dumps(fd, ensure_ascii=False))
     fd2 = check_first_dates({"A": "2025-12-11"}, {"A": "2025-12-11"}, samples=("A",))
     case("T2 干净基线：首根相等", fd2["n_bad"] == 0, json.dumps(fd2, ensure_ascii=False))
+    # 🔴 2026-12-20（DEF-20261209-01）：PENDING_TRADING 没有首根**不判红**；TRADING 无首根仍必红。
+    _mix = [{"symbol": "A", "status": "TRADING"}, {"symbol": "P", "status": "PENDING_TRADING"}]
+    _tm = trading_first_map(_mix, {"A": "2025-12-11"})
+    _fd3 = check_first_dates(_tm, {"A": "2025-12-11"}, samples=("A",))
+    case("T2 只查 TRADING：PENDING_TRADING 无首根不判红（旧口径会把 P 判红）",
+         _tm == {"A": "2025-12-11"} and _fd3["n_bad"] == 0, json.dumps(_fd3, ensure_ascii=False))
+    _fd4 = check_first_dates(trading_first_map([{"symbol": "A", "status": "TRADING"}], {}),
+                             {"A": "2025-12-11"}, samples=("A",))
+    case("T2 负例：TRADING 标的没有首根字节 ⇒ 仍必红", _fd4["n_bad"] == 1,
+         json.dumps(_fd4, ensure_ascii=False))
 
     cr = check_crypto([{"symbol": "BTCUSDT", "contract_type": "PERPETUAL",
                         "status": "TRADING"}], {"A"})
@@ -418,7 +440,7 @@ def main(argv: list[str]) -> int:
     trading = {r["symbol"] for r in src if r["status"] == "TRADING"}
 
     t1 = check_meta(src, meta_rows, snap_day, today)
-    t2 = check_first_dates({s: src_first.get(s, "") for s in src_by}, lake_min)
+    t2 = check_first_dates(trading_first_map(src, src_first), lake_min)
     t3 = check_weekends(krows, trading,
                         max((r["date"] for r in krows), default=today),
                         {s: src_first.get(s, "") for s in src_by})
