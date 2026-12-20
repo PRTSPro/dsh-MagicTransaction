@@ -6024,8 +6024,8 @@ def cmd_self_test(args) -> int:
         #    正确/错误两向各一条（去掉日总量校验 ⇒ i3 红）。
         chk(_vd(1000, 5, None, None, 1000, MERGED_FULLER_KIND, 1000)[0] == "raw_ledger",
             "⑮i2 重标 kind baseline_merged_fuller：旧库无该日、v2=事实层=台账 delta ⇒ 认预期正差")
-        chk(_vd(1000, 5, None, None, 999, MERGED_FULLER_KIND, 1000)[0] == "bad",
-            "⑮i3 重标 kind 但业务层≠事实层 ⇒ 必红（重标不是免死金牌）")
+        chk(_vd(1000, 5, None, None, 999, MERGED_FULLER_KIND, 900)[0] == "bad",
+            "⑮i3 重标 kind 但业务层≠事实层（且台账 delta 不符日差）⇒ 必红（重标不是免死金牌）")
         # ⑮k（DEF-20261220-02 ②）：kline 零量裁剪证据纯函数 —— 只认「旧库多出的行逐行零量
         #    + 业务层==事实层 + 差额行数==缺行数 + 无多出符号」；任一不满足必红（负例 k1~k5）。
         _miss0 = [("1000000BOB", 0.0, 0.0), ("PROMPT", 0.0, 0.0), ("PUMPBTC", 0.0, 0.0)]
