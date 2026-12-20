@@ -13,7 +13,7 @@
 //! 独立 inode，不受影响——即"清理不破坏任何已完成的快照备份"。
 //!
 //! 挂日更序列：⑨ 快照备份之后（或与 ⑨b 镜像刷新退役同批）。
-use crate::{LAKES, emit, out, take_val};
+use crate::{LAKES, emit, out, out_stdout, take_val};
 use duckdb::Connection;
 use serde_json::json;
 
@@ -303,7 +303,7 @@ pub fn cmd_lake_maintain(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         }));
     }
     if as_json {
-        println!(
+        out_stdout(&format!(
             "{}",
             emit::ok(
                 "lake-maintain",
@@ -314,7 +314,7 @@ pub fn cmd_lake_maintain(args: &[String]) -> Result<(), Box<dyn std::error::Erro
                     "compact": compact,
                 })
             )
-        );
+        ));
     }
     // fail-closed（MDT-02）：维护动作已照常执行，但「待删数」读不到就不给绿灯 ——
     // 否则又是一次「指标缺失被静默」（恒 0 的教训）。

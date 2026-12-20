@@ -317,14 +317,22 @@ def notify_backup() -> bool:
         flags = 0
         if os.name == "nt":
             flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED|NEW_GROUP|NO_WINDOW
-        subprocess.Popen(
-            [str(MD_TOOLS), "backup", "auto", "--min-interval", _mi],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=flags,
-            close_fds=True,
-        )
+        argv = [str(MD_TOOLS), "backup", "auto", "--min-interval", _mi]
+        kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL, close_fds=True)
+        if os.name == "nt":
+            # 🔴 DEF-20261214-01 ②：DSH 任务用 Windows Job 托管子进程，**Job 关闭 ⇒ 整树终止**；
+            #    写方 hook 拉起的 `backup auto` 是任务的孙辈 ⇒ 任务收尾就把它连带杀掉
+            #    （12-14 三个样本全部与父任务收尾同一分钟内断掉）。
+            #    加 `CREATE_BREAKAWAY_FROM_JOB` (0x01000000) 脱离 Job；Job 不允许 breakaway 时
+            #    CreateProcess 会失败（ERROR_ACCESS_DENIED）⇒ 回退旧 flags（不许因为拿不到
+            #    breakaway 就不拉备份）。
+            try:
+                subprocess.Popen(argv, creationflags=(flags | 0x01000000), **kw)
+            except OSError:
+                subprocess.Popen(argv, creationflags=flags, **kw)
+        else:
+            subprocess.Popen(argv, **kw)
         return True
     except Exception:
         return False  # 备份是兜底，任何异常都不该冒泡到数据链路

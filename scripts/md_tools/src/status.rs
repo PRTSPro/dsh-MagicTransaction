@@ -5,7 +5,7 @@
 //   finance 是独立期节奏,只报最新值不判 stale;通道健康 primary_alive=false → stale;
 //   v2_health 状态 FAIL → stale。库被锁(日更写入中)→ busy,不计入失败退出码。
 // 派生 5/15/30min 大表不做 max 扫描(可能慢)——新鲜度由 派生频率落地.py 幂等对账与健康检查兜底。
-use crate::{emit, out};
+use crate::{emit, out, out_stdout};
 use duckdb::Connection;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -1886,7 +1886,7 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "summary": t.to_json(),
             "all_ok": t.all_ok(),
         });
-        println!("{}", emit::ok("status", &data));
+        out_stdout(&format!("{}", emit::ok("status", &data)));
     }
     if n_stale + n_missing > 0 {
         adata_log::finish(1);

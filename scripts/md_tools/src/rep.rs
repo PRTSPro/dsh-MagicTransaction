@@ -33,7 +33,7 @@
 use duckdb::Connection;
 use serde_json::{Value, json};
 
-use crate::{emit, out, take_val};
+use crate::{emit, out, out_stdout, take_val};
 
 /// 缺省更新节奏（小时）：研报域在日更序列里是**每日一步**（盘后跑三连），
 /// 26h = 一天 + 2h 余量。⚠️ 按**更新节奏**判，不按数据粒度判（crypto 2026-10-02 的教训）。
@@ -415,7 +415,7 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "cadence_hours": cadence_h, "last_run_at": last_run, "lag_hours": lag_h,
             "status": st, "stale": st == "stale",
         });
-        println!("{}", emit::ok("rep status", &data));
+        out_stdout(&format!("{}", emit::ok("rep status", &data)));
         return Ok(());
     }
 
@@ -873,7 +873,7 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "limit": limit, "count": rows.len(),
             "rows": rows.iter().map(row_json).collect::<Vec<_>>(),
         });
-        println!("{}", emit::ok("rep query", &data));
+        out_stdout(&format!("{}", emit::ok("rep query", &data)));
         return Ok(());
     }
 
@@ -975,7 +975,7 @@ fn cmd_find(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "total_reports": total,
             "rows": rows.iter().map(row_json).collect::<Vec<_>>(),
         });
-        println!("{}", emit::ok("rep find", &data));
+        out_stdout(&format!("{}", emit::ok("rep find", &data)));
         return Ok(());
     }
     out(&format!(
@@ -1123,7 +1123,7 @@ fn cmd_summary(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(o) = out_v.as_object_mut() {
             o.insert("file".into(), json!(path));
         }
-        println!("{}", emit::ok("rep summary", &out_v));
+        out_stdout(&format!("{}", emit::ok("rep summary", &out_v)));
         return Ok(());
     }
 

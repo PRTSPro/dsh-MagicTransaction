@@ -52,7 +52,7 @@
 //!   （与 `alpha runs prune` / `alpha note rm` 同一约定）；`--dry-run` 仍接受（等价，向后兼容）。
 //!   `--self-test` 跑 4 例夹具自检（1 正 3 负，见 `prune_self_test`）。
 
-use crate::{emit, out, take_val};
+use crate::{emit, out, out_stdout, take_val};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
@@ -1917,7 +1917,7 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if a.dry_run {
         out("[backup] dry-run：不落盘");
         if a.json {
-            println!(
+            out_stdout(&format!(
                 "{}",
                 emit::ok(
                     "backup",
@@ -1928,7 +1928,7 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "skipped_inflight_n": plan.skipped_inflight_n, "would_prune": pruned,
                                 })
                 )
-            );
+            ));
         }
         return Ok(());
     }
@@ -2267,7 +2267,7 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             o.insert("pruned_before".into(), json!(pruned));
             o.insert("pruned_after".into(), json!(auto_pruned));
         }
-        println!("{}", emit::ok("backup", &data));
+        out_stdout(&format!("{}", emit::ok("backup", &data)));
     }
     Ok(())
 }
@@ -2279,13 +2279,13 @@ pub fn cmd_list(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let as_json = a.json;
     if !dest.exists() {
         if as_json {
-            println!(
+            out_stdout(&format!(
                 "{}",
                 emit::ok(
                     "backup",
                     &json!({"snapshots": [], "dest": dest.to_string_lossy()})
                 )
-            );
+            ));
         } else {
             out(&format!("[backup] 目标目录不存在: {}", dest.display()));
         }
@@ -2340,7 +2340,7 @@ pub fn cmd_list(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 })
             })
             .collect();
-        println!(
+        out_stdout(&format!(
             "{}",
             emit::ok(
                 "backup",
@@ -2350,7 +2350,7 @@ pub fn cmd_list(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "snapshots": arr,
                 })
             )
-        );
+        ));
     }
     Ok(())
 }
@@ -2458,7 +2458,7 @@ pub fn cmd_prune(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     if as_json {
-        println!(
+        out_stdout(&format!(
             "{}",
             emit::ok(
                 "backup",
@@ -2487,7 +2487,7 @@ pub fn cmd_prune(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "note": "缺省 dry-run；--yes 才真删（deleted = 保留策略待删/已删，stale_incomplete = 孤儿不完整档）",
                 })
             )
-        );
+        ));
     }
     Ok(())
 }
@@ -3043,7 +3043,7 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if as_json {
-        println!(
+        out_stdout(&format!(
             "{}",
             emit::ok(
                 "backup",
@@ -3056,7 +3056,7 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "sidecars_cleaned": sidecars_cleaned,
                 })
             )
-        );
+        ));
     }
     if !ok {
         adata_log::finish(1);
@@ -3343,7 +3343,7 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if a.dry_run {
         out("[restore] dry-run 结束：未写入任何文件");
         if as_json {
-            println!(
+            out_stdout(&format!(
                 "{}",
                 emit::ok(
                     "backup",
@@ -3356,7 +3356,7 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         "extra_sample": extra_sample, "copied": 0, "bytes_copied": 0,
                     })
                 )
-            );
+            ));
         }
         return Ok(());
     }
@@ -3442,10 +3442,10 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         });
         if !ok {
             if as_json {
-                println!(
+                out_stdout(&format!(
                     "{}",
                     emit::fail("backup", "rejected", "恢复核验不过：目标与快照清单不一致")
-                );
+                ));
             }
             return Err(
                 "rejected: 恢复核验不过（目标与快照清单不一致，见 missing/mismatched）".into(),
@@ -3461,7 +3461,7 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         seconds
     ));
     if as_json {
-        println!(
+        out_stdout(&format!(
             "{}",
             emit::ok(
                 "backup",
@@ -3477,7 +3477,7 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "rewritten_catalogs": rewritten, "verify": verify,
                 })
             )
-        );
+        ));
     }
     Ok(())
 }
@@ -3665,10 +3665,10 @@ pub fn cmd_anchor(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let a = data_anchor()?;
     if as_json {
-        println!(
+        out_stdout(&format!(
             "{}",
             json!({"schema": 1, "ok": true, "command": "anchor", "data": a})
-        );
+        ));
     } else {
         let lakes = a.get("lakes").and_then(|v| v.as_object());
         if let Some(m) = lakes {
@@ -3787,11 +3787,19 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // `--dry-run` 不抢锁（只读、且要能预先判读"真跑会不会被拦"），改为**只读偷看**锁的状态。
     let lock_path = dest.join(".auto.lock");
     let peek = read_lock_state(&lock_path);
+    // 🔴 DEF-20261214-01 ③：陈旧锁（pid 已死 / 超 24h）在 **acquire 之前**先只读探一眼 ——
+    //    `AutoLock::acquire` 会静默回收它，回收之后就没法再判断"这一轮是不是接管了别人的陈旧锁"。
+    let stale_seen = peek.filter(|(pid, age, alive)| lock_is_stale(*pid, *age, *alive));
     let _guard: Option<AutoLock> = if dry_run {
         None
     } else {
         match AutoLock::acquire(&lock_path) {
-            LockTry::Acquired(g) => Some(g),
+            LockTry::Acquired(g) => {
+                if let Some((hp, ha, ha_alive)) = stale_seen {
+                    out(&stale_lock_warn(hp, ha, ha_alive));
+                }
+                Some(g)
+            }
             LockTry::Busy {
                 holder,
                 age_secs,
@@ -3809,14 +3817,14 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                      —— 要编译就等它跑完或先结束它"
                 );
                 if as_json {
-                    println!(
+                    out_stdout(&format!(
                         "{}",
                         json!({"schema": 1, "ok": true, "command": "auto",
                                "data": {"action": "skip", "reason": "locked",
                                         "holder_pid": holder,
                                         "holder_alive": alive,
                                         "held_min": held_min}})
-                    );
+                    ));
                 } else {
                     out(&format!("[backup auto] {msg}"));
                 }
@@ -3881,7 +3889,7 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "距上次快照未满最小间隔 → 跳过"
         };
         if as_json {
-            println!(
+            out_stdout(&format!(
                 "{}",
                 json!({"schema": 1, "ok": true, "command": "auto",
                        "data": {"action": "skip", "reason": reason,
@@ -3889,7 +3897,7 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                                 "min_interval": eff_min,
                                 "min_interval_arg": min_interval,
                                 "min_interval_floor": floor}})
-            );
+            ));
         } else {
             out(&format!("[backup auto] {msg}"));
         }
@@ -3908,7 +3916,7 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if dry_run {
         let inflight_json: Vec<serde_json::Value> = gate.iter().map(|i| i.to_json()).collect();
         if as_json {
-            println!(
+            out_stdout(&format!(
                 "{}",
                 json!({"schema": 1, "ok": true, "command": "auto",
                        "data": {"action": "snapshot", "dry_run": true,
@@ -3919,7 +3927,7 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                                 })),
                                 "inflight": inflight_json,
                                 "gate_detail": gate_detail}})
-            );
+            ));
         } else {
             out("[backup auto] 数据层已变化 → 将打快照（--dry-run，未执行）");
             if let Some((pid, age, alive)) = peek {
@@ -3950,14 +3958,14 @@ pub fn cmd_auto(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // 这条覆盖 `backup snapshot`（手工/「A-data backup raw」计划任务）那条**不持 auto 锁**的路径。
     if let Some(reason) = gate_blocked {
         if as_json {
-            println!(
+            out_stdout(&format!(
                 "{}",
                 json!({"schema": 1, "ok": true, "command": "auto",
                        "data": {"action": "skip", "reason": reason,
                                 "inflight": gate.iter().map(|i| i.to_json())
                                     .collect::<Vec<_>>(),
                                 "gate_detail": gate_detail}})
-            );
+            ));
         } else {
             out(&format!(
                 "[backup auto] 背压 skip（reason={reason}）：{gate_detail}"
@@ -4057,6 +4065,26 @@ fn lock_is_stale(holder: Option<u32>, age_secs: u64, alive: bool) -> bool {
         // 读不出 pid（老文件/被截断）⇒ 退回历史 30 分钟口径
         None => age_secs > LOCK_STALE_SECS,
     }
+}
+
+/// 陈旧锁接管的人读 WARN（**pure** —— 自检直接喂数字）。
+/// 🔴 DEF-20261214-01 ③：陈旧 `.auto.lock` 必须被**自动接管并大声报出**（以前静默回收 ⇒
+/// 上一轮是不是死在半路、锁是旧的还是有人正拿着，从输出上看不出来）。
+fn stale_lock_warn(pid: Option<u32>, age_secs: u64, alive: bool) -> String {
+    let who = match pid {
+        Some(p) => format!("pid={p}"),
+        None => "pid 不可知（老格式/被截断）".to_string(),
+    };
+    format!(
+        "[backup auto] ⚠ 接管陈旧 .auto.lock：{who}，已存在 {} 分钟，{} ⇒ 上一轮快照没清锁就退了\
+         （崩溃/被杀）；本轮继续（不是并发写者）",
+        age_secs / 60,
+        if alive {
+            "持有者超 24h 上限（按 pid 复用判陈旧）"
+        } else {
+            "持有者进程已退出"
+        }
+    )
 }
 
 /// 抢锁结果：`Busy` 带上持有者信息，好让调用方打出**可判读**的跳过原因（而不是默默放行）。
@@ -4339,12 +4367,47 @@ pub fn spawn_auto_backup() {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "1440".to_string());
-    let _ = std::process::Command::new(exe)
-        .args(["backup", "auto", "--min-interval", &mi])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    // 🔴 DEF-20261214-01 ②：hook 拉起的 `backup auto` 要**脱离 DSH 任务的 Windows Job**
+    //    （Job 关闭会整树终止 ⇒ 快照被连带杀死）。`CREATE_BREAKAWAY_FROM_JOB` 只在 Job 允许
+    //    breakaway 时成功；不许超脱 ⇒ CreateProcess 失败 ⇒ 回退旧 flags（不能因此不拉备份）。
+    let _ = spawn_backup_auto_detached(&exe, &mi);
+}
+
+/// 拉起后台 `backup auto`（hook 用）。Windows：先试 `CREATE_BREAKAWAY_FROM_JOB`，失败回退。
+fn spawn_backup_auto_detached(exe: &std::path::Path, mi: &str) -> std::io::Result<std::process::Child> {
+    let mk = |flags: u32| -> std::io::Result<std::process::Child> {
+        let mut c = std::process::Command::new(exe);
+        c.args(["backup", "auto", "--min-interval", mi])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            if flags != 0 {
+                c.creation_flags(flags);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = flags;
+        c.spawn()
+    };
+    #[cfg(windows)]
+    {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+        match mk(base | CREATE_BREAKAWAY_FROM_JOB) {
+            Ok(ch) => Ok(ch),
+            Err(_) => mk(base),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        mk(0)
+    }
 }
 
 /// `backup hook` —— 把 `backup auto` 注册为 Windows 计划任务（数据层变化的自动兜底）。
@@ -4404,13 +4467,13 @@ pub fn cmd_hook(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let text = String::from_utf8_lossy(&st.stdout).trim().to_string();
             let err = String::from_utf8_lossy(&st.stderr).trim().to_string();
             if as_json {
-                println!(
+                out_stdout(&format!(
                     "{}",
                     json!({"schema": 1, "ok": ok, "command": "hook",
                            "data": {"action": "install", "task": TASK, "every_min": every,
                                     "min_interval": min_interval, "cmd": tr,
                                     "stdout": text, "stderr": err}})
-                );
+                ));
             } else if ok {
                 out(&format!(
                     "[hook] 已注册计划任务「{TASK}」：每 {every} 分钟跑一次 backup auto（最小间隔 {min_interval} 分钟）"
@@ -4434,11 +4497,11 @@ pub fn cmd_hook(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 String::from_utf8_lossy(&st.stderr).trim().to_string()
             };
             if as_json {
-                println!(
+                out_stdout(&format!(
                     "{}",
                     json!({"schema": 1, "ok": ok, "command": "hook",
                            "data": {"action": "uninstall", "task": TASK, "detail": text}})
-                );
+                ));
             } else {
                 out(&format!(
                     "[hook] 注销「{TASK}」: {}",
@@ -4458,12 +4521,12 @@ pub fn cmd_hook(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             };
             let installed = ok;
             if as_json {
-                println!(
+                out_stdout(&format!(
                     "{}",
                     json!({"schema": 1, "ok": true, "command": "hook",
                            "data": {"action": "status", "task": TASK,
                                     "installed": installed, "detail": text.trim()}})
-                );
+                ));
             } else if ok {
                 out(&format!("[hook] 「{TASK}」已注册："));
                 for line in text.lines() {
@@ -5251,6 +5314,24 @@ mod tests {
         }
         assert!(!lock.exists(), "guard drop 后锁文件必须消失");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 🔴 DEF-20261214-01 ③：陈旧锁接管要**大声报出** —— `stale_lock_warn` 必须带 pid / 分钟数 /
+    /// 「已退出」字样；活的持有者（宽限期内）不许报成"陈旧接管"（`lock_is_stale` 为假 ⇒ 不会触发）。
+    #[test]
+    fn stale_lock_takeover_is_announced() {
+        let w = stale_lock_warn(Some(4321), 3600, false);
+        assert!(w.contains("接管陈旧 .auto.lock"), "缺接管提示：{w}");
+        assert!(w.contains("pid=4321"), "缺 pid：{w}");
+        assert!(w.contains("60 分钟"), "缺已存在分钟数：{w}");
+        assert!(w.contains("已退出"), "缺『持有者进程已退出』：{w}");
+        let w2 = stale_lock_warn(None, 3600, false);
+        assert!(w2.contains("pid 不可知"), "老格式锁要说 pid 不可知：{w2}");
+        // 负例：宽限期内的死 pid / 活着的持有者**都不算陈旧**（不会打印这条 WARN）
+        let dead = 0xFFFF_FFFEu32;
+        assert!(!lock_is_stale(Some(dead), 60, false));
+        assert!(!lock_is_stale(Some(std::process::id()), 3600, true));
+        assert!(lock_is_stale(Some(dead), LOCK_ORPHAN_GRACE_SECS + 60, false));
     }
 
     /// 🔴 **背压判据**（DEF-20261020-01 的核心）：**有写者还活着就绝不起新一轮**。
