@@ -131,6 +131,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 for _s in (sys.stdout, sys.stderr):
@@ -181,6 +182,12 @@ TMP_UNREADABLE_WARN = 1
 #: 可回收量**探针阶梯**（天）：默认保留窗是 7 天，实测 1000 个 run 全部 < 7 天 ⇒ 候选恒 0。
 #: 阶梯只给读数（"降到 3 天窗能收 197 个 / 3.23 GB"），**不改默认策略、不删任何东西**。
 RECLAIM_WINDOWS = (1.0, 3.0, 7.0)
+#: 🔴 **`runs-archive-plan` 的每日计划读数接进判据**（2026-12-20，DEF-20261204-03 ③ 防复发）：
+#: 它每晚 02:20 只跑 `runs prune --plan` 落 `_state\回测runs\归档计划.jsonl`（不搬一个字节），
+#: 此前**没有任何判据在读它** ⇒「默认 prune 0 候选 / 1 天窗 559 个」这种入口读数只能靠人肉发现。
+#: 两支下游：① 判据同屏「默认候选 / 窗口候选 / 超线量」三数；② 计划档陈旧（> 36h）或自报失败 ⇒ WARN。
+ARCHIVE_PLAN_STALE_H = 36.0
+ARCHIVE_PLAN_LEDGER = Path("_state") / "回测runs" / "归档计划.jsonl"
 #: 🔴 清理入口的**唯一正确写法**（DEF-20261104-04 ①）：
 #: `strategy.exe`（Rust `md_tools`）**没有 `runs` 子命令**（`%MDT% strategy runs --help` ⇒ rc=2
 #: `{"code":"bad_args","message":"未知子命令 strategy"}`）；真入口在 **Python 侧**
@@ -665,6 +672,51 @@ def reclaim_stats(runs: Path, windows: tuple = RECLAIM_WINDOWS, **plan_kw) -> di
     return out
 
 
+def archive_plan_stats(root: Path, ledger: Path | None = None) -> dict:
+    """读 `runs-archive-plan` 的**最近一条**计划读数（只读）。
+
+    为什么（DEF-20261204-03 ③）：`runs归档计划.py` 每晚把 `runs prune --plan` 的
+    「候选数 / 可回收 MB / 总目录 / 跳过理由」落 jsonl，但**没有判据在读数** ⇒
+    计划步漏跑、自报失败、或「默认 0 候选、1 天窗 559 个」这种入口读数都只能靠人肉发现。
+    本函数只读最后一行；读不到/解析失败 ⇒ `ok=False`（判据报 WARN/SKIP，不当 0 候选）。
+    """
+    p = Path(ledger) if ledger else (Path(root) / ARCHIVE_PLAN_LEDGER)
+    out: dict = {"ok": False, "error": None, "path": str(p), "at": None, "age_h": None,
+                 "candidates": None, "reclaim_mb": None, "runs_total": None,
+                 "skipped_by_reason": {}}
+    try:
+        if not p.is_file():
+            out["error"] = f"台账不存在：{p}"
+            return out
+        last = ""
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if ln.strip():
+                    last = ln.strip()
+        if not last:
+            out["error"] = "台账为空（计划步没写过一条）"
+            return out
+        rec = json.loads(last)
+        if not isinstance(rec, dict):
+            out["error"] = "最后一行不是 JSON 对象"
+            return out
+        out.update(ok=bool(rec.get("ok")), at=rec.get("at"),
+                   candidates=rec.get("candidates"), reclaim_mb=rec.get("reclaim_mb"),
+                   runs_total=rec.get("runs_total"),
+                   skipped_by_reason=rec.get("skipped_by_reason") or {},
+                   error=rec.get("error"))
+        try:
+            out["age_h"] = round(
+                (datetime.now() - datetime.fromisoformat(str(rec.get("at")))).total_seconds()
+                / 3600.0, 1)
+        except Exception:                                          # noqa: BLE001
+            out["age_h"] = None
+        return out
+    except Exception as e:                                         # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {e}"
+        return out
+
+
 def collect(root: Path) -> dict:
     """采全部事实（**只读元数据**）。"""
     runs = root / RUNS_DIR
@@ -673,6 +725,7 @@ def collect(root: Path) -> dict:
         "runs": count_subdirs(runs),
         "inputs": scan_inputs(runs),
         "reclaim": reclaim_stats(runs),
+        "archive_plan": archive_plan_stats(root),
         "reports": reports_stats(root),
         "tmp": tmp_stats(root),
         "cache": cache_stats(root),
@@ -727,6 +780,8 @@ def judge(facts: dict) -> dict:
         if not r.get("exists"):
             skips.append(f"`{RUNS_DIR}` 不存在（没跑过回测？）—— 本项没验")
     _done = _rc0.get("n_success")
+    # 超线量 = 已完成 run − 硬线 600（>0 才需要收）；同屏进「可回收量 / 归档计划」两行。
+    _over = max(0, int(_done) - RUNS_FAIL) if isinstance(_done, int) else None
     if isinstance(_done, int):
         v, _why = judge_runs_scale(int(r.get("dirs") or 0), _done)
         rows.append(("已完成 run 数", f"{_done}（总目录 {r.get('dirs')}）",
@@ -760,7 +815,8 @@ def judge(facts: dict) -> dict:
                      f"默认 {_d.get('candidates', 0)} 个 / {_d.get('gb', 0)} GB"
                      f"（跳过 {'／'.join(f'{k}={v}' for k, v in sorted((_d.get('skipped_by_reason') or {}).items())) or '无'}）"
                      f" · 探针：{_lad_s}"
-                     f" · 三桶：完成 {rc.get('n_success', 0)} / 无报告 {rc.get('n_no_report', 0)}"
+                     + (f" · 超线量 {_over} 个（已完成 − {RUNS_FAIL}）" if _over else "")
+                     + f" · 三桶：完成 {rc.get('n_success', 0)} / 无报告 {rc.get('n_no_report', 0)}"
                      f" / 无 marker {rc.get('n_unknown', 0)}",
                      "不判红（**信息行**：红由「已完成 run 数」判）", "PASS"))
         _why = rc.get("advice") or ""
@@ -768,6 +824,47 @@ def judge(facts: dict) -> dict:
             warns.append(f"已完成 run 数多（{rc.get('n_success')} 个；总目录 {rc.get('dirs')}）"
                          f"但默认策略可回收 0 个 ⇒ {_why}。"
                          f"⚠️ 处置要老板拍板（删数据），判据侧只给读数与命令")
+
+    # ①c **runs-archive-plan 的计划读数接进判据**（2026-12-20，DEF-20261204-03 ③ 防复发）：
+    #    `runs归档计划.py` 每晚 02:20 落一行「候选 / 可回收 MB / 跳过理由」，但此前**没有判据读它**
+    #    ⇒ 计划步漏跑、自报失败、「默认 0 候选而 1 天窗 559 个」只能靠人肉发现。
+    #    现在：① 同屏「默认候选 / 窗口候选 / 超线量」（超线量已进上一行）；② 计划档陈旧/自报失败 ⇒ WARN；
+    #         ③ 默认候选 < 超线量 ⇒ 点名「默认入口不够，需窗口档」（不改保留口径 —— 那是老板拍板面）。
+    plan = facts.get("archive_plan") or {}
+    _win_c = None
+    if rc.get("ok"):
+        _lad0 = [x for x in (rc.get("ladder") or []) if isinstance(x, dict)]
+        if _lad0:
+            _win_c = int(_lad0[0].get("candidates") or 0)
+    if not plan:
+        rows.append(("runs 归档计划（runs-archive-plan）", "未采集",
+                     "不判红（**信息行**）", "SKIP"))
+    elif plan.get("error") or plan.get("ok") is False or not plan.get("at"):
+        rows.append(("runs 归档计划（runs-archive-plan）",
+                     f"读不出来/最近一次自报失败：{plan.get('error') or 'ok=false'}",
+                     f"陈旧线 {ARCHIVE_PLAN_STALE_H:g}h（每晚 02:20）", "WARN"))
+        warns.append(f"runs-archive-plan 计划读数不可用（{plan.get('error') or 'ok=false'}）"
+                     f"⇒ 计划步可能漏跑/失败，归档入口的候选数没有判据在看")
+    else:
+        _age = plan.get("age_h")
+        _stale = _age is not None and float(_age) > ARCHIVE_PLAN_STALE_H
+        _pc = plan.get("candidates")
+        rows.append((
+            "runs 归档计划（runs-archive-plan）",
+            f"最近 {plan.get('at')}（{_age}h 前）· 候选 {_pc} 个 / {plan.get('reclaim_mb')} MB"
+            f" / 总目录 {plan.get('runs_total')}"
+            f" · 窗口候选 {_win_c if _win_c is not None else '?'} 个（1 天窗）"
+            f" · 超线量 {_over if _over is not None else '?'} 个",
+            f"陈旧线 {ARCHIVE_PLAN_STALE_H:g}h（每晚 02:20）", "WARN" if _stale else "PASS"))
+        if _stale:
+            warns.append(f"runs-archive-plan 读数已 {_age}h 未更新（> {ARCHIVE_PLAN_STALE_H:g}h，"
+                         f"每晚 02:20 一次）⇒ 计划步漏跑/调度停摆")
+        if (_over and isinstance(_pc, int) and _pc < _over):
+            warns.append(
+                f"runs 归档计划：默认候选 {_pc} 个 < 超线量 {_over} 个"
+                f"（已完成 {_done} − {RUNS_FAIL}）⇒ 默认入口不足以收回 600 线以内"
+                + (f"；1 天窗候选 {_win_c} 个" if _win_c is not None else "")
+                + "（窗口档/保留口径是老板拍板面，判据只给读数）")
 
     # ② run 的 inputs 体积 —— **两个桶**（DEF-20261027-02；阈值一个都没动）
     #    已完成（有 metrics.json）：成功路径该 prune ⇒ 用**最大**判，> 40 MB 即 FAIL（比旧"均值"更严）；
@@ -1026,6 +1123,11 @@ def _self_test() -> int:
             "archive": {"path": "x", "exists": True, "gb": 1.0, "entries": 10,
                         "truncated": False, "source": "夹具", "error": None},
             "disk": {"path": "E:", "free_gb": 500.0, "total_gb": 512.0, "error": None},
+            # 2026-12-20 新增 `runs-archive-plan` 计划读数的**健康态**夹具（同 cache 理由：
+            # 不放进 base 会把老用例拖成 WARN）
+            "archive_plan": {"ok": True, "error": None, "at": "2026-12-20T02:20:00",
+                             "age_h": 1.0, "candidates": 0, "reclaim_mb": 0.0,
+                             "runs_total": 10, "skipped_by_reason": {}},
             "misplaced": []}
 
     chk("① 全部正常 ⇒ PASS", judge(base)["verdict"] == "PASS", judge(base)["verdict"])
@@ -1140,6 +1242,64 @@ def _self_test() -> int:
         any("runs 可回收量" in r[0] and r[3] == "SKIP" for r in j["rows"])
         and any("没验成" in s for s in j["skips"]),
         (j["verdict"], j["skips"][:1]))
+
+    # ⑰c 🔴 2026-12-20（DEF-20261204-03 ③）：`runs-archive-plan` 的计划读数接进判据。
+    #    能红：把 ①c 那段删掉 ⇒ ⑰c~⑰f 全红（计划步漏跑/自报失败/默认入口不足再也没人看见）。
+    _ap_ok = {"ok": True, "error": None, "at": "2026-12-20T02:20:00", "age_h": 1.0,
+              "candidates": 0, "reclaim_mb": 0.0, "runs_total": 10, "skipped_by_reason": {}}
+    j = judge({**base, "archive_plan": {**_ap_ok, "age_h": ARCHIVE_PLAN_STALE_H + 5}})
+    chk("⑰c 归档计划读数陈旧（>36h）⇒ WARN 点名「计划步漏跑/调度停摆」",
+        any("未更新" in w for w in j["warns"])
+        and any("runs 归档计划" in r[0] and r[3] == "WARN" for r in j["rows"]),
+        (j["verdict"], j["warns"][:1]))
+    j = judge({**base, "archive_plan": {"ok": False, "error": "计划步 rc=1"}})
+    chk("⑰d 归档计划自报失败 ⇒ WARN（不当 0 候选）",
+        any("计划读数不可用" in w for w in j["warns"]), j["warns"][:1])
+    _rc_over = {**base["reclaim"], "n_success": RUNS_FAIL + 252,
+                "default": {"candidates": 16, "mb": 0.0, "gb": 0.0, "keep_last": 20,
+                            "older_than_days": 7.0, "protect_hours": 24.0,
+                            "skipped_by_reason": {}},
+                "ladder": [{"older_than_days": 1.0, "candidates": 559, "gb": 1.144,
+                            "skipped_by_reason": {}}]}
+    j = judge({**base, "runs": {**base["runs"], "dirs": 1250}, "reclaim": _rc_over,
+               "archive_plan": {**_ap_ok, "candidates": 16}})
+    chk("⑰e 默认候选 16 < 超线量 252 ⇒ 告警「默认入口不足」+ 同屏 1 天窗 559 / 超线量 252",
+        any("默认候选 16 个 < 超线量 252 个" in w for w in j["warns"])
+        and any("runs 归档计划" in r[0] and "559" in r[1] and "252" in r[1] for r in j["rows"])
+        and any("超线量 252" in r[1] for r in j["rows"] if "可回收量" in r[0]),
+        (j["verdict"], [w[:80] for w in j["warns"]]))
+    j = judge({**base, "runs": {**base["runs"], "dirs": 1250},
+               "reclaim": {**_rc_over,
+                           "default": {"candidates": 300, "mb": 1.0, "gb": 0.001,
+                                       "keep_last": 20, "older_than_days": 7.0,
+                                       "protect_hours": 24.0, "skipped_by_reason": {}}},
+               "archive_plan": {**_ap_ok, "candidates": 300}})
+    chk("⑰f 反向控制：默认候选 300 ≥ 超线量 252 ⇒ 不报「默认入口不足」",
+        not any("默认入口不足" in w for w in j["warns"]), j["warns"][:2])
+    try:
+        sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+        from 路径 import tempdir as _tempdir
+        _apd = Path(_tempdir("磁盘水位_selftest"))
+        _apl = _apd / "归档计划.jsonl"
+        _apl.write_text(
+            json.dumps({"at": "2026-12-19T02:20:00", "ok": True, "candidates": 1,
+                        "reclaim_mb": 0.1, "runs_total": 5, "skipped_by_reason": {}}) + "\n"
+            + json.dumps({"at": datetime.now().isoformat(timespec="seconds"), "ok": True,
+                          "candidates": 145, "reclaim_mb": 556.7, "runs_total": 628,
+                          "skipped_by_reason": {"keep_last": 20}}) + "\n",
+            encoding="utf-8")
+        _aps = archive_plan_stats(_apd.parent, ledger=_apl)
+        _ap_missing = archive_plan_stats(_apd.parent, ledger=_apd / "nope.jsonl")
+        _apl_bad = _apd / "bad.jsonl"
+        _apl_bad.write_text("not-json\n", encoding="utf-8")
+        _ap_bad = archive_plan_stats(_apd.parent, ledger=_apl_bad)
+        chk("⑰g 读归档计划台账：取最后一行（145 个）／缺文件与坏行 ⇒ ok=False 不崩",
+            _aps.get("ok") and _aps.get("candidates") == 145
+            and _aps.get("age_h") is not None
+            and _ap_missing.get("ok") is False and _ap_bad.get("ok") is False,
+            (_aps.get("candidates"), _ap_missing.get("error"), _ap_bad.get("error")))
+    except Exception as _e:                                         # noqa: BLE001
+        chk("⑰g 读归档计划台账", False, str(_e))
 
     # ⑱ 🔴 处置提示必须指向**真能跑的命令**（DEF-20261104-04 ①③ 的可证伪负例）。
     #    为什么**不扫源文全文**：源文里必然有"裸写法"的反面教材（docstring / 正则 / 本用例），
