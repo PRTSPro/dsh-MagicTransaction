@@ -11,6 +11,9 @@
   C4 运行时镜像 `adata-live-crypto:dev` / `adata-live-ashare:dev` 存在
   C5 运行时镜像内 `strategy backtest --help` 同样必含 `REQUIRED_BACKTEST_FLAGS`
   C6 运行时镜像 CreatedAt ≥ 基础镜像 CreatedAt（旧 base 构建的运行时镜像必红）
+  C6b 运行时镜像 `/usr/local/bin/strategy` sha256 == 基础镜像 `/out/strategy` sha256
+      （**2026-12-20 加，DEF-20261113-18**：重建 live 镜像只是 `COPY --from` 底座旧文件，
+       创建时间比底座新就能骗过 C6 ⇒ 必须逐字节比制品。旧镜像上跑必须 FAIL）
 
 🔴 **为什么必须有这一域**（IMP-20261024-06 / DEF-20261026-06）：
 容器里的引擎是**另一份制品**，它和 Windows 侧 exe 完全独立 —— 2026-10-23 14:13 之后
@@ -76,6 +79,21 @@ def classify_order(runtime_created: float | None, base_created: float | None) ->
     return True, "运行时镜像不早于基础镜像"
 
 
+def classify_sha(runtime_sha: str | None, base_sha: str | None) -> tuple[bool, str]:
+    """纯函数（C6b，DEF-20261113-18）：运行时镜像的 `strategy` 必须与基础镜像**逐字节相同**。
+
+    为什么 C6 不够：live 镜像只是 `COPY --from=<base> /out/strategy /usr/local/bin/strategy`
+    —— 重建 live 镜像会让 CreatedAt 变新（C6 过），但带进来的仍是底座里那份旧制品。
+    任一侧 sha 取不到 ⇒ False（"不知道"不能当同源）。
+    """
+    if not runtime_sha or not base_sha:
+        return False, f"sha 取不到（runtime={runtime_sha!r}, base={base_sha!r}）⇒ 无法自证同源"
+    if runtime_sha != base_sha:
+        return False, (f"运行时 {runtime_sha[:12]}… ≠ 基础 {base_sha[:12]}…"
+                       f"（重建 live 镜像不会刷新引擎；先重建底座再重建 live）")
+    return True, f"{base_sha[:12]}… 同源"
+
+
 def _run(cmd: list[str], timeout: int = 120) -> tuple[int, str]:
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
@@ -123,6 +141,17 @@ def help_flags(img: str, cmd: str = "/out/strategy backtest --help") -> set[str]
     """在镜像里跑一条命令，返回它认得的 `--xxx` 参数集（跑不通 ⇒ 空集 = 判红方向）。"""
     rc, out = _run(["docker", "run", "--rm", "--entrypoint", "sh", img, "-lc", cmd], timeout=180)
     return parse_flags(out) if rc == 0 else set()
+
+
+def image_file_sha(img: str, path: str, *, timeout: int = 120) -> str | None:
+    """`docker run --rm <img> sha256sum <path>` → 64 位 hex；取不到（rc≠0 / 输出坏）⇒ None。"""
+    rc, out = _run(["docker", "run", "--rm", "--entrypoint", "sh", img, "-lc",
+                    f"sha256sum {path} 2>/dev/null"], timeout=timeout)
+    if rc != 0:
+        return None
+    toks = (out or "").split()
+    sha = toks[0].lower() if toks else ""
+    return sha if len(sha) == 64 and all(c in "0123456789abcdef" for c in sha) else None
 
 
 def classify_business(state: str, rows, detail: str = "") -> tuple[bool, str]:
@@ -231,6 +260,8 @@ def probe(base_image: str = BASE_IMAGE) -> dict:
     ok_f, miss = classify_flags(flags_base)
     chk("C3 基础镜像引擎认得当日参数", ok_f,
         f"缺 {miss}（旧镜像 ⇒ 重建 Dockerfile.rust）" if miss else f"{list(REQUIRED_BACKTEST_FLAGS)} 全在")
+    base_sha = image_file_sha(base_image, "/out/strategy")
+    out["sha_base"] = base_sha
 
     for img in RUNTIME_IMAGES:
         c_rt = image_created(img)
@@ -244,6 +275,11 @@ def probe(base_image: str = BASE_IMAGE) -> dict:
             f"缺 {miss_rt}（该镜像用的是旧 base ⇒ 重建它）" if miss_rt else "全在")
         ok_o, why = classify_order(c_rt, created_base)
         chk(f"C6 {img} 不早于基础镜像", ok_o, why)
+        # C6b（DEF-20261113-18）：创建时间新 ≠ 引擎新 —— 逐字节比制品
+        rt_sha = image_file_sha(img, RUNTIME_STRATEGY)
+        out.setdefault("sha_runtime", {})[img] = rt_sha
+        ok_s, why_s = classify_sha(rt_sha, base_sha)
+        chk(f"C6b {img} 引擎制品 sha == 基础镜像", ok_s, why_s)
 
     # C7 服务器业务面（DEF-20261027-05）：容器 healthy 但 biz.day_adj 0 行 ⇒ 必须判红
     rb = remote_business()
@@ -278,6 +314,13 @@ def _self_test() -> int:
     chk("⑥ 创建时间缺失 ⇒ 判红", not classify_order(None, 200.0)[0])
     # ⑦ 相等 ⇒ 放行
     chk("⑦ 同批导出（相等）⇒ 放行", classify_order(100.0, 100.0)[0])
+    # ⑬~⑯ C6b：引擎制品 sha 必须与基础镜像逐字节同源（DEF-20261113-18）
+    chk("⑬ C6b：sha 相同 ⇒ 放行", classify_sha("a" * 64, "a" * 64)[0])
+    ok_d, why_d = classify_sha("b" * 64, "a" * 64)
+    chk("⑭ C6b：sha 不同 ⇒ 判红（重建 live 镜像不刷新引擎）",
+        (not ok_d) and ("≠" in why_d), f"({why_d[:40]}…)")
+    chk("⑮ C6b：运行时 sha 取不到 ⇒ 判红", not classify_sha(None, "a" * 64)[0])
+    chk("⑯ C6b：基础 sha 取不到 ⇒ 判红", not classify_sha("a" * 64, None)[0])
     # ⑧ 参数解析：`--help` 文本里的 `--foo=BAR` 也要认出来（去掉 = 后面）
     toks = parse_flags("--liq-order=first --market crypto -h, --help.")
     chk("⑧ `--foo=BAR` / `-h, --help.` 形态能解析",
