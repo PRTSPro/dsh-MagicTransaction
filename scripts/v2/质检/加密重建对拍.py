@@ -143,6 +143,7 @@ def run_verify(months: list[str], runner=None) -> tuple[int, list[dict], list[st
                      "fact_expected_delta": d.get("fact_expected_delta", 0),
                      "unexplained": un,
                      "stale_ledger": len(d.get("stale_ledger") or []),
+                     "zero_vol_trim": len(d.get("zero_vol_trim") or []),
                      "units": len(d.get("units") or [])})
         for u in (d.get("units") or []):
             k = int(u.get("n_day_mismatches") or 0)
@@ -164,6 +165,8 @@ def summarize(rows: list[dict], errs: list[str], units: list[dict]) -> dict:
         # 台账过期（业务层=事实层、台账 delta/fact_rows 落后 ⇒ 修法 --emit-day-source）：
         # DEF-20261207-03 A3。它在 units_mismatch 里已计 1，这里只单列读数。
         "stale_ledger": sum(int(x.get("stale_ledger") or 0) for x in rows),
+        # 零量裁剪证据（DEF-20261220-02 ②）：kline 旧库零量假 bar 被裁掉（不进不一致/未解释）
+        "zero_vol_trim": sum(int(x.get("zero_vol_trim") or 0) for x in rows),
         "expected_delta": sum(int(x["raw_fuller_expected_delta"]) for x in rows),
         "fact_expected_delta": sum(int(x.get("fact_expected_delta") or 0) for x in rows),
         "months_checked": len(rows),
@@ -180,6 +183,7 @@ def render_rows(rows: list[dict]) -> list[str]:
     for x in rows:
         out.append(f"  {x['month']}  单元 {x['units']:>3d}  不一致 {x['n_mismatch']}  "
                    f"未解释 {x['unexplained']}  台账过期 {x.get('stale_ledger', 0)}  "
+                   f"零量裁剪 {x.get('zero_vol_trim', 0)}  "
                    f"预期正差 {x['raw_fuller_expected_delta']:,}"
                    + (f"（其中事实层背书 {x['fact_expected_delta']:,}）"
                       if x.get("fact_expected_delta") else ""))
@@ -242,6 +246,7 @@ def main(argv: list[str]) -> int:
                                    "units_mismatch": tot["units_mismatch"],
                                    "unexplained": tot["unexplained"],
                                    "stale_ledger": tot["stale_ledger"],
+                                   "zero_vol_trim": tot["zero_vol_trim"],
                                    "raw_fuller_expected_delta": tot["expected_delta"],
                                    "fact_expected_delta": tot["fact_expected_delta"],
                                    "totals": tot,
@@ -252,8 +257,9 @@ def main(argv: list[str]) -> int:
         return rc
     print(f"{COMMAND} —— v2 ↔ 旧库 逐 (数据集,档,月) 对拍 {tag}")
     print("  ℹ 判据 = 逐日行数 + 内容指纹；行数不等只允许「预期正差」：")
-    print("     · 差异台账点名（raw_fuller / raw_only，且差值逐单元相符）；或")
-    print("     · **事实层背书**（业务层该日行数 == 事实层该日行数；2026-11-04 起，DEF-20261104-02）")
+    print("     · 差异台账点名（raw_fuller / raw_only / 重标的 baseline_merged_fuller，且差值逐单元相符）；或")
+    print("     · **事实层背书**（业务层该日行数 == 事实层该日行数；2026-11-04 起，DEF-20261104-02）；")
+    print("     · kline **零量裁剪证据**（业务层=事实层、旧库多出的行逐行 volume=quote_volume=0；DEF-20261220-02 ②）")
     for line in render_rows(rows):
         print(line)
     if errs:
@@ -263,7 +269,7 @@ def main(argv: list[str]) -> int:
         for line in render_units(units):
             print(line)
     print(f"  合计：单元不一致 {tot['units_mismatch']} / 未解释日 {tot['unexplained']} / "
-          f"台账过期日 {tot['stale_ledger']} / "
+          f"台账过期日 {tot['stale_ledger']} / 零量裁剪日 {tot['zero_vol_trim']} / "
           f"预期正差 {tot['expected_delta']:,} 行（其中事实层背书 {tot['fact_expected_delta']:,}）"
           f" / 跑不动的月 {tot['unrunnable_months']}")
     print("  判读：" + ("PASS" if rc == 0 else "FAIL")
