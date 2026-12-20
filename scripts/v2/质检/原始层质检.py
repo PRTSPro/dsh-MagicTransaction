@@ -4462,6 +4462,64 @@ def _self_test() -> int:
                 print("  ㉒g2 历史备份 .bak-20260101-000000 没被当旧份删掉（保护线生效）：",
                       "OK" if _g22g2 else "FAIL")
                 ok &= bool(all((_g22a, _g22b, _g22c, _g22d, _g22e, _g22f, _g22g, _g22g2)))
+                # 🔴 ㉒j（2026-12-20，DEF-20261203-02）：**越界自证的可写面**
+                #   旧实现把「改写」里除账本外的一切都算越界 ⇒ 只要目录里已有 .bak / checkpoint
+                #   ⇒ `--apply` 永远 rc=1（2026-12-03 实测：轮转删 2 份 .bak + 改写 checkpoint）。
+                #   这组：① 真跑 apply（目录里先造出 7 份 .bak + 已有 ckpt）⇒ guard 必须 ok；
+                #        ② 纯函数负例：目录里多一个无关文件 / 删一个非 .bak / 改一个非白名单 ⇒ 判越界点名。
+                _p22j = _p22 / "j"
+                _p22j.mkdir(parents=True, exist_ok=True)
+                _led22j = _p22j / "led_j.json"
+                _ck22j = _p22j / "ck_j.json"
+                _pl22j = _p22j / "plan_j.json"
+                _ck22j.write_text('{"old": true}', encoding="utf-8")
+                # 现场：目录里已有 5 份 .bak（**固定早名**，避免同秒重建同名把差异吃掉）+ 已有 ckpt
+                _led22j.write_text(json.dumps(_mk22([_dA22], [_dB22]), ensure_ascii=False),
+                                   encoding="utf-8")
+                for _k22j in range(5):
+                    (_p22j / f"led_j.json.bak-2026010{_k22j + 1}-000000").write_text(
+                        "{}", encoding="utf-8")
+                _baks_before = sorted(x.name for x in _p22j.glob("led_j.json.bak-*"))
+                _r22j = _me.prune_ledger(_mk22([_dA22], [_dB22]), _FakeCon(), dry=False,
+                                         rule="tst.fundA", days=[_dA22], now_fn=_now22,
+                                         ckpt_path=_ck22j, plan_path=_pl22j,
+                                         ledger_path=_led22j)
+                _ag22j = _r22j.get("apply_guard") or {}
+                _rmv22j = set(_ag22j.get("removed") or [])
+                _chg22j = set(_ag22j.get("changed") or [])
+                _g22j = bool(_r22j.get("removed_n")
+                             and _ag22j.get("ok") is True
+                             and (_ag22j.get("violations") or []) == []
+                             and bool(_rmv22j & set(_baks_before))     # 轮转真的删了旧 .bak
+                             and "ck_j.json" in _chg22j)                # checkpoint 被改写且被认
+                _sjA = {"led.json": 10, "led.json.bak-20260101-000000": 5, "ck.json": 7}
+                _vj_green = _me.prune_apply_violations(
+                    dict(_sjA), {"led.json": 11, "ck.json": 8},
+                    ledger_name="led.json", plan_name="plan.json", ckpt_name="ck.json")
+                _vj_add = _me.prune_apply_violations(
+                    dict(_sjA), {**_sjA, "别人.txt": 1},
+                    ledger_name="led.json", plan_name="plan.json", ckpt_name="ck.json")
+                _vj_del = _me.prune_apply_violations(
+                    {"led.json": 10, "x.dat": 2, "ck.json": 7}, {"led.json": 11, "ck.json": 8},
+                    ledger_name="led.json", plan_name="plan.json", ckpt_name="ck.json")
+                _vj_chg = _me.prune_apply_violations(
+                    {"led.json": 10, "y.dat": 1, "ck.json": 7}, {"led.json": 11, "y.dat": 2, "ck.json": 8},
+                    ledger_name="led.json", plan_name="plan.json", ckpt_name="ck.json")
+                _g22k = (_vj_green.get("ok") is True and _vj_green.get("violations") == []
+                         and _vj_add.get("ok") is False
+                         and any("新增 别人.txt" in x for x in _vj_add.get("violations") or [])
+                         and _vj_del.get("ok") is False
+                         and any("删除 x.dat" in x for x in _vj_del.get("violations") or [])
+                         and _vj_chg.get("ok") is False
+                         and any("改写 y.dat" in x for x in _vj_chg.get("violations") or []))
+                print(f"  ㉒j 越界自证可写面：apply 带 .bak 轮转+ckpt 改写 ⇒ guard ok={_ag22j.get('ok')}"
+                      f" violations={_ag22j.get('violations')}（删了 .bak={'是' if _rmv22j & set(_baks_before) else '否'}"
+                      f" removed={sorted(_rmv22j)[:4]} changed={sorted(_chg22j)[:4]} n_bak_before={len(_baks_before)}"
+                      f" removed_n={_r22j.get('removed_n')}）；"
+                      f"纯函数 绿={_vj_green.get('ok')} 新增红={_vj_add.get('violations')} "
+                      f"删除红={_vj_del.get('violations')} 改写红={_vj_chg.get('violations')}：",
+                      "OK" if (_g22j and _g22k) else "FAIL（可写面没修好或负例不红）")
+                ok &= bool(_g22j and _g22k)
             finally:
                 _me.RULES.RULES[:] = _rules_before22
                 _me.lake_idents_of_day = _real_ids22
