@@ -1068,7 +1068,12 @@ def main(argv: list[str]) -> int:
         emit_json(False, code="calendar_too_old", msg=str(e))
         return 1
     cal = Calendar(CAL.open_days(cal_df))
-    today_td = cal.trading_day(now) or (cal.days[-1] if cal.days else None)
+    # 🔴 2026-12-20：原兜底 `cal.days[-1]` = **日历最后一天**（20271231，未来的占位日历）——
+    #   周末/节假日**白天**跑（`trading_day(now)` 返回 None）⇒ today_td=2027-12-31 ⇒
+    #   fut_main/fut_oi_daily 写 2027-12-31 快照（实测 12-20 10:01 那次还把 raw/fut/2027-12-31
+    #   落了 116 份）。改成「**≤ 今天的最近开市日**」（cal.window）——不再造未来日。
+    _w = cal.window(now.strftime("%Y%m%d"), 1)
+    today_td = cal.trading_day(now) or (_w[-1] if _w else None)
     if not today_td:
         log("rejected: 交易日历为空")
         emit_json(False, code="calendar_empty")
