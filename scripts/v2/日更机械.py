@@ -414,7 +414,8 @@ PHASE_CARRIERS: dict[str, tuple[str, str]] = {
                               "要整链重跑就手动 `--phase main`"),
     "ingest":      ("cron", "17:00 工作日（daily-ingest）"),
     "derive":      ("cron", "01:30 + 18:30（derive-0130 / derive-1830）"),
-    "crypto":      ("cron", "11:15 / 15:15 带闸重试（crypto-retry-1115 / -1515）"),
+    "crypto":      ("cron", "15:15 带闸重试（crypto-retry-1515）；11:15 槽 2026-12-23 删（WAIT-20261222-01："
+                            "cryptofact 10:40 最坏 150min，与 11:15 同域重试结构性冲突）"),
     "cryptobatch": ("cron", "08:30 每天一次（crypto-batch，加密主载体：只取数 b0/b0b/b0c/b0d）"),
     "cryptofact": ("cron", "10:40 每天一次（crypto-fact）：b1/b2/b3/b4/b7/b8/b9 事实链"
                            "（2026-12-20 从 cryptobatch 拆出，DEF-20261203-06 老板拍板③）"),

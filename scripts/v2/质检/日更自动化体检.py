@@ -721,7 +721,9 @@ EXPECT_PLUGIN_TASKS: dict[str, list[str] | None] = {
     "A-data 加密日批": ["crypto-batch"],
     # ⚠️ 待补：老板 2026-11-03 拍板「要补回」（DEF-20261103-10 已记施工清单），
     #    本轮不执行 ⇒ 这两条 id 在 tasks.json 里**还不存在**，⑦ 会如实判红并点名该单。
-    "A-data 加密机械": ["crypto-retry-1115", "crypto-retry-1515"],
+    # 🔴 2026-12-23（WAIT-20261222-01）：`crypto-retry-1115` 已删（cryptofact 10:40 最坏 150min
+    #    与 11:15 同域重试必撞 ⇒ rc=3 饿死）；重试只剩 15:15 一条 —— 载体仍在，只是少一个槽。
+    "A-data 加密机械": ["crypto-retry-1515"],
     "A-data 期货机械": ["futures"],
     "A-data 研报机械": ["research"],
     "A-data 原始层补拉": ["rawbackfill"],
@@ -4575,7 +4577,7 @@ def self_test() -> int:
                          "yielded_s": 0.0, "wait_budget_s": 240, "blocker_pid": 28528,
                          "blocker_phase": _bl, "pending": ["b5", "b5b"]}},
             ensure_ascii=False), encoding="utf-8")
-    _ss33 = judge_same_domain_starvation(_d33)
+    _ss33 = judge_same_domain_starvation(_d33, since="2026-11-19 19:30")
     ck("㉝b 同域饥饿（crypto 被 cryptoarchive 挡、且晚于 SINCE）⇒ 命中 1 条",
        len(_ss33["hits"]) == 1 and _ss33["hits"][0]["phase"] == "crypto"
        and "cryptoarchive" in _ss33["hits"][0]["blocker"])
@@ -4585,6 +4587,17 @@ def self_test() -> int:
     _ss33_all = judge_same_domain_starvation(_d33, since="2000-01-01 00:00")
     ck("㉝b `since` 放到 2000 年 ⇒ 老账也照报（证明 SINCE 是唯一的分界，不是硬编码过滤）",
        len(_ss33_all["hits"]) == 2)
+    ck("㉝b 默认 SINCE 已随 2026-12-23 整改前移（11-19 夹具旧账不再计入）⇒ 0 条",
+       judge_same_domain_starvation(_d33)["hits"] == [])
+    (_d33 / "机械_crypto_20261223-040000_busy.json").write_text(json.dumps(
+        {"schema": 2, "verdict": "SKIP(busy)", "started": "2026-12-23T04:00:00", "phase": "crypto",
+         "elapsed_s": 261.3, "why": "外部写方：写锁[global]：cryptoarchive(pid=4)",
+         "starved": {"phase": "crypto", "kind": "busy_timeout", "waited_s": 261.3,
+                     "yielded_s": 0.0, "wait_budget_s": 240, "blocker_pid": 4,
+                     "blocker_phase": "写锁[global]：cryptoarchive(pid=4)", "pending": ["b5", "b5b"]}},
+        ensure_ascii=False), encoding="utf-8")
+    ck("㉝b 整改后新发生的同域饥饿（2026-12-23T04:00）仍判红 ⇒ 负例",
+       len(judge_same_domain_starvation(_d33)["hits"]) == 1)
     import shutil as _sh33                                               # noqa: PLC0415
     _sh33.rmtree(_d33, ignore_errors=True)
 
@@ -4593,7 +4606,11 @@ def self_test() -> int:
 
 
 #: 2026-11-19 时间表整改（archive 14:00 → 13:00、catchUp=skip、`--wait-writers 300`）之前的历史饥饿不计。
-STARVATION_SINCE = "2026-11-19 19:30"
+#: 🔴 2026-12-23（WAIT-20261222-01）：cryptofact 10:40 → crypto-retry-1115 11:15 是**结构性冲突**
+#: （cryptofact 最坏 150 分钟 → 13:10；重试 11:15 距它只 35 分钟）⇒ 12-21/12-22 两次同域饥饿
+#: （cryptofact 被 crypto 挡 615s ⇒ rc=3）。整改 = 删 11:15 重试槽（tasks.json 18→17 条），只留 15:15。
+#: 两条旧 yield 台账仍在盘上（未删未改）；锚点自整改起重新起算：此后再有同域饥饿才判红。
+STARVATION_SINCE = "2026-12-23 03:00"
 
 #: 相位 → 写锁域（同一域的两个相位争**同一把** crypto/ashare 写锁 ⇒ 才有"互相饿死"这回事）。
 _PHASE_DOMAIN = {
