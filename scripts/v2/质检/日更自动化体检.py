@@ -4563,6 +4563,32 @@ def self_test() -> int:
     _bad33d = judge_archive_slot(_d33 / "ww900.json")
     ck("㉝a `--wait-writers 900` > 600 ⇒ 红", (not _bad33d[0]) and "600" in _bad33d[1])
 
+    # ㉝c cryptofact 槽位契约（2026-12-23，WAIT-20261222-01）：现排期 10:40 → 下一同域 14:00 = 200 分钟
+    #     > 最坏 152 分钟 ⇒ 绿；**把 crypto-retry-1115（11:15）加回 ⇒ 35 分钟 ⇒ 红**（负例）。
+    def _mk_tasks_fact(retry1115: bool) -> dict:                     # 只造 dict，不写盘
+        ts = [
+            {"id": "crypto-batch", "schedule": {"kind": "cron", "expr": "30 8 * * *"},
+             "command": {"exe": "x", "args": ["m.py", "--phase", "cryptobatch"]}},
+            {"id": "crypto-fact", "schedule": {"kind": "cron", "expr": "40 10 * * *"},
+             "command": {"exe": "x", "args": ["m.py", "--phase", "cryptofact"]}},
+            {"id": "crypto-archive-1400", "schedule": {"kind": "cron", "expr": "0 14 * * *"},
+             "command": {"exe": "x", "args": ["m.py", "--phase", "cryptoarchive"]}},
+            {"id": "crypto-retry-1515", "schedule": {"kind": "cron", "expr": "15 15 * * *"},
+             "command": {"exe": "x", "args": ["m.py", "--phase", "crypto"]}},
+        ]
+        if retry1115:
+            ts.append({"id": "crypto-retry-1115", "schedule": {"kind": "cron", "expr": "15 11 * * *"},
+                       "command": {"exe": "x", "args": ["m.py", "--phase", "crypto"]}})
+        return {"schema": 1, "tasks": ts}
+    (_d33 / "fact_ok.json").write_text(json.dumps(_mk_tasks_fact(False), ensure_ascii=False), encoding="utf-8")
+    _fok = judge_fact_slot(_d33 / "fact_ok.json")
+    ck("㉝c 现排期（10:40 fact，下一同域 14:00 = 200 分钟 > 最坏 152 分钟）⇒ 绿",
+       _fok[0] and (_fok[2].get("gap_min") or 0) == 200)
+    (_d33 / "fact_bad.json").write_text(json.dumps(_mk_tasks_fact(True), ensure_ascii=False), encoding="utf-8")
+    _fbad = judge_fact_slot(_d33 / "fact_bad.json")
+    ck("㉝c **保留 crypto-retry-1115（11:15）⇒ 红**（间隔 35 分钟 < 最坏 152 分钟）⇒ 负例",
+       (not _fbad[0]) and "最坏墙钟" in _fbad[1])
+
     for _nm, _st, _ph, _bl in (
             ("机械_crypto_20261119-200000_busy.json", "2026-11-19T20:00:00",
              "crypto", "写锁[global]：cryptoarchive(pid=1)"),
@@ -4726,6 +4752,63 @@ def judge_archive_slot(tasks_file=None, *, step_sum_s: int = 3300,
                        "届时低优先级相位会被饿死（实测 2026-11-19 rc=3）"), detail
     return True, (f"archive {hm[0]:02d}:{hm[1]:02d}｜catchUp=skip｜--wait-writers {ww}s｜"
                   f"最坏 {need_s / 60.0:.0f} 分钟 < 到 `{best[1]}` 的 {best[0]} 分钟"), detail
+
+
+def judge_fact_slot(tasks_file=None, *, wait_s: int = 2400, step_sum_s: int = 6600,
+                    margin_s: int = 120):
+    """㉝c **静态**（2026-12-23，WAIT-20261222-01）：`cryptofact` 的最坏墙钟必须**完全落在**下一同域槽位之前。
+
+    病灶（2026-12-21/22）：`cryptofact` 10:40 起（最坏 = 等待 2400s + 步超时 6600s = 9000s = 150 分钟
+    → 13:10）撞 11:15 的 `crypto-retry-1115`（间隔 35 分钟）⇒ 让路预算 600s 用尽 ⇒ rc=3、同域饥饿 2 次。
+    修法 = 删 11:15 重试槽（只留 15:15）；本判据钉死：最坏墙钟 < 到下一同域 cron 槽位的间隔。
+    负例化身：把 `crypto-retry-1115`（11:15）加回 tasks.json ⇒ 间隔 35 分钟 < 152 分钟 ⇒ 红。
+    """
+    p = pathlib.Path(tasks_file or SCHED_TASKS_JSON)
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:                                            # noqa: BLE001
+        return False, f"读不到 tasks.json（{type(e).__name__}: {e}）⇒ fail-closed", {}
+    tasks = doc.get("tasks") if isinstance(doc, dict) else doc
+    tasks = list(tasks or [])
+    me = None
+    for t in tasks:
+        if _phase_of_args((t.get("command") or {}).get("args")) == "cryptofact":
+            me = t
+            break
+    if me is None:
+        return False, "tasks.json 里没有 `--phase cryptofact` 的任务（拆相位被撤？）", {}
+    hm = _cron_hm((me.get("schedule") or {}).get("expr") or "")
+    if hm is None:
+        return False, (f"cryptofact 的 cron 不是「分 时 * * *」形状"
+                       f"（{(me.get('schedule') or {}).get('expr')}）⇒ 判不了槽位"), {}
+    start = hm[0] * 60 + hm[1]
+    best = None
+    for t in tasks:
+        if t is me:
+            continue
+        ph = _phase_of_args((t.get("command") or {}).get("args"))
+        if _domain(ph) != "crypto":
+            continue
+        h2 = _cron_hm((t.get("schedule") or {}).get("expr") or "")
+        if h2 is None:
+            continue
+        gap = (h2[0] * 60 + h2[1] - start) % 1440
+        if gap == 0:
+            continue
+        if best is None or gap < best[0]:
+            best = (gap, t.get("id"), (t.get("schedule") or {}).get("expr"))
+    detail = {"task": me.get("id"), "cron": (me.get("schedule") or {}).get("expr"),
+              "gap_min": None, "next_slot": None, "worst_min": None}
+    if best is None:
+        return False, "找不到同域（crypto）其它 cron 任务 ⇒ 判不了撞槽风险（fail-closed）", detail
+    need_s = int(wait_s) + int(step_sum_s) + int(margin_s)
+    detail.update(gap_min=best[0], next_slot=best[1], worst_min=round(need_s / 60.0, 1))
+    if need_s >= best[0] * 60:
+        return False, (f"cryptofact 槽位 {hm[0]:02d}:{hm[1]:02d} 的**最坏墙钟** {need_s / 60.0:.0f} 分钟"
+                       f"（等锁 {wait_s}s + 步超时和 {step_sum_s}s + 余量 {margin_s}s）≥ 到下一个同域槽位 "
+                       f"`{best[1]}`（{best[2]}）的间隔 {best[0]} 分钟 —— 最坏情况会撞上（2026-12-21/22 实测 rc=3）"), detail
+    return True, (f"cryptofact {hm[0]:02d}:{hm[1]:02d}｜最坏 {need_s / 60.0:.0f} 分钟 < 到 "
+                  f"`{best[1]}` 的 {best[0]} 分钟"), detail
 
 
 def judge_same_domain_starvation(ledger_dir=None, *, since: str = STARVATION_SINCE,
@@ -5681,6 +5764,10 @@ def main() -> int:
     info["archive_slot"] = {"ok": _as_ok, "why": _as_why, "detail": _as_detail}
     if not _as_ok:
         fails.append("㉝a 归档相位槽位契约：" + _as_why)
+    _fs_ok, _fs_why, _fs_detail = judge_fact_slot()
+    info["fact_slot"] = {"ok": _fs_ok, "why": _fs_why, "detail": _fs_detail}
+    if not _fs_ok:
+        fails.append("㉝c cryptofact 槽位契约：" + _fs_why)
     _ss = judge_same_domain_starvation()
     info["starved_same_domain"] = _ss
     if _ss["hits"]:
