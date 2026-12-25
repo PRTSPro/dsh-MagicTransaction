@@ -206,17 +206,19 @@
 | qc | 稳定 | `scripts/v2/质检/自检覆盖.py` | `%PY% scripts\v2\质检\自检覆盖.py` | argparse | — | — | ✓ | ✓ | 自检覆盖：**有 `--self-test` 的判据脚本，必须真有人跑它**（2026-10-2 |
 | qc | 稳定 | `scripts/v2/质检/落地前门禁.py` | `%PY% scripts\v2\质检\落地前门禁.py` | argparse | — | — | ✓ | ✓ | 落地前门禁 —— 批次**写入之前**的通用判据（移植 CHESHI staging/check |
 | qc | 稳定 | `scripts/v2/质检/落地回归.py` | `%PY% scripts\v2\质检\落地回归.py` | guard | — | — | ✓ | ✓ | 落地脚本离线回归（2026-10-03 全项目深度 review 修复批次新增） |
+| qc | 稳定 | `scripts/v2/质检/调度引擎存活.py` | `%PY% scripts\v2\质检\调度引擎存活.py` | argparse | — | — | ✓ | ✓ | 调度引擎存活 —— data-daily 调度引擎「还活着吗」的独立判据（DEF-2026122 |
 | qc | 稳定 | `scripts/v2/质检/财务可重建性.py` | `%PY% scripts\v2\质检\财务可重建性.py` | argparse | — | — | ✓ | ✓ | 财务可重建性：`ducklake_fin.tsh_*` 九表**必须仍能在事实层找到全部键**（ |
 | qc | 稳定 | `scripts/v2/质检/财务质检.py` | `%PY% scripts\v2\质检\财务质检.py` | guard | — | — | ✓ | ✓ | ⑫ 财务质检(ducklake_fin 全链路巡检) |
 | qc | 稳定 | `scripts/v2/质检/跨域写登记.py` | `%PY% scripts\v2\质检\跨域写登记.py` | argparse | W | — | ✓ | ✓ | 跨域写登记 —— 门禁域「跨域写登记」 |
 | qc | 工作台 | `scripts/v2/质检/跨盘一致性.py` | `%PY% scripts\v2\质检\跨盘一致性.py` | argparse | — | — | ✓ | ✓ | 路径与跨盘一致性体检（2026-10-04 立；**2026-10-26 重构成门禁可挂档**， |
 | qc | 稳定 | `scripts/v2/质检/通道巡检.py` | `%PY% scripts\v2\质检\通道巡检.py` | guard | — | — | ✓ | ✓ | ⑭ 分钟数据通道巡检(保底体系的眼睛) |
+| qc | 工作台 | `scripts/v2/质检/重活前置检查.py` | `%PY% scripts\v2\质检\重活前置检查.py` | guard | — | — | ✓ | ✓ | 重活前置检查 —— **任何重 IO / 长任务起手前的第一条命令**。 |
 | qc | 稳定 | `scripts/v2/质检/量级合理性.py` | `%PY% scripts\v2\质检\量级合理性.py` | argparse | — | — | ✓ | ✓ | 量级合理性判据（数据层） |
 | qc | 稳定 | `scripts/v2/质检/门禁.py` | `%PY% scripts\v2\质检\门禁.py` | argparse | — | ✓ | ✓ | ✓ | 全项目统一门禁（2026-10-01 全项目 review #28 新增） |
 | qc | 稳定 | `scripts/v2/质检/门禁可信度.py` | `%PY% scripts\v2\质检\门禁可信度.py` | argparse | — | — | ✓ | ✓ | 门禁可信度（元判据）—— 回答「**门禁自己可不可信**」，而不是「数据对不对」。 |
 | qc | 工作台 | `scripts/v2/质检/门禁域清单生成.py` | `%PY% scripts\v2\质检\门禁域清单生成.py` | argparse | — | — | — | — | 生成 `.agents/docs/门禁域清单与演进.md` 的「当前域清单」（机械生成，**别手 |
 | qc | 稳定 | `scripts/v2/质检/陷阱台账.py` | `%PY% scripts\v2\质检\陷阱台账.py` | argparse | W | — | ✓ | ✓ | 陷阱台账：`已知陷阱.md` 的每条都必须**登记状态、载体、判据指针与复核日**（2026-1 |
-| qc | 稳定 | `scripts/v2/质检/预设体检.py` | `%PY% scripts\v2\质检\预设体检.py` | guard | — | — | ✓ | ✓ | 预设体检 —— DSH 三模式预设（dev 开发模式 / prod 生产模式 / staff 幕 |
+| qc | 稳定 | `scripts/v2/质检/预设体检.py` | `%PY% scripts\v2\质检\预设体检.py` | guard | — | — | ✓ | ✓ | 预设体检 —— DSH 三模式预设（dev 开发模式 / prod 生产模式 / staff 助 |
 | meta | 工作台 | `scripts/v2/元数据/元数据清洗.py` | `%PY% scripts\v2\元数据\元数据清洗.py` | guard | — | ✓ | ✓ | ✓ | 数据清洗(全做版) |
 | meta | 工作台 | `scripts/v2/元数据/同步元数据表.py` | `%PY% scripts\v2\元数据\同步元数据表.py` | guard | — | — | ✓ | ✓ | 把元数据映射表写入业务层 lake(2026-09-28 起;原 minute_v2.duckd |
 | contract | 工作台 | `scripts/v2/策略契约/决策转订单.py` | `%PY% scripts\v2\策略契约\决策转订单.py` | argparse | — | — | ✓ | ✓ | P1 · 决策 → OrderIntent 等价映射 + 全量逐位对拍（2026-10-19）。 |

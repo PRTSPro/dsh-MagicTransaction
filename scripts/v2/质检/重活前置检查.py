@@ -30,10 +30,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # scripts\v2
 from 路径 import ROOT                                              # noqa: E402（路径单一来源，D1）
+from _cli import emit_envelope, guard_argv                         # noqa: E402（CLI 契约：--help/未知旗标拒绝/D3 共享 envelope）
 
 STATE = ROOT / "_state"
 PY = ROOT / ".venv" / "Scripts" / "python.exe"
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+_KNOWN_FLAGS = ("--json", "--self-test", "--help", "-h")
 
 
 # ---------------------------------------------------------------- 纯函数（可自检）
@@ -148,6 +151,7 @@ def check_memory() -> dict:
 
 
 def main(argv: list[str]) -> int:
+    argv = guard_argv(_KNOWN_FLAGS, __doc__, command="重活前置检查", allow_positional=False)
     as_json = "--json" in argv
     if "--self-test" in argv:
         return self_test()
@@ -157,9 +161,8 @@ def main(argv: list[str]) -> int:
     ok, msg = verdict(blockers)
 
     if as_json:
-        print(json.dumps({"schema": 1, "ok": ok, "command": "重活前置检查",
-                          "data": {"checks": checks, "blockers": blockers, "verdict": msg}},
-                         ensure_ascii=False))
+        emit_envelope("重活前置检查", ok,
+                      data={"checks": checks, "blockers": blockers, "verdict": msg})
     else:
         print("[重活前置检查] 起长任务/重 IO 前必看")
         for c in checks:

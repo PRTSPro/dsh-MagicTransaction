@@ -296,6 +296,11 @@ _PY: list[dict] = [
     #    `stability="稳定"` 的依据 = 注册表口径「被 `门禁.py` 引用」；纯静态（扫目录 + 读 spec + 校验 sha，
     #    不连 lake、不跑回测）⇒ `writes=False`；有 `--json`（envelope schema=1）、无 `--dry-run`。
     dict(domain="qc", verb="策略库布局", kind="py", entry="scripts/v2/质检/策略库布局.py", stability="稳定", writes=False, machine=True, dry=False, doc="策略库布局域 · 正式/迭代分离 + 正式版声明（判据 L1~L5，门禁第 86 域）：家族根 = 正式注册版（须有同名 .spec.json，且 registration.code_sha256 绑定当前 .py）/ `versions\\` = 迭代版 / `_retired\\` 不扫；扁平 `examples\\<域>\\*.py` = 遗留（crypto 红 / ashare·fut WARN）；`--self-test` 变异实证 L2/L3/L4/L5 能红。"),
+    # 🔴 2026-12-26（02:40 轮修 F11）：两个 12-20 新建的质检入口漏登记 ⇒ 门禁「CLI 注册表」F11 与「CLI 契约」F11 双红（`adata help` 看不到它们）。
+    #    调度引擎存活 = 门禁「调度引擎存活」域（第 88 域，2026-12-20 DEF-20261220-01）的判据载体，被门禁.py 引用 ⇒ stability=稳定；
+    #    重活前置检查 = 02:40/03:00 卡起手第一条命令（2026-12-15 加），人工按需 ⇒ 工作台。
+    dict(domain="qc", verb="调度引擎存活", kind="py", entry="scripts/v2/质检/调度引擎存活.py", stability="稳定", writes=False, machine=True, dry=False, doc="调度引擎存活 —— data-daily 调度引擎「还活着吗」的独立判据（DEF-20261220-01，门禁「调度引擎存活」域）：读 runs.jsonl 最新一条 + 引擎 pid，超过 --max-age-hours 或 pid 不在 ⇒ rc=1；`--json` envelope；`--self-test`。"),
+    dict(domain="qc", verb="重活前置检查", kind="py", entry="scripts/v2/质检/重活前置检查.py", stability="工作台", writes=False, machine=True, dry=False, doc="重活前置检查 —— 任何重 IO / 长任务起手前的第一条命令：查门禁锁 / md_tools 进程 / 日更写锁 / 内存四项；全清 rc=0，有阻塞 rc=1；`--json` envelope；`--self-test`。"),
 ]
 
 # ─────────────────────────────────────────────────────────── Rust 侧（md_tools 子命令，12 个）
