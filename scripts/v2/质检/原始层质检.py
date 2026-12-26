@@ -2179,7 +2179,12 @@ def etf_check(con) -> dict:
     """
     out: dict = {"since": "", "judged_days": 0, "codes_checked": 0, "missing_total": 0,
                  "missing": [], "truncated": False, "skipped": "",
-                 "covered_elsewhere": 0, "covered_examples": []}
+                 "covered_elsewhere": 0, "covered_examples": [],
+                 "accepted_excluded": 0}
+    # 2026-12-26（老板批准，登记 `已接受缺口.json` 的 etf.day accepted 日）：与通用 RW-1 同口径
+    #   —— accepted 日**只报数、不判红**；补拉修好后必须从账本摘除（RW-4 的陈旧检查会抓）。
+    accepted = {str(x) for x in ((load_ledger().get("rules", {}).get("etf.day", {}) or {})
+                                 .get("accepted", []) or []) if x}
     rule = next((r for r in RULES.RULES if r["name"] == "etf.day"), None)
     since = str((rule or {}).get("lake_since") or "")
     if rule and since == "@INIT":
@@ -2214,6 +2219,9 @@ def etf_check(con) -> dict:
         want.setdefault(str(d)[:10], set()).add(str(c))
     for d in days:
         codes = want.get(d) or set()
+        if d in accepted:
+            out["accepted_excluded"] += len(codes)       # 已接受缺口日：只报数，不判红
+            continue
         out["codes_checked"] += len(codes)
         if not codes:
             continue
@@ -3613,6 +3621,45 @@ def _self_test() -> int:
                   + (f"｜{e0['error'][:60]}" if e0.get("error") else "") + "：",
                   "OK" if good9 else "FAIL")
             ok &= bool(good9)
+
+            # ⑨b etf.day 的**已接受缺口豁免**（2026-12-26 老板批准登记缺口账本）：accepted 日只报数不判红；
+            #    负例化身：不登记时仍红（missing_total 1）、登记后 missing_total 0 且 accepted_excluded 1。
+            _froot2 = tmp / "fact2"
+            (_froot2 / "etf" / "etf_day").mkdir(parents=True, exist_ok=True)
+            _c3 = duckdb.connect()
+            _c3.execute("create table t3(trade_date DATE, ts_code VARCHAR)")
+            _c3.execute("insert into t3 values (DATE '2026-10-21','CCC.SH')")
+            _c3.execute(f"copy (select * from t3) to '{(_froot2 / 'etf' / 'etf_day' / '2026.parquet').as_posix()}' (FORMAT PARQUET)")
+            _c3.close()
+            _led = _me.LEDGER
+            _led.parent.mkdir(parents=True, exist_ok=True)
+            _led_saved = _led.read_text(encoding="utf-8") if _led.exists() else None
+            _saved_fact2 = RAW.FACT_ROOT
+            RAW.FACT_ROOT = _froot2
+            _c4 = duckdb.connect()
+            try:
+                _led.write_text(json.dumps({"init_date": "2026-10-13", "rules": {}}, ensure_ascii=False), encoding="utf-8")
+                _me._DIR_CACHE.clear()
+                _me._RAWDAYS_CACHE.clear()
+                ea = _me.etf_check(_c4)
+                _led.write_text(json.dumps({"init_date": "2026-10-13", "rules": {"etf.day": {"accepted": ["2026-10-21"], "n": 1}}}, ensure_ascii=False), encoding="utf-8")
+                eb = _me.etf_check(_c4)
+            finally:
+                _c4.close()
+                RAW.FACT_ROOT = _saved_fact2
+                if _led_saved is None:
+                    try:
+                        _led.unlink()
+                    except OSError:
+                        pass
+                else:
+                    _led.write_text(_led_saved, encoding="utf-8")
+            good9b = (ea.get("missing_total") == 1 and eb.get("missing_total") == 0
+                      and eb.get("accepted_excluded") == 1)
+            print("  ⑨b etf.day 已接受缺口豁免：缺 %s→%s（accepted_excluded %s）：%s"
+                  % (ea.get("missing_total"), eb.get("missing_total"), eb.get("accepted_excluded"),
+                     "OK" if good9b else "FAIL"))
+            ok &= bool(good9b)
 
             # ⑩ **覆盖语义**（(d)，2026-10-18 老板批）：当日目录没有文件、但邻日目录有一份
             #    **字节能证明覆盖这一天**的响应 ⇒ 不算缺（计 `covered_elsewhere`）；
