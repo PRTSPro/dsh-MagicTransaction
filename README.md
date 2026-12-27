@@ -28,7 +28,7 @@ A 股分钟级行情数据库（事实层 Parquet + **十个在役 DuckLake**：
 | `ducklake_fin\` | **财务库 lake**（2026-09-29 迁，原 `financial.duckdb` 已于 2026-09-29 删除）：`tsh_*` tushare 九表冻结基线（止 2026-09-19）；`src_gpcw` 通达信期文件 120 期原始层；`dic_gpcw_item` 字典；`v_gpcw_core` 核心视图；`ind_calc` 39 个自产指标；`ann_*` 公告事件；`ann_pdf_files` PDF 索引；`fin_ttm_ev`/`fin_share_ev`/`fin_point_meta` 财务时点事件表（2026-09-28 直连改造新增，口径正本 `apps\strategy\fin_sql\fin_point_views.sql`，由 `scripts\v2\落地\财务时点事件落地.py` 重建） | 1.7 GB（21 表；旧库 2.0 GB） |
 | `ducklake_pools\` | **股票池 lake**（2026-09-29 迁，原 `pools.duckdb` 已于 2026-09-29 删除）：`pools`（池元数据 kind=static/rule + provenance）/ `pool_members`（**区间制成员** valid_from~valid_to）/ `pool_log`（变更留痕）/ 侧表 `index_cons_history`、`np_growth2*_intervals` / 视图 `v_pool_now`；由 `strategy pool` CLI 管理（12 子命令，`--db` 默认即本目录），策略 `CONFIG.universe = ["pool:<名>"]` 一行引用；在役 45 池（2026-10-19 实测 `strategy pool list --json`；真时点：`all_listed`/`mainboard`/`csi800_mainboard`/中证宽基族 `csi300_pit`·`csi500_pit`·`csi800_pit`·`csi1000_pit`·`csi_a500_pit`/预增池 `np_growth2_mainboard`·`np_growth2v2_mainboard`/**B2 专用池 `b2_lowvol_800`**（2026-10-01：中证800真时点 ∩ 上月末60日波动率∈(1.2%,3%)，月度调仓）/ETF 池族）；逐日成分 = `universe_mode="daily"` → `bars.in_universe`；体检/台账 `scripts\v2\质检\池库体检.py` | 2.4 MB（2026-10-03 实测 40 池 / 77,426 区间行） |　**2026-10-10 追加 ETF 池族**（规则池，参数在 `元数据\etf_pools\`：`etf_all` 2,514 / `etf_liquid` 597 / `etf_industry` 60；2026-10-19 实测共 45 池；数据 = `D:\A-data\fact\etf\`，见 `.agents\docs\ETF域迁移与池子系统.md`）|
 | `ducklake_idx\` + `D:\A-data\fact\index_day\` | **指数日线库**（2026-09-25 新增，2026-09-29 迁 lake）：19 只 = 9 宽基 + 10 中证行业（上证指数 1990-12-19 起）；`idx_day` + `index_universe` + `import_log`；视图 `raw_index_day`、`week_idx` 周K；腾讯 fqkline 免费源，独立库与业务层并行互不影响 | 97,171 行，至 2026-11-06 |
-| `ducklake_crypto_v2\` | **加密库 lake**（2026-10-02 新增，（`lakedb.LAKES` 第 6 条；**在役 10 个 lake** 之一），`key=crypto`）：`kline`（K 线 symbol×freq×ts）/ `funding`（资金费 per-8h）/ `open_interest`（持仓量）/ `long_short`（多空比三口径）/ `taker_ratio`（主动买卖量）/ `symbol_meta`（标的静态信息）/ `import_log`（幂等账本）/ `fingerprint_log`（内容指纹账本，2026-10-04 新增）/ `metrics_5m`（5m 指标归档，2026-10-19）/ **`daily_universe`**（当日标的清单）/ **`funding_effective`**（资金费生效口径）；Binance U 本位永续免费公共源（**无需 API key**，**必须走代理**）；落地 `scripts\v2\落地\加密日更.py`，CLI `md_tools crypto status\|query\|overview`，质检 `scripts\v2\质检\加密质检.py`（已挂门禁）；**独立成域，不与 A 股混合**——UTC naive 时间、日频 = UTC 日、绩效年化 365（A 股 244），回测走 `strategy backtest --market crypto`。⚠️ 持仓量/多空比/主动买卖量交易所**只保留最近 30 天** | **529 标的 / 11 张表**；规模**随日更增长**（实时见 `md_tools crypto status`；2026-11-07 实测 7.35 亿行、含 5m/15m/30m） |
+| `ducklake_crypto_v2\` | **加密库 lake**（2026-10-02 新增，（`lakedb.LAKES` 第 6 条；**在役 10 个 lake** 之一），`key=crypto`）：`kline`（K 线 symbol×freq×ts）/ `funding`（资金费 per-8h）/ `open_interest`（持仓量）/ `long_short`（多空比三口径）/ `taker_ratio`（主动买卖量）/ `symbol_meta`（标的静态信息）/ `import_log`（幂等账本）/ `fingerprint_log`（内容指纹账本，2026-10-04 新增）/ `metrics_5m`（5m 指标归档，2026-10-19）/ **`daily_universe`**（当日标的清单）/ **`funding_effective`**（资金费生效口径）；Binance U 本位永续免费公共源（**无需 API key**，**必须走代理**）；落地 `scripts\v2\落地\加密日更.py`，CLI `md_tools crypto status\|query\|overview`，质检 `scripts\v2\质检\加密质检.py`（已挂门禁）；**独立成域，不与 A 股混合**——UTC naive 时间、日频 = UTC 日、绩效年化 365（A 股 244），回测走 `strategy backtest --market crypto`。⚠️ 持仓量/多空比/主动买卖量交易所**只保留最近 30 天** | **668 标的 / 11 张表**；规模**随日更增长**（实时见 `md_tools crypto status`；2026-12-27 实测 1,022,900,895 行，1m/1h/1d 口径、不含 5m/15m/30m） |
 | `ducklake_rep\` | **研报库 lake**（2026-10-12 新增，（`lakedb.LAKES` 第 8 条；**在役 10 个 lake** 之一），`key=rep`）：`rep_master`（东财研报中心**全市场按日枚举**，1 行 = 1 篇，唯一键 `rep_id`＝infoCode）/ `rep_import_log`（逐日账本：源声明 `hits` vs 实存）/ `rep_md_index`（正文 markdown 索引）+ 5 张派生（`rep_daily_stats` / `rep_stock_daily` / `rep_org_daily` / `rep_eps_revision` / `rep_theme_daily`）；落地 `scripts\v2\落地\研报日更.py` + `研报汇总.py`，规则层 `scripts\v2\研报规则.py`；正文 markdown 正本 `rep_md\`（+ `rep_sum\` 日汇总）；质检 `scripts\v2\质检\研报质检.py`（R1~R8，已挂门禁）；CLI `md_tools rep status|query|summary|find`；**独立成域**，日更挂 DSH「研报域日更 22:40」独立任务 | 137 篇 / 2 个发布日（2026-10-12 建库当日实测） |
 | `ducklake_ann\` | **公告库 lake**（2026-10-05 新增，（`lakedb.LAKES` 第 7 条；**在役 10 个 lake** 之一），`key=ann`）：`ann_master`（全量公告元数据，1 行 = 1 条，唯一键 `ann_id`＝PDF 文件名数字）/ `ann_import_log`（逐日账本 + **完整性门**：源声明 `totalAnnouncement` vs 实存，容差 0.2%）/ `ann_md_index`（正文 markdown 索引）；落地 `scripts\v2\落地\公告日更.py`（巨潮 cninfo 全量公告，**日更 ⑧c 步**）+ `公告事件派生.py`（**投影** → `ducklake_fin.ann_forecast/ann_express/ann_disclosure`，下游契约不变；旧 `财务公告流.py` 已退役）；**正文 markdown 持久层** `ann_md\<YYYY>\<YYYY-MM-DD>\<ann_id>.md` + 同日 `_index.md`（AI 读一天公告的入口）；质检 `scripts\v2\质检\公告质检.py`（A1~A7，已挂门禁，A7 判**注册表三处同构**）；`md_tools status` 第 9 节 `ann`（只报不判）。⚠️ `pageSize` 硬固定 30/页、**`ann_date` = 源分组日**（≠上传时刻日）、翻页**不能信 `totalpages`**、**单查询最多 100 页/3000 条**（已按 `plate` 三分区绕过） | 2026-10-05 新增；**2026-10-06 交付：111,177 行 / 67 个交易日**（0715~1002 全窗口）、正文 md 2,500 篇、门禁 15 域全绿 |
 | ~~`ducklake_bt\`~~ | **回测冻结 K 线库 —— 已退役删除**（2026-09-29；2026-09-27 新增 → 2026-09-29 迁 lake 并逐表对拍 PASS，**曾 22.16 GB**）：`day_qfq`（2009 起供预热）/ `min5/15/30/60_qfq`（2016 起）+ `qfq_factor` + `stock_universe` + `meta`（`day_qfq` 曾 14,673,637 行 / `min5_qfq` 曾 534,803,390 行，对拍记录 `工作区\数据库DuckLake化_20260929\对拍记录_bt.md`）；口径 `qfq = 后复权 ÷ f_end`（每码全年份因子末值），锚定 2026-09-24。**退役理由**：它冻的是**前复权视图**（不可复现、改区间就改价）；行业做法是冻不可变事实 = 原始价 + 因子 + 公司行为表 —— 事实层 + `ducklake\raw_adj_factor` + `D:\A-data\fact\xdxr\` 已齐备，业务层覆盖更广（分钟 2009-01-05 起）且现场装配 1.6s。建库/验证脚本归档 `工作区\回测复权口径_20260929\_退役归档\`；`bars="kline"` 已 fail fast | 已删除（F 盘可用 624.6 GB） |
@@ -60,6 +60,7 @@ con.execute("SELECT * FROM minute_60_adj WHERE ts_code='600519.SH' AND trade_tim
 
 - lake 注册表：`biz`=`ducklake\`（后复权业务层）/`fin`=`ducklake_fin\`/`idx`=`ducklake_idx\`/
   `pools`=`ducklake_pools\`（别名 `pool`）/`ind`=`ducklake_ind\`/`crypto`=`ducklake_crypto_v2\`/
+  `ann`=`ducklake_ann\`/`rep`=`ducklake_rep\`/`fut`=`ducklake_fut\`/`tradfi`=`ducklake_tradfi\`/
   `bt`=`ducklake_bt\`（**目录已于
   2026-09-29 退役删除**，注册项暂留、挂载会失败——回测数据源见 §4 策略层行）；
   `ro=True` 只读挂载，写方 `ro=False`；手写等价形态 = `ATTACH 'ducklake:sqlite:<catalog.db>'
@@ -97,10 +98,14 @@ con.execute("SELECT * FROM kline WHERE symbol='BTCUSDT' AND freq='1m' ORDER BY t
 
 > 完整顺序与参数见 `.agents\docs\高频任务配方.md`。**自动化载体（2026-11-03 起，取代早期「DSH 会话定时任务」口径）**：
 > ① **数据日更 = DSH 原生插件 `apps\dsh_data_daily\`**（独立调度器 + 仪表盘），**唯一真相 = 它的 `tasks.json`**：
-> **16 个任务（2026-11-23 实测）**：`daily-ingest` 17:00 周一到五 · `derive-0130` / `derive-1830`（业务层重算）·
-> `crypto-batch` 08:30（加密唯一入口）· `crypto-retry-1115` / `crypto-retry-1515`（带闸重试）· `crypto-archive-1400`（14:00 b5/b5b/b6）·
-> `futures` 17:40 · `research` 22:40 · `rawbackfill` 03:30 · `pools` 09:00 · `backup-auto` 23:30 · `backup-raw` 周日 05:30 ·
-> `crypto-online-c8` 周日 03:00 · `crypto-meta-fresh` 周日 04:10 · `review-ingest` 每 30 分钟（会话归档 + 操作入账）；
+> **17 个任务（2026-12-27 实测）**：`daily-ingest` 17:00 周一到五（`0 17 * * 1-5`）· `derive-0130` 01:30（`30 1 * * *`）·
+> `derive-1830` 18:30（`30 18 * * *`）· `rawbackfill` 03:30（`30 3 * * *`）· `pools` 09:00（`0 9 * * *`）·
+> `futures` 17:40 周一到五（`40 17 * * 1-5`）· `research` 22:40（`40 22 * * *`）·
+> `crypto-batch` 08:30（`30 8 * * *`，加密取数）· `crypto-fact` 10:40（`40 10 * * *`，加密事实链 b1~b4+b7~b9）·
+> `crypto-archive-1400` 14:00（`0 14 * * *`，b5/b5b/b6）· `crypto-retry-1515` 15:15（`15 15 * * *`，带闸重试）·
+> `backup-auto` 23:40（`40 23 * * *`）· `backup-raw` 周日 05:30（`30 5 * * 0`）· `crypto-online-c8` 周日 03:00（`0 3 * * 0`）·
+> `crypto-meta-fresh` 周日 04:10（`10 4 * * 0`）· `review-ingest` 每 30 分钟（`*/30 * * * *`，会话归档 + 操作入账）·
+> `runs-archive-plan` 02:20（`20 2 * * *`，回测 runs 归档计划·只读）；
 > ② **质检式更新 = DSH 定时任务**（02:10 每日质检 · 03:00 每日复盘，按 dev/prod 两模式复盘刚过去的一天）。
 > 🔴 **`A-data *` 命名的 Windows 计划任务全部 Disabled 是预期状态、不许重建**（会与插件双跑抢写锁）。
 > 实况查询：`%PY% scripts\v2\日更机械.py --plan`（编排器视角）/ 插件仪表盘（载体视角）；判据 = `日更自动化体检.py` ⑦/⑬b'。
@@ -201,6 +206,7 @@ set PY=E:\A-data\.venv\Scripts\python.exe
 | 应用 | `apps\sim_train\` | 交易模拟训练（CLI+终端控制台+Web 控制台 serve+操作台账 journal/watch+监督器 supervise.py）：逐日/分钟回放、同行情重练、指标形态训练；行情读业务层 lake（config.py `connect_v2()`）、指标读 `ducklake_ind\`（env SIM_TRAIN_DB_IND 可覆盖指定库；指 `*.duckdb` 走旧单体形态——**该文件已于 2026-09-29 删除，须先从快照恢复出旧库**；`mirror\` 镜像已退役，MVCC 下常驻只读不再阻塞写入方）|
 | 应用（策略层） | `apps\strategy\`（2026-11-11 起随主仓 track）+ `apps\strategy_rs\` | 策略层：Python 运行器（loader/ctx/runner + manage 两遍管线 + 回测产物 reports + 股票池 universe）+ Rust 撮合引擎/股票池 CLI（binary `strategy`，workspace 第四成员）；策略样例 `apps\strategy\examples\{ashare,crypto}\`（**分域**：A 股 / 加密，loader 强制校验），产物区 `报告\回测\`；数据源正本 **lake 直连双视图**（`pl["bars"]="lake"`，业务层现场装配：`open/high/low/close`=后复权做信号、`raw_*`=原始价做撮合/涨跌停/资金，无 `f_end` 缩放；`"lake2"` 为等价历史别名；`fin_sql` 财务 PIT 口径正本不变），**除权除息会计层默认开启**（`D:\A-data\fact\xdxr\`；`--no-xdxr` 关闭），分钟级用 `bars_intraday="lake[:5min\|15min\|30min]"`（2009-01-05 起）；`bars="kline"` 与快照两件套均已退役；测试总入口 `tests\run_all.py`（**22 套件**，退出码可作门禁）；`python -m strategy …` 一律**须在 `E:\A-data\apps` 下运行**（否则 `No module named strategy`）|
 | 应用（实盘信号台） | `apps\live\`（2026-11-11 起随主仓 track） | **A 股实盘信号台**（2026-10-09 立项）：盘后跑（数据 17:30 入库后）产操作单 —— 候选清单 + 持仓退出建议（**跑策略自己的 `manage()`**，与回测同源）+ 组合风控读数 + T+1 复盘（纸面执行：次一交易日开盘买入 → d1/d5/d20/MFE/MAE，样本不足=灰灯）；**信号=建议、持仓=事实、不自动下单**；`python -m live init/buy/sell/cash/positions/run/report/eval/logs/doctor`（须在 `E:\A-data\apps` 下跑；`--json` schema=1、退出码 0/1/2/3）；台账 `data\live.duckdb`（成交=事实、持仓=派生；超卖/重复录入当场拒）、报告 `data\reports\<账户>\<日期>\操作单.md`；测试 `tests\run_all.py [--full]`（含**独立 SQL oracle 对拍**：live 候选 == 源表复算）；设计正本 `.agents\docs\实盘系统设计.md` |
+| 应用（全清单 · 12 个） | `apps\`（详见 [apps/README.md](apps/README.md)） | `sim_train\` 交易模拟训练（Python，回退实现）· `sim_train_rs\` 模拟训练 Rust 侧 · `strategy\` 策略层 Python 运行器 · `strategy_rs\` 策略层 Rust 撮合/股票池 CLI · `live\` A 股实盘信号台 · `live_crypto\` 加密实盘 · `live_core\` 实盘容器共用原语 · `dsh_data_daily\` 数据日更载体（插件）· `dsh_modes_preset\` 三模式预设正本 · `dsh_adata_console\` A-data 仪表台 · `dsh_chart_board\` K 线看板 · `research_lab\` 研究工场 |
 
 Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（增量 6.6 秒 / no-op 0.6 秒）。
 
@@ -210,7 +216,7 @@ Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（
    确需 glob 时用 `*.parquet` 并排除名字含 `.tmp` 的半成品。⚠️ 历史文案写的 `?????????.parquet`
    （9 个 `?`）与实际命名脱节 —— 事实层是 `D:\A-data\fact\1min\<YYYY-MM>\<YYYY-MM-DD>.parquet`，
    照字面 glob 会**扫不到任何文件**（静默漏数据）；2026-10-01 全项目 review 更正。
-2. **写入互斥**：lake 注册项 **10 条**（在役 **9 个** = biz/fin/idx/pools/ind/crypto/ann/rep/fut；**`bt` 目录已于 2026-09-29 退役删除**，注册项暂留）
+2. **写入互斥**：lake 注册项 **11 条**（在役 **10 个** = biz/fin/idx/pools/ind/crypto/ann/rep/fut/tradfi（`tradfi` 2026-12-05 新增）；**`bt` 目录已于 2026-09-29 退役删除**，注册项暂留）
    MVCC 并发，读者可在写入期间查询；
    但**同一 catalog 是 SQLite WAL 单写者**——两个写入方勿并发。只有 `ADATA_DB_MODE=legacy`
    回落旧单体 `.duckdb` 时才有「写时独占 / 常驻只读挡写方」。
