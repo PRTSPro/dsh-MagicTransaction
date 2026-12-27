@@ -532,7 +532,8 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
           keep_days: int = KEEP_DAYS, now_ms: int | None = None,
           interval: str = "5m", bar_ms: int | None = None,
           need: dict | None = None, warmup_bars: int | None = None,
-          bucket_4h: bool | None = None, source: str | None = None) -> dict:
+          bucket_4h: bool | None = None, source: str | None = None,
+          exhausted: Sequence[str] | None = None) -> dict:
     """把本轮 klines 合进缓存并落盘；返回**统计字典**（含 `ok`）。
 
     * `(ts_code,time)` 去重、**新覆盖旧**；
@@ -579,7 +580,7 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
             old = _empty()
     df = pd.concat([old, add], ignore_index=True) if len(add) else old
     if len(df) == 0:                                     # 空 + 空 ⇒ 不建文件
-        return _stats_of(df, now_ms=now, need=nd, path=p)
+        return _stats_of(df, now_ms=now, need=nd, path=p, exhausted=exhausted)
     # ① 去重（新覆盖旧）：concat 顺序 = 旧在前、新在后 ⇒ keep="last" 取新
     df = df.drop_duplicates(subset=["ts_code", "time"], keep="last")
     # ② 标的裁剪（可选）
@@ -587,7 +588,7 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
         keep = {str(s) for s in symbols}
         df = df[df["ts_code"].isin(keep)]
         if len(df) == 0:                                 # pragma: no cover - 换池子瞬间
-            return _stats_of(df, now_ms=now, need=nd, path=p)
+            return _stats_of(df, now_ms=now, need=nd, path=p, exhausted=exhausted)
     # ③ 滚动裁剪：逐标的保留各自最近 keep_days 天
     t_ms = _to_ms(df["time"])
     newest = t_ms.groupby(df["ts_code"]).transform("max")
@@ -610,7 +611,7 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
                 return hashlib.sha256(h.tobytes()).hexdigest()
 
             if _fp(df) == _fp(old.reset_index(drop=True)):
-                return _stats_of(df, now_ms=now, need=nd, path=p)
+                return _stats_of(df, now_ms=now, need=nd, path=p, exhausted=exhausted)
         except Exception:                                       # noqa: BLE001 —— 比不了就老实写
             pass
 
@@ -618,7 +619,7 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
     if source:
         _write_source(p, str(source), interval=str(nd["interval"]),
                       rows=int(len(df)), dropped_foreign_rows=int(dropped_foreign))
-    return _stats_of(df, now_ms=now, need=nd, path=p)
+    return _stats_of(df, now_ms=now, need=nd, path=p, exhausted=exhausted)
 
 
 # ────────────────────────────── 统计 / 覆盖判据 ──────────────────────────────
@@ -658,14 +659,61 @@ def _need_n(need: dict) -> int:
     return int(need["min_buckets"] if need.get("bucket_4h") else need["min_bars"])
 
 
+def _exhausted_ok(df: Any, *, need: dict, need_n: int, exhausted: Any) -> set[str]:
+    """「源侧穷尽的晚上架标的」= 允许按**自其首根到窗口末端连续**验收的集合。
+
+    判据（三条同时成立才算，不认"暂时没补上"）：
+      1. 标的在 `exhausted`（`bars_exhausted.json`：seed 真的去补过、源侧返回 0 行）；
+      2. 根数 < `need_n`，且**首根晚于所需窗口起点 + 1 根**（上架太晚，不是窗口内缺段）；
+      3. 自首根到窗口末尾**连续**（根数 ≥ 该跨度应有的 bar 数，且末根不落后超过 1 根）。
+
+    这类标的 2026-12-27 实测：`RAVEUSDT` 2025-12-14 上架 ⇒ 2268 根 < MIN_4H_ROWS=2400，
+    无论怎么补都补不出 2400 —— 旧逻辑只能把它们**整个剔出窗口**（universe 与回测不一致）；
+    现在改为**照常进窗口**、覆盖按物理可得的历史验收。⚠️ 未标 exhausted 的短标的不在此列
+    （照旧判红，要 seed 去补）。
+    """
+    import pandas as pd                                       # noqa: PLC0415
+
+    ex = {str(s) for s in (exhausted or ())}
+    if not ex or df is None or len(df) == 0:
+        return set()
+    bms = int(need["bar_ms"])
+    tt = pd.to_datetime(df["time"])
+    end_ms = int(tt.max().value // 10 ** 6)
+    g = tt.groupby(df["ts_code"].astype(str))
+    first = g.min()
+    last = g.max()
+    counts = g.size()
+    need_start = end_ms - (int(need_n) - 1) * bms
+    ok: set[str] = set()
+    for s in ex:
+        if s not in counts.index:
+            continue
+        n = int(counts.loc[s])
+        if n >= int(need_n):
+            continue
+        f = int(first.loc[s].value // 10 ** 6)
+        l = int(last.loc[s].value // 10 ** 6)
+        if f <= need_start + bms:            # 首根在窗口内 ⇒ 是缺段（不是上架晚）
+            continue
+        expected = int((end_ms - f) // bms) + 1
+        if n >= expected and l >= end_ms - bms:
+            ok.add(s)
+    return ok
+
+
 def verify(df: Any, symbols: Sequence[str] | None = None, *,
            min_buckets: int | None = None, bar_ms: int | None = None,
            bucket_4h: bool | None = None, need: dict | None = None,
-           interval: str = "5m", warmup_bars: int | None = None) -> dict:
+           interval: str = "5m", warmup_bars: int | None = None,
+           exhausted: Sequence[str] | None = None) -> dict:
     """逐标的覆盖检查 → `{"missing","counts","buckets","min","need","criterion"}`（**不抛**）。
 
     `min_buckets` 是**老参数**（等价于 `need["min_buckets"]`）—— 留着只为不打断老调用点；
     新代码请直接传 `need=bars_cache.window_need(...)`。
+
+    `exhausted`（2026-12-27）：源侧穷尽的上架晚标的；`_exhausted_ok()` 判为「自首根起连续」
+    的，不计入 missing（仍计入 `counts`/`min` 原值，不改口径）。
     """
     nd = _need_from(need, interval=interval, bar_ms=bar_ms, warmup_bars=warmup_bars,
                     bucket_4h=bucket_4h)
@@ -679,14 +727,18 @@ def verify(df: Any, symbols: Sequence[str] | None = None, *,
     cnt = _coverage(df, nd)
     need_n = _need_n(nd)
     b = {s: int(cnt.get(s, 0)) for s in syms}
-    missing = [s for s, n in b.items() if n < need_n]
+    _ex_ok = (set() if nd.get("bucket_4h")
+              else _exhausted_ok(df, need=nd, need_n=need_n, exhausted=exhausted))
+    missing = [s for s, n in b.items() if n < need_n and s not in _ex_ok]
     return {"missing": missing, "counts": b, "buckets": b,      # `buckets` 老名字保留
             "min": int(min(b.values())) if b else 0, "need": need_n,
-            "criterion": str(nd["criterion"]), "need_info": nd}
+            "criterion": str(nd["criterion"]), "need_info": nd,
+            "exhausted_short_ok": sorted(_ex_ok)}
 
 
 def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None,
-              symbols: Sequence[str] | None = None) -> dict:
+              symbols: Sequence[str] | None = None,
+              exhausted: Sequence[str] | None = None) -> dict:
     """统计字典（`merge` 的返回值 / `stats()` 的内核）。无数据 ⇒ 也返回完整形状。
 
     `ok` = 覆盖达标（判据见 `window_need()`）**且** 水位落后 ≤ `MAX_LAG_BARS`。
@@ -749,7 +801,11 @@ def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None,
     # 水位：取**最差**标的（一只滞后就得报，不许用中位数掩盖）
     res["lag_bars"] = int(lag.max())
     stale = sorted(str(s) for s in lag[lag > MAX_LAG_BARS].index)
-    short = sorted(str(s) for s in cnt[cnt < need_n].index)
+    short_all = sorted(str(s) for s in cnt[cnt < need_n].index)
+    _ex_ok = (set() if need.get("bucket_4h")
+              else _exhausted_ok(df, need=need, need_n=need_n, exhausted=exhausted))
+    short = [s for s in short_all if s not in _ex_ok]
+    res["exhausted_short_ok"] = sorted(_ex_ok)
     res["stale_symbols"] = stale[:10]
     res["short_symbols"] = short[:10]
     if _syms is not None:
@@ -758,7 +814,7 @@ def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None,
         res["n_symbols_absent"] = len(_absent)
         res["symbols_absent"] = _absent[:10]
 
-    ok_b = bool(len(cnt)) and int(cnt.min()) >= need_n
+    ok_b = bool(len(cnt)) and not short
     ok_l = 0 <= int(res["lag_bars"]) <= MAX_LAG_BARS
     ok_a = not (int(res.get("n_symbols_absent") or 0) > 0)
     res["ok"] = bool(ok_b and ok_l and ok_a)
@@ -777,8 +833,13 @@ def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None,
     cover = (f"完整 4h 桶 min {int(cnt.min())}/中位 {res['buckets_4h_median']:g}"
              if need.get("bucket_4h") else
              f"bar 根数 min {int(cnt.min())}/{need_n}（{bms // 1000}s 周期）")
+    _ex_note = (f"；源侧穷尽的上架晚标的 {len(_ex_ok)} 只按自首根起连续覆盖验收："
+                f"{sorted(_ex_ok)[:3]}" if _ex_ok else "")
     res["detail"] = ("；".join(bits) if bits else
-                     f"{res['symbols']} 只 · {cover} · 水位落后 {res['lag_bars']} 根")
+                     f"{res['symbols']} 只 · {cover} · 水位落后 {res['lag_bars']} 根"
+                     + _ex_note)
+    if bits and _ex_note:
+        res["detail"] += _ex_note
     return res
 
 
@@ -786,7 +847,8 @@ def stats(path: Any = None, *, state_dir: Any = None, now_ms: int | None = None,
           min_buckets: int | None = None, interval: str = "5m",
           bar_ms: int | None = None, need: dict | None = None,
           warmup_bars: int | None = None, bucket_4h: bool | None = None,
-          symbols: Sequence[str] | None = None) -> dict:
+          symbols: Sequence[str] | None = None,
+          exhausted: Sequence[str] | None = None) -> dict:
     """**观测接口**（`selfcheck` C9）—— 形状见模块头 §3，**永不抛**。
 
     `ok` = 当前判据达标 **且** `lag_bars ≤ 2`；坏缓存/缺文件 ⇒ `ok=False` + `detail`。
@@ -824,7 +886,8 @@ def stats(path: Any = None, *, state_dir: Any = None, now_ms: int | None = None,
                 "bars_min": 0, "interval": nd["interval"], **_sym_keys}
     if _syms is not None:
         df = df[df["ts_code"].astype(str).isin(_syms)]
-    return _stats_of(df, now_ms=now, need=nd, path=p, symbols=_syms)
+    return _stats_of(df, now_ms=now, need=nd, path=p, symbols=_syms,
+                     exhausted=exhausted)
 
 
 def exhausted_path(state_dir: Any) -> Path:
@@ -922,6 +985,7 @@ def classify_short(path: Any = None, symbols: Sequence[str] | None = None, *, ne
     counts = df.groupby("ts_code").size() if len(df) else pd.Series(dtype="int64")
     t = pd.to_datetime(df["time"])
     first = t.groupby(df["ts_code"]).min() if len(df) else pd.Series(dtype="datetime64[ns]")
+    last = t.groupby(df["ts_code"]).max() if len(df) else pd.Series(dtype="datetime64[ns]")
     tol = bms                                                     # 容差 1 根
     for s in syms:
         n = int(counts.get(s, 0))
@@ -936,7 +1000,15 @@ def classify_short(path: Any = None, symbols: Sequence[str] | None = None, *, ne
             if first_ms <= need_start_ms + tol:
                 kinds[s] = "HOLE"                 # 跨度够、中间有洞 ⇒ 可补齐，**不跳过**
             elif s in _exh:
-                kinds[s] = "RANGE_TOO_SHORT"      # 首根晚 **且** 源侧已证明没这段 ⇒ 可跳过
+                # 源侧已证明没有更早历史。再看它**是否从首根起连续到窗口末端**：
+                # 连续 ⇒ 这是「上架晚」的合法短历史，**照常进窗口**（新口径 2026-12-27）；
+                # 有洞 ⇒ 仍是物理不可达的短历史，旧口径跳过（不编造）。
+                last_ms = int(pd.Timestamp(last[s]).value // 10 ** 6)
+                expected_n = int((end_ms - first_ms) // bms) + 1
+                if n >= expected_n and last_ms >= end_ms - bms:
+                    kinds[s] = "EXHAUSTED_CONTINUOUS"
+                else:
+                    kinds[s] = "RANGE_TOO_SHORT"
             else:
                 # 首根晚但**没有源侧证据**（可能只是缓存被截断）⇒ 不跳过，照常判红。
                 # 这条线就是判据 ③ 的负例：把 2401 根的标的砍到 1200 根，不会因为"首根晚"被放过。
@@ -953,7 +1025,8 @@ def read_window(path: Any = None, *, state_dir: Any = None,
                 bar_ms: int | None = None, need: dict | None = None,
                 warmup_bars: int | None = None, bucket_4h: bool | None = None,
                 source: str | None = None,
-                skip: Sequence[str] | None = None) -> Any:
+                skip: Sequence[str] | None = None,
+                exhausted: Sequence[str] | None = None) -> Any:
     """取出喂给 `targets_from_bars()` 的窗口；**覆盖不足 ⇒ `BarsCacheError`**（fail-closed）。
 
     * 只返回**已收盘** bar；
@@ -1000,7 +1073,8 @@ def read_window(path: Any = None, *, state_dir: Any = None,
     df = df[t_ms <= closed_max]
     if len(df) == 0:
         raise BarsCacheError(f"缓存的 bar 全部未收盘（最新 {_iso(int(t_ms.max()))}）⇒ 无法出窗")
-    cov = verify(df, [str(s) for s in symbols] if symbols is not None else None, need=nd)
+    cov = verify(df, [str(s) for s in symbols] if symbols is not None else None, need=nd,
+                 exhausted=exhausted)
     if cov["missing"]:
         raise BarsCacheError(
             f"{cov['criterion']} 不达标：最小 {cov['min']}（需 ≥ {cov['need']}），"

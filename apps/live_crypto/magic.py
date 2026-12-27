@@ -419,6 +419,43 @@ def _bars_client(source: str, *, budget_s: float = 300.0):
                     recv_window_ms=60_000, budget_s=budget_s, bucket=make_bucket())
 
 
+def _history_floor(now_ms: int | None = None) -> tuple[int, int | None]:
+    """`ADATA_BARS_HISTORY_FROM`（ISO UTC，可选）→ `(保留天数, from_ms)`；未设 ⇒ (0, None)。
+
+    为什么需要（W55, 2026-12-27）：回测的 bars 输入起点 = `run_start − bars_warmup_bars×bar`
+    （W54 基线 run：2024-01-01 − 800×4h = **2023-08-20 16:00 UTC**）。策略 `_vol_scale`
+    用 **expanding median** ⇒ K 依赖整段窗口：live 只留 2400 根（400 天）时 K 比回测低
+    ~19-20%，iso 腿权重只有回测的 0.825~0.840。修法 = 把窗口**起点钉到与回测一致**
+    （环境变量给参考窗口起点；见 docker/compose.momo.yml）。
+    """
+    raw = (os.environ.get("ADATA_BARS_HISTORY_FROM") or "").strip()
+    if not raw:
+        return 0, None
+    try:
+        s = raw.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        floor_ms = int(dt.timestamp() * 1000)
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"ADATA_BARS_HISTORY_FROM 解析失败: {raw!r}（{type(e).__name__}: {e}）") from e
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    days = int(math.ceil(max(0, now - floor_ms) / 86_400_000)) + 2
+    return days, floor_ms
+
+
+def _cache_oldest_ms(path: Path) -> int | None:
+    """缓存里最早的 time（毫秒）；读不到 ⇒ None。"""
+    try:
+        import pandas as pd                                       # noqa: PLC0415
+        s = pd.read_parquet(path, columns=["time"])["time"]
+        if not len(s):
+            return None
+        return int(pd.to_datetime(s).min().value // 10 ** 6)
+    except Exception:                                             # noqa: BLE001
+        return None
+
+
 def live_need(spec: dict) -> dict:
     """**实盘口径的窗口需求**（引擎/部署闸门/preflight/selfcheck 共用的唯一走法）。
 
@@ -3111,6 +3148,9 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     # 🔴 2026-11-05 换源：**实盘口径** = 再加上 4h 重采样行数下限（`MIN_4H_ROWS`=2400 ⇒ 38,400 根
     #    15m）。少了它 sh 腿（`rn >= 2400`）会静默关闭、而所有闸门全绿 —— 见 `bars_cache.MIN_4H_ROWS`。
     need = live_need(spec)
+    _hist_days, _hist_floor_ms = _history_floor(now_ms)
+    _keep_days = max(int(bars_cache.KEEP_DAYS), int(_hist_days))
+    _exh_set = {str(k) for k in bars_cache.load_exhausted(st)}
     try:
         if not len(df) or not cur_bar_ms:
             # 🔴 **本轮一根行情都没拿到**（klines 全失败）⇒ 绝不能拿缓存里的旧 bar 出目标：
@@ -3129,14 +3169,17 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         #    而它们仍在 21 天窗口里、会污染策略目标 —— 这类污染在任何日志里都看不出来。
         _mism = bars_cache.diff_against(df, path=cache_p, symbols=spec["symbols"])
         cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms,
-                                 need=need, source=bars_src)
+                                 need=need, source=bars_src, keep_days=_keep_days,
+                                 exhausted=_exh_set)
         # 🔴 2026-12-07（跳过粒度）：先把"物理上补不出来"的标的识别出来（首根晚于所需窗口起点），
         #    它们**不参与覆盖判据、不参与 seed、也不进窗口** —— 否则 2 只挡死 94 只。
         #    注意：**不改 universe、不改缓存行**，只是本轮不选它们（读数点名）。
         _cls = bars_cache.classify_short(cache_p, spec["symbols"], need=need, now_ms=now_ms,
-                                         exhausted=set(bars_cache.load_exhausted(st)))
+                                         exhausted=_exh_set)
         _skip = list(_cls["skipped"])
         out["symbols_skipped_range_too_short"] = _skip
+        out["symbols_short_history_exhausted"] = sorted(
+            k for k, v in (_cls.get("kinds") or {}).items() if v == "EXHAUSTED_CONTINUOUS")
         out["cache_scope"] = {"requested": len(spec["symbols"]),
                               "skipped": len(_skip), "participating": len(spec["symbols"]) - len(_skip),
                               "short_kinds": {k: v for k, v in _cls["kinds"].items() if v != "OK"}}
@@ -3144,7 +3187,12 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
             print(f"[warn] 跳过 {len(_skip)} 只历史物理不足的标的（本轮不参与选股、也不阻塞整轮）："
                   f"{_skip[:8]}（共 {len(_skip)} 只）", file=sys.stderr)
         _seed_syms = [s for s in spec["symbols"] if s not in set(_skip)]
-        if not cinfo.get("ok"):
+        _hist_shallow = False
+        if _hist_floor_ms is not None:
+            _oldest = _cache_oldest_ms(cache_p)
+            _hist_shallow = ((_oldest is None)
+                             or (_oldest > _hist_floor_ms + 2 * 86_400_000))
+        if (not cinfo.get("ok")) or _hist_shallow:
             # 冷启动 / 长停机：每轮只花 45s 补种子（分几轮自动补满；期间 fail-closed 不交易）
             # 🔴 `interval=` **必须传**（2026-11-04 实测事故）：`bars_cache.seed()` 用**函数参数**
             #    `interval`（缺省 `"5m"`）拼 `/fapi/v1/klines`；不传就对 15m 策略拉 5m 数据，
@@ -3152,12 +3200,13 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
             #    实测症状：15m 缓存里混进 44,720 根 5m 行，最早时间 = `now − ADATA_BARS_CACHE_DAYS`。
             out["cache_seed"] = bars_cache.seed(
                 bars_client, _seed_syms, path=cache_p, now_ms=now_ms,
-                days=bars_cache.KEEP_DAYS, need=need, interval=spec["interval"],
+                days=_keep_days, need=need, interval=spec["interval"],
                 time_limit_s=bars_cache.DEFAULT_SEED_TIME_LIMIT_S, source=bars_src)
             cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms,
-                                     need=need, source=bars_src)
+                                     need=need, source=bars_src, keep_days=_keep_days,
+                                     exhausted=_exh_set)
         win = bars_cache.read_window(cache_p, symbols=spec["symbols"], now_ms=now_ms, need=need,
-                                     source=bars_src, skip=_skip)
+                                     source=bars_src, skip=_skip, exhausted=_exh_set)
         win_max = int(win["time"].max().replace(tzinfo=timezone.utc).timestamp() * 1000)
         if win_max < cur_bar_ms:
             # 窗口最新 bar **早于**本轮行情 ⇒ 缓存没跟上（写盘/裁剪出问题）⇒ 不拿旧 bar 出目标
@@ -3188,6 +3237,8 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                     "buckets_4h_min": float(cinfo.get("buckets_4h_min") or 0.0),
                     "lag_bars": int(cinfo.get("lag_bars") or 0),
                     "window_bars": int(len(win)),
+                    "history_days": int(_keep_days) if _hist_days else None,
+                    "history_floor_ms": _hist_floor_ms,
                     "detail": str(cinfo.get("detail") or "")[:200]}
 
     # 🔴 **派生列装配**（2026-11-04，magicr5 上实盘的硬前置）：策略声明了
@@ -3205,7 +3256,8 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         #    停掉引擎 = 裸仓无人管，比"零交易"更坏。
         try:
             from . import data_plane as _dp                       # noqa: PLC0415
-            out["data_plane"] = _dp.check(spec, win, need=need, now_ms=now_ms)
+            out["data_plane"] = _dp.check(spec, win, need=need, now_ms=now_ms,
+                                      exhausted=_exh_set)
         except Exception as _dpe:                                # noqa: BLE001
             out["data_plane"] = {"ok": False, "reds": [
                 {"code": "DATA_PLANE_ERROR", "detail": f"{type(_dpe).__name__}: {_dpe}"}]}
@@ -3257,8 +3309,11 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                 "params_applied": res.get("params_applied") or {}})
     # 「策略没表态」的标的（signal IS NULL / 回溯不到真实权重）——**不是零目标**。
     # 它们若有持仓，本轮不会动（fail-closed），且这个数必须进轮明细让判据看见。
+    # W55（2026-12-27）：[:10] → [:200]（与 targets_zero_symbols 同量级）——
+    # C4 要拿**持仓标的**是否在 absent 里判断「未表态」，只留前 10 只会把
+    # feed_stale（整批 absent）时的 HYPEUSDT 等挤出明细 ⇒ 误判成「该平没平」。
     out["targets_absent"] = {"n": len(res.get("absent") or []),
-                             "symbols": (res.get("absent") or [])[:10]}
+                             "symbols": (res.get("absent") or [])[:200]}
     # 🔴 DEF-20261031-04：过期权重的标的必须能被**看见**（C 类判据/告警靠这一行）
     _exp = res.get("expired") or {}
     _stale = res.get("stale") or {}
@@ -3357,6 +3412,56 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                              dry=bool(dry_run))
 
     tgts = res["targets"]
+    # ── W55（2026-12-27）：4h 决策处跑 strategy.manage(ctx)（回测有、live 原先没有）──
+    #    与回测 managed_crypto.run_manage_crypto 同一份策略 manage() / ctx 契约；
+    #    ctx.st["trimmed"] 持久化在 <state>/manage_state.json（防重启重复减档）。
+    #    触发出的 ctx.reduce 决策 → 本轮 reduce-only 单（manage_live.merge_trim_plans）；
+    #    已减档的仓位在后续轮次的目标权重乘以 scale（否则 live 每轮再平衡会把 1/3 买回来）。
+    _mg_out: dict = {"enabled": False}
+    _exec_tgts = dict(tgts)
+    _mg_new_trims: list = []
+    if acct is None:
+        _mg_out = {"enabled": False, "why": "无账户（拿不到持仓）⇒ 本轮不跑 manage"}
+    else:
+        try:
+            from strategy.loader import load as _load_strategy     # noqa: PLC0415
+            from . import manage_live as _manage_live              # noqa: PLC0415
+
+            _strat_mg = _load_strategy(str(spec["path"]))
+            if getattr(_strat_mg, "manage", None) is None:
+                _mg_out = {"enabled": False, "why": "策略没有 manage(ctx)"}
+            else:
+                import pandas as _pd_mg                             # noqa: PLC0415
+                _sub = (win[win["time"] == _pd_mg.Timestamp(cur_bar_ms, unit="ms").to_pydatetime()]
+                        if cur_bar_ms else win.iloc[0:0])
+                _marks = {str(k): float(v) for k, v in zip(_sub["ts_code"], _sub["close"])}
+                _mg_entries = _manage_live.entry_times_from_fills(led.fills_since())
+                _mg_out = _manage_live.run_live_manage(
+                    strategy=_strat_mg, positions=positions, marks=_marks,
+                    entry_times=_mg_entries,
+                    state_path=st / _manage_live.MANAGE_STATE_FILE,
+                    today=(_iso(cur_bar_ms + int(_bar_ms)) if cur_bar_ms else _iso(now_ms)),
+                    commit=bool(exec_on and not dry_run),
+                    strategy_name=spec.get("name"))
+                _mg_out["enabled"] = True
+                _mg_new_trims = list(_mg_out.get("new_trims") or [])
+                for _s, _sf in (_mg_out.get("scaled") or {}).items():
+                    if _s in _exec_tgts:
+                        _exec_tgts[_s] = float(_exec_tgts[_s]) * float(_sf)
+                _mg_out["scaled_applied"] = {s: float(f) for s, f in
+                                             (_mg_out.get("scaled") or {}).items()
+                                             if s in tgts}
+        except Exception as _mge:                               # noqa: BLE001 —— fail-closed
+            out.update(ok=False, code="MANAGE_FAILED",
+                       reason=f"{type(_mge).__name__}: {str(_mge)[:300]}")
+            out["manage"] = {"enabled": True, "ok": False,
+                             "error": f"{type(_mge).__name__}: {str(_mge)[:300]}"}
+            _append_round_log(st, out, cur_bar_ms=cur_bar_ms, exec_on=exec_on,
+                              dry_run=dry_run)
+            out["seconds"] = round(time.time() - t0, 2)
+            return out
+    out["manage"] = _mg_out
+
     # 🔴 2026-12-02（C1-b，实盘重构档 1）：**"持仓但策略这一轮完全没提它"必须可见**。
     #    口径：`targets` 只含策略**表态过**的标的（显式 0 也在内，`map_targets` 保证）；
     #    `targets_absent` 只含"有行但数据异常/回溯不到尺寸"的标的。两者都不在的持仓 ⇒
@@ -3379,14 +3484,20 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         out["exec_on"] = False
         out.setdefault("warnings", []).append("无权益（免账户分支）⇒ 强制 exec_on=False，不下单")
     if exec_on:
-        px = _price_of(client, list(tgts))
+        px = _price_of(client, sorted(set(_exec_tgts)
+                                      | {str(t.get("symbol")) for t in _mg_new_trims}))
         # 🔴 C1-a（2026-12-02）：`absent` **显式写出**、不靠缺省值。
         #    语义 = 「缺席（不在 targets）⇒ 本轮不动」，与
         #    `tick.py` / `strategy_bridge.py` 同一个显式口径（三引擎同一张语义表，见 tick 模块头）。
         #    🔴 **任何路径都不许改成 `absent="close"`**：那会把"数据抖一下就全平"放回来
         #    （2026-10-27 实测事故），`test_exec_parity` 的 P2 就是钉这条的。
-        plans = ex.plan_orders(tgts, equity=equity, positions=positions,
+        plans = ex.plan_orders(_exec_tgts, equity=equity, positions=positions,
                                price_of=px, limits=limits, absent="skip")
+        # W55：manage 的减档决策 → 本轮 reduce-only 单（已有同向且更大的 plan_orders 单则沿用）
+        if _mg_new_trims:
+            plans, _mg_trim_info = _manage_live.merge_trim_plans(
+                plans, _mg_new_trims, positions, px)
+            _mg_out["exec_plans"] = _mg_trim_info
         # 流动性白名单：2026-10-27 老板拍板改口径（DEF-20261027-13）——
         # 绝对下限（倍率 × 单笔最大名义）+ **live 公开端点的真量**，不再用 testnet 假量/跨市场 top_n。
         allowed = liquidity_whitelist(client, limits, state=st)
@@ -3587,6 +3698,29 @@ def _funding_sync_summary(out: dict) -> dict | None:
     }
 
 
+def _manage_summary(mg: Any) -> "dict | None":
+    """轮明细里的 manage 摘要（只放小字段；decisions/new_trims 最多 10 条）。"""
+    if not isinstance(mg, dict):
+        return None
+    out: dict[str, Any] = {"enabled": bool(mg.get("enabled"))}
+    if "ok" in mg:
+        out["ok"] = bool(mg.get("ok"))
+    for k in ("held_n", "entry_time_unknown", "state_saved", "trimmed_n",
+              "why", "error", "exec_plans"):
+        if k in mg:
+            out[k] = mg[k]
+    if "scaled_applied" in mg:
+        out["scaled_applied"] = mg["scaled_applied"]
+    decs = mg.get("decisions") or []
+    nts = mg.get("new_trims") or []
+    out["decisions_n"] = len(decs)
+    out["new_trims_n"] = len(nts)
+    out["new_trims"] = [{"symbol": t.get("symbol"), "entry_time": t.get("entry_time"),
+                         "close_frac": t.get("close_frac"), "scale": t.get("scale"),
+                         "note": t.get("note")} for t in nts[:10]]
+    return out
+
+
 def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
                       exec_on: bool, dry_run: bool) -> None:
     """把本轮**关键指标**追加到 `<state>/magic_rounds.jsonl`（滚动保留 `ROUND_LOG_MAX` 条）。
@@ -3679,7 +3813,10 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         "targets_zero_symbols": sorted(
             str(k) for k, v in (out.get("targets") or {}).items()
             if abs(float(v)) <= 1e-9)[:200],
-        "targets_absent_symbols": ((out.get("targets_absent") or {}).get("symbols") or [])[:20],
+        # W55（2026-12-27）：[:20] → [:200]（与 targets_zero_symbols 同量级）——
+        # C4 要拿持仓标的是否在 absent 里判断「未表态」；feed_stale 会把整批目标置 absent，
+        # 只留前 20 会把 HYPEUSDT 等挤出明细 ⇒ 误判成「该平没平」。
+        "targets_absent_symbols": ((out.get("targets_absent") or {}).get("symbols") or [])[:200],
         # 🔴 C1-b（2026-12-02）：**持仓但策略完全没表态**的标的（既非显式 0、也不在 absent）。
         #    只留痕、不改行为；没有它，这类残仓在"该平没平"判据里两头都看不见
         #    （`targets_zero_symbols` 只收显式 0，`targets_absent_symbols` 只收数据异常）。
@@ -3700,6 +3837,8 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         #    没有它，"这轮 -1021 到底是时钟偏了还是签名错"只能靠人去猜；
         #    有了它，`offset_ms` 突然变大就是根因证据（本机实测偏 37.4 秒）。
         "time_sync": out.get("time_sync"),
+        # W55（2026-12-27）：manage(ctx) 的触发与持久化摘要（含 new_trims：symbol/entry/close_frac）
+        "manage": _manage_summary(out.get("manage")),
     }
     path = st / "magic_rounds.jsonl"
     prev_gross: float | None = None

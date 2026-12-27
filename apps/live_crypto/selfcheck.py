@@ -1465,8 +1465,12 @@ def _check_bars_cache(state_dir: Path) -> tuple[bool, str]:
         why = f"{why}（{type(e).__name__}: {str(e)[:60]}）"
     # 🔴 2026-11-05 换源：判据走**实盘口径**（`need_for_live`，含 4h 重采样行数下限 MIN_4H_ROWS）
     #    —— 与引擎 `run_round` 同一需求，否则"引擎拒跑"会被 C9 判成绿的。
+    # 2026-12-27：`exhausted` = 源侧穷尽标记（bars_exhausted.json）—— 晚上架标的
+    # （如 RAVEUSDT，2268 根 < 2400，交易所没有更早数据）按「自首根起连续覆盖」验收，
+    # 与引擎 read_window 的同一份口径（bars_cache._exhausted_ok）。
     s = bars_cache.stats(state_dir=state_dir, interval=iv, bucket_4h=bucket, warmup_bars=warm,
-                         need=bars_cache.need_for_live(iv, warmup_bars=warm, bucket_4h=bucket))
+                         need=bars_cache.need_for_live(iv, warmup_bars=warm, bucket_4h=bucket),
+                         exhausted=set(bars_cache.load_exhausted(state_dir)))
     ok = bool(s.get("ok"))
     cov = (f"4h 桶 中位 {s.get('buckets_4h_median')} / 最小 {s.get('buckets_4h_min')}"
            f"（需 ≥ {bars_cache.MIN_BUCKETS_4H}）" if s.get("criterion", "").startswith("完整")

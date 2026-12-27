@@ -382,7 +382,10 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
                 "after": {"ok": False, "bars_min": 0, "detail": "无标的"}}
     counts_before = _cache_counts(path, interval)
     rows_before = int(sum(counts_before.values()))
-    st_before = (bars_cache.stats(path, interval=interval, need=need, symbols=symbols)
+    _now_ms = int(time.time() * 1000)
+    _marks = bars_cache.load_exhausted(state_dir)
+    st_before = (bars_cache.stats(path, interval=interval, need=need, symbols=symbols,
+                                  exhausted=set(_marks))
                  if path.exists()
                  else {"ok": False, "detail": "缓存文件不存在"})
     # 缓存**损坏**（缺列 / 栅格错 / 读不动）不能只报错等人修：隔离成 .corrupt-<ts> 再重建。
@@ -401,12 +404,20 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
             st_before = {"ok": False,
                          "detail": ("缓存损坏已隔离（%s: %s）" % (type(e).__name__, e))[:200]}
     short = _short_symbols(path, interval, need, symbols)
-    if st_before.get("ok") is True and not short:
+    short_kinds = _short_kind(path, interval, need, short, now_ms=_now_ms,
+                              exhausted=set(_marks))
+    # 2026-12-27：`EXHAUSTED_CONTINUOUS` = 源侧穷尽且自首根起连续的晚上架标的（如 RAVEUSDT）
+    # ⇒ 照常进策略窗口、不算"没补满"（碗归 stats 的 exhausted 验收）。
+    _exh_cont = [s for s in short if short_kinds.get(s) == "EXHAUSTED_CONTINUOUS"]
+    _short_unfilled = [s for s in short if s not in set(_exh_cont)]
+    if st_before.get("ok") is True and not _short_unfilled:
         return {"needed": False, "ok": True, "interval": interval, "need_bars": int(need["min_bars"]),
                 "path": str(path), "n_symbols": len(counts_before), "n_requested": len(requested),
                 "n_tradable": len(symbols), "n_dropped": len(dropped),
                 "dropped_symbols": dropped[:20], "tradable_filter_error": filter_error,
                 "n_short_before": 0, "n_short_after": 0,
+                "n_exhausted_continuous": len(_exh_cont),
+                "exhausted_continuous": _exh_cont[:20],
                 "min_before": _min_count(counts_before, symbols),
                 "min_after": _min_count(counts_before, symbols),
                 "before": st_before, "after": st_before}
@@ -416,16 +427,13 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
     #    对"上架太晚/停更"的标的等于「删了又原样拉回」（实测 6409 行删、6409 行补，
     #    净变化 0，六轮不动）。现在只有 `HOLE`（跨度够、中间有洞）才删；
     #    `RANGE_TOO_SHORT` 一律不删、也不再对它发请求（省 6 页/轮），直接判 SEED_FAILED。
-    _now_ms = int(time.time() * 1000)
-    _marks = bars_cache.load_exhausted(state_dir)
-    short_kinds = _short_kind(path, interval, need, short, now_ms=_now_ms,
-                              exhausted=set(_marks))
     range_short = [s for s in short if short_kinds.get(s) == "RANGE_TOO_SHORT"]
-    droppable = [s for s in short if short_kinds.get(s) != "RANGE_TOO_SHORT"]
+    _permanent = set(range_short) | set(_exh_cont)
+    droppable = [s for s in short if s not in _permanent]
     drop = (_drop_symbols(path, droppable) if (path.exists() and droppable)
             else {"dropped": 0, "rows": 0})
     drop["skipped_range_too_short"] = range_short[:20]
-    seed_syms = [s for s in symbols if s not in set(range_short)]
+    seed_syms = [s for s in symbols if s not in _permanent]
     # 🔴 取数源必须是**行情源**（`magic.bars_env()`，缺省 live=主网），**不是执行 env**（testnet）。
     #    2026-11-09 实测事故：把执行 env 当 source 传给 seed ⇒ 缓存被标成 `testnet`，
     #    而引擎 merge 时按 `source=bars_env()="live"` 判**异源** ⇒ 老行整份丢弃
@@ -443,7 +451,8 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
     #    （交易所/库里就没有那 400 天 ⇒ 永远补不出来）。分母内仍必须 ≥2400，
     #    否则照样 `SEED_FAILED` —— 跳过只认"物理不可达"，不认"这轮还没补完"。
     _participating = [s for s in symbols if s not in set(range_short)]
-    st_after = bars_cache.stats(path, interval=interval, need=need, symbols=_participating)
+    st_after = bars_cache.stats(path, interval=interval, need=need, symbols=_participating,
+                               exhausted=set(_marks) | set(_exh_cont))
     short_after_all = _short_symbols(path, interval, need, symbols)
     # 🔴 源侧穷尽标记（2026-12-07）：seed 本轮证明"这段源侧没有"的标的记下来，
     #    下一轮起才允许跳过（当轮仍照实判红 —— 跳过必须有源侧证据，不许先跳过再验）。
@@ -462,7 +471,7 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
     # 只在"仍然短"的标的上保留标记：补上来了就摘除 ⇒ 不会永久跳过
     _marks = {k: v for k, v in _marks.items() if k in set(short_after_all)}
     bars_cache.save_exhausted(state_dir, _marks)
-    short_after = [s for s in short_after_all if s not in set(range_short)]
+    short_after = [s for s in short_after_all if s not in _permanent]
     return {
         "needed": True,
         # 🔴 stats.ok 只看"缓存里**已有**的标的"；请求里缺失的标的不在它视野内
@@ -472,6 +481,8 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
         "n_participating": len(_participating),
         "n_skipped_range_too_short": len(range_short),
         "skipped_symbols": range_short[:20],
+        "n_exhausted_continuous": len(_exh_cont),
+        "exhausted_continuous": _exh_cont[:20],
         "skipped_why": ("首根晚于所需窗口起点（上架太晚 / 合约历史被重置）⇒ "
                         "交易所与库内都没有那段，补不出来；本轮不参与选股"),
         "min_after_all": _min_count(counts_after, symbols),

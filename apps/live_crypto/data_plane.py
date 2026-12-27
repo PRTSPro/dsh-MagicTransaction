@@ -107,8 +107,14 @@ def required_bars(spec: dict, need: dict | None = None) -> dict:
             "binding": why, "criterion": str((need or {}).get("criterion") or "")}
 
 
-def check_window(bars, spec: dict, *, need: dict | None = None) -> dict:
-    """`WINDOW_DEPTH`：逐标的 bar 根数 ≥ `required_bars()`。红时**点名根数**。"""
+def check_window(bars, spec: dict, *, need: dict | None = None,
+                 exhausted=None) -> dict:
+    """`WINDOW_DEPTH`：逐标的 bar 根数 ≥ `required_bars()`。红时**点名根数**。
+
+    `exhausted`（2026-12-27 与 `bars_cache._exhausted_ok` 同一口径）：源侧穷尽的上架晚标的
+    （如 RAVEUSDT 2268 根 < 2400）按「自其首根到窗口末端连续」验收，不再把整轮数据面判红；
+    未标 exhausted 的短标的照旧判红（不放宽）。
+    """
     req = required_bars(spec, need)
     reds: list[dict] = []
     if bars is None or not len(bars):
@@ -117,8 +123,14 @@ def check_window(bars, spec: dict, *, need: dict | None = None) -> dict:
     counts = bars.groupby("ts_code").size()
     got_min = int(counts.min())
     n_sym = int(len(counts))
-    if got_min < req["required"]:
-        short = sorted([(int(v), str(k)) for k, v in counts.items() if int(v) < req["required"]])
+    _ex_ok: set = set()
+    if exhausted and need and not need.get("bucket_4h"):
+        from . import bars_cache                              # noqa: PLC0415
+        _ex_ok = bars_cache._exhausted_ok(bars, need=need, need_n=int(req["required"]),
+                                          exhausted=exhausted)
+    short = sorted([(int(v), str(k)) for k, v in counts.items()
+                    if int(v) < req["required"] and str(k) not in _ex_ok])
+    if short:
         _reds_append(
             reds, "WINDOW_DEPTH",
             f"窗口不足：每只标的 {got_min} 根 < 需 {req['required']} 根"
@@ -127,7 +139,8 @@ def check_window(bars, spec: dict, *, need: dict | None = None) -> dict:
             f"｜不达标 {len(short)}/{n_sym} 只：{[s for _v, s in short[:5]]}")
     return {"ok": not reds, "reds": reds, **req, "per_symbol_min": got_min,
             "per_symbol_max": int(counts.max()), "n_symbols": n_sym,
-            "per_symbol_median": int(counts.median())}
+            "per_symbol_median": int(counts.median()),
+            "exhausted_short_ok": sorted(_ex_ok)}
 
 
 def check_columns(bars, spec: dict, *, tail_frac: float = TAIL_FRAC,
@@ -170,7 +183,7 @@ def check_columns(bars, spec: dict, *, tail_frac: float = TAIL_FRAC,
 
 
 def check(spec: dict, bars, *, need: dict | None = None, now_ms: int | None = None,
-          max_age_s: int | None = None) -> dict:
+          max_age_s: int | None = None, exhausted=None) -> dict:
     """跑三条判据，返回 `{ok, reds, ...}`（不抛；抛的只有 `derived_cols_of` 那一条）。"""
     reds: list[dict] = []
     out: dict = {"schema": 1, "ok": True, "reds": reds}
@@ -179,7 +192,7 @@ def check(spec: dict, bars, *, need: dict | None = None, now_ms: int | None = No
     except Exception as e:                                    # noqa: BLE001
         _reds_append(reds, "DERIVED_DECLARED", f"{type(e).__name__}: {e}")
         out["declared"] = {"ok": False}
-    out["window"] = check_window(bars, spec, need=need)
+    out["window"] = check_window(bars, spec, need=need, exhausted=exhausted)
     out["column_source"] = check_columns(bars, spec)
     for part in ("window", "column_source"):
         if not out[part]["ok"]:
@@ -232,8 +245,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("[bad_args] 必须给 --bars-parquet 或 --state", file=sys.stderr)
         return 2
+    _exh = None
+    if a.state:
+        from . import bars_cache                              # noqa: PLC0415
+        _exh = set(bars_cache.load_exhausted(Path(a.state)))
     res = check(spec, bars, need=need, now_ms=(a.now_ms or None),
-                max_age_s=(a.max_age_s or None))
+                max_age_s=(a.max_age_s or None), exhausted=_exh)
     res.update({"strategy": str(spec.get("path") or a.strategy),
                 "need": need, "bars_rows": int(len(bars)) if bars is not None else 0,
                 "bars_symbols": int(bars["ts_code"].nunique()) if len(bars) else 0})

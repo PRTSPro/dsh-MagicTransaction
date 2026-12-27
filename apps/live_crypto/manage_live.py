@@ -1,0 +1,401 @@
+# -*- coding: utf-8 -*-
+r"""manage_live.py —— live magic 路径执行 `strategy.manage(ctx)`（W55，2026-12-27）。
+
+## 为什么要有它
+
+回测的 `strategy.manage(ctx)`（`managed_crypto.run_manage_crypto`）按持仓逐事件产生
+**减档 / 缩仓**决策（`ctx.reduce` → `close_frac` 行）。live 的 magic 路径
+（`magic.targets_from_bars` → `strategy.runner.run_to_parquet`）**只调 signals**，
+从不调 manage ⇒ 回测里的 `trim_at` / `trim_frac` 在 live 不存在（W54 对账：10 次 reduce 全漏）。
+
+本模块把 manage 接到 live 的 4h 决策处：**同一份 strategy.manage(ctx)**、**同一份
+ctx 契约**（`ctx.held` / `ctx.pos()` / `ctx.reduce()` / `ctx.st`），不复制策略逻辑。
+
+## 持久化（`ctx.st["trimmed"]`）
+
+策略用 `st["trimmed"]` 记「(symbol, entry_time) 已经减过档」，避免同一仓反复减。
+回测里它是一个 run 内的普通 dict；live 必须**跨容器重启**仍然记得，否则重启后会
+对同一仓位再减一次。所以：
+
+* 文件：`<state>/manage_state.json`（state = 容器 `/state` 卷）
+* 语义：`{"schema": 1, "strategy": "...", "trimmed": [{"symbol","entry_time",
+  "scale","close_frac","note","at"}, ...]}`
+* `scale = 1 − close_frac`：该仓后续的**目标权重缩放因子**（live 每根 bar 都会按目标
+  权重再平衡，不像回测只在信号边沿出决策；不缩放的话下一轮会把减掉的 1/3 又买回来）
+* 只在**真要执行**的轮次（`commit=True`，= exec=on 且非 dry-run）才写盘；
+  dry-run 只算触发、不改状态（否则切回 exec=on 时该减的档会被「预演」吃掉）
+
+## 与回测的一致性
+
+* `entry_time`：回测 = 该仓位段的开局时刻（bar 时间）；live = 由台账 fills
+  **按仓位段反推**（走到 0 或翻向才开始新段）——同一段持仓跨 bar 稳定，重启也不变。
+* `mark_price`：回测 = 事件 bar 的 close；live = 本轮 bar 窗口最后一根 close。
+* 触发条件 = 策略自己的 `manage(ctx)`；本模块不重写阈值、不加夹紧。
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any, Iterable
+
+import pandas as pd
+
+MANAGE_STATE_FILE = "manage_state.json"
+STATE_SCHEMA = 1
+
+_HELD_COLS = ["symbol", "size", "direction", "entry_price", "entry_time",
+              "mark_price", "unrealized", "leverage", "margin"]
+
+
+class ManageStateError(RuntimeError):
+    """manage_state.json 读不懂 / 写不进 —— fail-closed（不许静默当成空状态重减）。"""
+
+
+class _LiveStateStub:
+    """`CryptoManageCtx` 的 `state` 参数占位（live 没有回测的三件套 parquet）。
+
+    v1 的 manage 只读 `ctx.held/ctx.pos/ctx.reduce/ctx.st`；若未来某策略在 manage 里读
+    `ctx.trades()/ctx.equity()`，这里给的是**空表**（不是假数据）。
+    """
+
+    def __init__(self) -> None:
+        self.trades = pd.DataFrame(columns=[
+            "decision_time", "symbol", "time", "date", "action", "side", "size",
+            "price", "notional", "fee", "pnl", "note"])
+        self.positions = pd.DataFrame(columns=[
+            "symbol", "time", "date", "size", "direction", "entry_price",
+            "entry_time", "leverage", "margin", "mark_price", "unrealized"])
+        self.equity = pd.DataFrame(columns=["date", "cash", "equity",
+                                            "margin_used", "unrealized"])
+
+
+def entry_times_from_fills(fills: Iterable[dict]) -> dict[str, str]:
+    """从台账 fills 反推**当前持仓段**的起点时刻 `{symbol: entry_time}`。
+
+    规则（与回测 `positions.entry_time` 同义：一个仓位段 = 从 0→非0 开始，直到回到 0
+    或反向翻仓）：同向加仓不改起点；减仓不归零不改起点；归零清空；翻向重新开始。
+    """
+    rows = [f for f in (fills or []) if str(f.get("symbol") or "").strip()]
+    rows.sort(key=lambda f: (str(f.get("ts") or ""), int(f.get("trade_id") or 0)))
+    pos: dict[str, float] = {}
+    start: dict[str, str] = {}
+    for f in rows:
+        sym = str(f["symbol"])
+        try:
+            qty = abs(float(f.get("qty") or 0.0))
+        except (TypeError, ValueError):
+            continue
+        if qty <= 0:
+            continue
+        side = str(f.get("side") or "").strip().upper()
+        if side not in ("BUY", "SELL"):
+            continue
+        delta = qty if side == "BUY" else -qty
+        old = float(pos.get(sym, 0.0))
+        new = old + delta
+        if abs(new) <= 1e-12:
+            pos[sym] = 0.0
+            start.pop(sym, None)
+        else:
+            if abs(old) <= 1e-12 or (old > 0) != (new > 0):
+                start[sym] = str(f.get("ts") or "")
+            pos[sym] = new
+    return {s: t for s, t in start.items() if t}
+
+
+def build_held_frame(positions: Iterable[dict], marks: dict | None = None,
+                     entry_times: dict | None = None) -> tuple[pd.DataFrame, list[str]]:
+    """交易所持仓 → `CryptoManageCtx` 需要的 `held` 表；缺 entry_time 的标的**不判**（留痕）。"""
+    mk = marks or {}
+    ets = entry_times or {}
+    rows: list[dict] = []
+    unknown: list[str] = []
+    for p in positions or []:
+        if not isinstance(p, dict):
+            continue
+        sym = str(p.get("symbol") or "")
+        if not sym:
+            continue
+        raw_amt = p.get("positionAmt", p.get("amt", 0.0))
+        try:
+            amt = float(raw_amt or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if abs(amt) <= 0:
+            continue
+        et = ets.get(sym)
+        if not et:
+            unknown.append(sym)
+            continue
+        try:
+            entry = float(p.get("entryPrice", p.get("entry_price", 0.0)) or 0.0)
+        except (TypeError, ValueError):
+            entry = 0.0
+        mark = mk.get(sym)
+        if mark is None:
+            mark = p.get("markPrice", p.get("mark_price"))
+        try:
+            mark = float(mark) if mark is not None else 0.0
+        except (TypeError, ValueError):
+            mark = 0.0
+        try:
+            lev = float(p.get("leverage") or 0.0)
+        except (TypeError, ValueError):
+            lev = 0.0
+        margin = p.get("positionInitialMargin", p.get("margin"))
+        try:
+            margin = float(margin or 0.0)
+        except (TypeError, ValueError):
+            margin = 0.0
+        unreal = amt * (mark - entry) if (mark > 0 and entry > 0) else 0.0
+        rows.append({
+            "symbol": sym,
+            "size": abs(amt),
+            "direction": "long" if amt > 0 else "short",
+            "entry_price": entry,
+            "entry_time": str(et),
+            "mark_price": mark,
+            "unrealized": unreal,
+            "leverage": lev,
+            "margin": margin,
+        })
+    df = pd.DataFrame(rows, columns=_HELD_COLS)
+    return df, sorted(set(unknown))
+
+
+def load_state(path: str | os.PathLike, *, strategy: str | None = None) -> dict:
+    """读 `<state>/manage_state.json` → `{"strategy", "trimmed": {(sym, entry): rec}}`。
+
+    文件不存在 ⇒ 新状态（空）。文件存在但读不懂 / schema 不对 ⇒ **抛**（fail-closed：
+    读不懂当空状态就会重复减档，正是这张文件要防的事）。
+    """
+    p = Path(path)
+    if not p.exists():
+        return {"strategy": strategy, "trimmed": {}}
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        raise ManageStateError(f"{p} 读不懂：{type(e).__name__}: {e}") from e
+    if not isinstance(doc, dict) or int(doc.get("schema") or 0) != STATE_SCHEMA:
+        raise ManageStateError(f"{p} schema 不对（要 {STATE_SCHEMA}，得到 {doc.get('schema')!r}）")
+    trimmed: dict[tuple[str, str], dict] = {}
+    for rec in doc.get("trimmed") or []:
+        if not isinstance(rec, dict):
+            raise ManageStateError(f"{p} trimmed 项不是对象：{rec!r}")
+        sym = str(rec.get("symbol") or "")
+        et = str(rec.get("entry_time") or "")
+        if not sym or not et:
+            raise ManageStateError(f"{p} trimmed 项缺 symbol/entry_time：{rec!r}")
+        try:
+            scale = float(rec.get("scale", 1.0))
+        except (TypeError, ValueError) as e:
+            raise ManageStateError(f"{p} trimmed.scale 非法：{rec!r}") from e
+        trimmed[(sym, et)] = {
+            "symbol": sym, "entry_time": et, "scale": scale,
+            "close_frac": rec.get("close_frac"), "note": rec.get("note"),
+            "at": rec.get("at"),
+        }
+    return {"strategy": doc.get("strategy") or strategy, "trimmed": trimmed}
+
+
+def save_state(path: str | os.PathLike, state: dict, *, strategy: str | None = None) -> None:
+    """原子写 `manage_state.json`（写失败抛 `ManageStateError`，由调用方 fail-closed）。"""
+    p = Path(path)
+    items = list((state.get("trimmed") or {}).items())
+    items.sort(key=lambda kv: (str(kv[0][0]), str(kv[0][1])))
+    doc = {
+        "schema": STATE_SCHEMA,
+        "strategy": str(strategy or state.get("strategy") or ""),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
+        "trimmed": [
+            {"symbol": str(k[0]), "entry_time": str(k[1]),
+             "scale": float(v.get("scale", 1.0)), "close_frac": v.get("close_frac"),
+             "note": v.get("note"), "at": v.get("at")}
+            for k, v in items
+        ],
+    }
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError as e:
+        raise ManageStateError(f"写 {p} 失败：{type(e).__name__}: {e}") from e
+
+
+def evaluate_manage(strategy, *, positions, marks, entry_times, today: str,
+                    state: dict) -> dict:
+    """纯内存执行一次 `strategy.manage(ctx)`；`state["trimmed"]` 就地更新（新键）。
+
+    返回 `{"decisions", "new_trims", "entry_time_unknown", "held_n"}`。
+    不写盘；`run_live_manage` / 影子回放共用这一份实现。
+    """
+    from strategy.managed_crypto import CryptoManageCtx       # noqa: PLC0415
+
+    if strategy is None or getattr(strategy, "manage", None) is None:
+        raise ValueError("策略没有 manage(ctx)，不能调用 evaluate_manage")
+    trimmed = state.setdefault("trimmed", {})
+    before = set(trimmed)
+    st_ctx: dict[str, Any] = {"trimmed": set(before)}
+    held, unknown = build_held_frame(positions, marks, entry_times)
+    ctx = CryptoManageCtx(_LiveStateStub(), str(today), held, st_ctx,
+                          bars_path=None, fields=[])
+    strategy.manage(ctx)
+    decisions = [dict(d) for d in (getattr(ctx, "_decisions", None) or [])]
+    after = set(st_ctx.get("trimmed") or set())
+    new_keys = sorted(after - before)
+    new_trims: list[dict] = []
+    for key in new_keys:
+        sym, et = str(key[0]), str(key[1])
+        ds = [d for d in decisions if str(d.get("ts_code")) == sym]
+        frac = 0.0
+        note = ""
+        for d in ds:
+            try:
+                frac += float(d.get("close_frac") or 0.0)
+            except (TypeError, ValueError):
+                pass
+        if ds:
+            note = str(ds[0].get("note") or "")
+        scale = (1.0 - frac) if (0.0 < frac <= 1.0) else 1.0
+        rec = {"symbol": sym, "entry_time": et, "scale": scale,
+               "close_frac": frac, "note": note, "at": str(today)}
+        trimmed[(sym, et)] = rec
+        new_trims.append(dict(rec))
+    return {"decisions": decisions, "new_trims": new_trims,
+            "entry_time_unknown": unknown, "held_n": int(len(held))}
+
+
+def scaled_targets(targets: dict[str, float], *, held_entries: dict[str, str],
+                   state: dict) -> tuple[dict[str, float], dict[str, float]]:
+    """把**已减档仍有持仓**的标的的目标权重乘以 `scale`（后续轮次不再买回那 1/3）。"""
+    out = dict(targets or {})
+    applied: dict[str, float] = {}
+    trimmed = state.get("trimmed") or {}
+    for sym, et in (held_entries or {}).items():
+        rec = trimmed.get((str(sym), str(et)))
+        if not rec:
+            continue
+        try:
+            sf = float(rec.get("scale", 1.0))
+        except (TypeError, ValueError):
+            continue
+        if sf <= 0 or sf == 1.0:
+            continue
+        if sym in out:
+            out[sym] = float(out[sym]) * sf
+        applied[sym] = sf
+    return out, applied
+
+
+def merge_trim_plans(plans: list[dict], new_trims: list[dict], positions,
+                     prices: dict) -> tuple[list[dict], list[dict]]:
+    """把 manage 的减档决策落成 **reduce-only** 单，并并入 `plan_orders` 的计划。
+
+    规则（保守）：
+      * 同一标的本轮 plan_orders 已有**同向且名义 ≥ 减档量**的订单 ⇒ 已有单已覆盖，
+        沿用（不重复加单）；
+      * 否则：移除该标的已有的 order 计划（若是「加仓」方向则绝不与减档同轮发），
+        换成精确减档量 `notional = |positionAmt| × price × close_frac`、
+        `reduce_only=True`、`exposure_delta=-notional` 的单；
+      * 缺持仓 / 缺价格 / frac 非法 ⇒ 跳过并在返回的 info 里写明（不静默）。
+    """
+    pos_amt = {}
+    for p in positions or []:
+        if isinstance(p, dict) and p.get("symbol"):
+            try:
+                pos_amt[str(p["symbol"])] = float(p.get("positionAmt") or 0.0)
+            except (TypeError, ValueError):
+                pass
+    trim_by_sym = {}
+    for tr in new_trims or []:
+        sym = str(tr.get("symbol") or "")
+        if sym:
+            trim_by_sym[sym] = tr
+    out: list[dict] = []
+    for p in plans or []:
+        if (p.get("action") == "order" and str(p.get("symbol")) in trim_by_sym):
+            continue  # 该标的的旧计划由下面的 trim 计划/覆盖判断接管
+        out.append(p)
+    info: list[dict] = []
+    for sym, tr in trim_by_sym.items():
+        amt = float(pos_amt.get(sym) or 0.0)
+        try:
+            frac = float(tr.get("close_frac") or 0.0)
+        except (TypeError, ValueError):
+            frac = 0.0
+        if abs(amt) <= 0 or not (0.0 < frac <= 1.0):
+            info.append({"symbol": sym, "status": "skipped", "why": "无持仓或 close_frac 非法",
+                         "close_frac": frac})
+            continue
+        try:
+            px = float((prices or {}).get(sym) or 0.0)
+        except (TypeError, ValueError):
+            px = 0.0
+        if px <= 0:
+            info.append({"symbol": sym, "status": "skipped", "why": "无价格",
+                         "close_frac": frac})
+            continue
+        side = "SELL" if amt > 0 else "BUY"
+        notional = abs(amt) * px * frac
+        # 已被同向且≥减档量的 plan_orders 单覆盖？（这必须在删除原计划前判断）
+        covered = None
+        for p in plans or []:
+            if (p.get("action") == "order" and str(p.get("symbol")) == sym
+                    and str(p.get("side")) == side
+                    and float(p.get("notional") or 0.0) >= notional - 1e-9):
+                covered = p
+                break
+        if covered is not None:
+            out.append(covered)
+            info.append({"symbol": sym, "status": "covered_by_plan",
+                         "side": side, "notional": round(notional, 8),
+                         "plan_notional": round(float(covered.get("notional") or 0.0), 8),
+                         "close_frac": frac})
+            continue
+        out.append({
+            "symbol": sym, "action": "order", "side": side,
+            "notional": notional, "reduce_only": True,
+            "exposure_delta": -notional,
+            "cur_notional": amt * px,
+            "tgt_notional": amt * px * (1.0 - frac),
+            "price": px, "note": "manage:trim",
+        })
+        info.append({"symbol": sym, "status": "placed", "side": side,
+                     "notional": round(notional, 8), "close_frac": frac})
+    return out, info
+
+
+def run_live_manage(*, strategy, positions, marks, entry_times,
+                    state_path: str | os.PathLike, today: str,
+                    commit: bool, strategy_name: str | None = None) -> dict:
+    """live 一轮：读状态 → 调 manage → （commit 时）原子落盘 → 返回摘要（JSON-safe）。"""
+    path = Path(state_path)
+    state = load_state(path, strategy=strategy_name)
+    res = evaluate_manage(strategy, positions=positions, marks=marks,
+                          entry_times=entry_times, today=today, state=state)
+    saved = False
+    if commit and res["new_trims"]:
+        state["strategy"] = strategy_name or state.get("strategy")
+        save_state(path, state, strategy=strategy_name)
+        saved = True
+    # 当前持仓里已被减档（或本轮刚减）的 → 目标权重缩放因子
+    scaled: dict[str, float] = {}
+    for sym, et in list(entry_times.items()):
+        rec = state["trimmed"].get((str(sym), str(et)))
+        if rec and float(rec.get("scale", 1.0)) not in (0.0, 1.0):
+            scaled[str(sym)] = float(rec.get("scale", 1.0))
+    out = {
+        "ok": True,
+        "held_n": res["held_n"],
+        "entry_time_unknown": res["entry_time_unknown"],
+        "decisions": res["decisions"],
+        "new_trims": res["new_trims"],
+        "state_saved": saved,
+        "state_file": str(path),
+        "trimmed_n": len(state.get("trimmed") or {}),
+        "scaled": scaled,
+    }
+    return out

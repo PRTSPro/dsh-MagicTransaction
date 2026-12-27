@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-12-20",
+ "seeded_at": "2026-12-27",
  "entries": {
   "1ec8ab8df82f": {
    "title": "1 内存与资源（最高优先级）",
@@ -2190,6 +2190,56 @@
    "judge": null,
    "review_due": "2027-03-23",
    "note": "2026-11-23 规则化重写：事故经过/复现细节见 .agents/docs/history/域演进与审查记录.md"
+  },
+  "247ee7d4373d": {
+   "title": "**magic 的 `_vol_scale` 用 expanding median ⇒ 窗口起点必须对齐回测 warmup**（2026-12-27 W55）：`bars_warmup_bars=800`×4h ⇒ 回测",
+   "line": 273,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-04-26",
+   "note": null
+  },
+  "07c1212353e3": {
+   "title": "**magic live 路径曾完全不调 `strategy.manage(ctx)`**（W54/W55）：回测的 `trim_at`/`trim_frac` 在 live 不存在；2026-12-27 起每 4h b",
+   "line": 274,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-04-26",
+   "note": null
+  },
+  "6a0c98f0703c": {
+   "title": "**逐仓保证金下 `available_balance` 不能从 ledger 推导**（W55）：exchange `availableBalance = wallet − Σ isolatedWallet`，本地 `",
+   "line": 275,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-04-26",
+   "note": null
+  },
+  "326ea186ef81": {
+   "title": "**`bars_cache` 的源侧穷尽豁免要带「连续」证据**（W55）：`EXHAUSTED_CONTINUOUS` = `bars_exhausted.json` 有标记 + 自首根到窗口末端连续（如 RAVEUS",
+   "line": 276,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-04-26",
+   "note": null
+  },
+  "4c5673ea0f14": {
+   "title": "**回测 `run_manage_crypto` 的日结事件会抢先于当日 4h 事件**（W55 影子对拍）：events 按字符串排序，`YYYY-MM-DD` 排在 `YYYY-MM-DD 00:00:00` 前 ⇒",
+   "line": 277,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-04-26",
+   "note": null
   }
  }
 }

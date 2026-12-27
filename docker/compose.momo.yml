@@ -8,8 +8,8 @@
 #   docker logs -f adata-momo
 #
 # 🔴 与旧容器（adata-lsr4h）的差别：
-#   1. 镜像换成今天重建的 `adata-live-magic-momo:20261207`（含 5 列数据面 / SEEDING 修复 /
-#      跳过粒度 / 增量取数 / 提速，都是 12-07 的代码）
+#   1. 镜像换成今天重建的 `adata-live-magic-momo:20261227`（12-07 的 5 列数据面 / SEEDING 修复 /
+#      跳过粒度 / 增量取数 / 提速 + W55 的 live manage(ctx)、trimmed 持久化、长历史 K 对齐）
 #   2. 策略 = 注册件 `crypto_magic_isoI_momo_v1`（**自包含**，不读 signal_path）
 #      ⇒ `ADATA_CRYPTO_STRATEGY_PARAMS` 整项**不设**（旧的 lsr4h 靠它注入外置信号表）
 #   3. **新卷** `adata-momo_state`，不复用 lsr4h 的卷（那里面是旧策略的台账与 signal.parquet，
@@ -24,7 +24,7 @@ name: adata-momo
 
 services:
   crypto:
-    image: adata-live-magic-momo:20261207
+    image: adata-live-magic-momo:20261227
     container_name: adata-momo
     restart: unless-stopped
     env_file:
@@ -34,8 +34,8 @@ services:
       ADATA_LIVE_ROLE: crypto
       ADATA_ROOT: /opt/adata
       ADATA_STATE_DIR: /state
-      ADATA_VERSION: "20261207"
-      ADATA_IMAGE: adata-live-magic-momo:20261207
+      ADATA_VERSION: "20261227"
+      ADATA_IMAGE: adata-live-magic-momo:20261227
       ADATA_GIT_SHA: ${ADATA_GIT_SHA:-unknown}
       ADATA_GIT_DIRTY: ${ADATA_GIT_DIRTY:-true}
       ADATA_BUILT_AT: ${ADATA_BUILT_AT:-}
@@ -51,6 +51,11 @@ services:
       ADATA_MAGIC_STALE_POLICY: hold
       # 增量取数（12-07 默认开启；这里显式写出来，便于回滚时一眼看到）
       ADATA_BARS_INCR: "1"
+      # W55（2026-12-27）：把 bars 窗口起点钉到回测基线 run 的同一起点
+      # （run start 2024-01-01 − bars_warmup_bars 800×4h = 2023-08-20 16:00 UTC）。
+      # 策略 `_vol_scale` 用 expanding median ⇒ K 依赖整段窗口；live 只留 2400 根
+      # （400 天）时 K 比回测低 ~19-20%。配合 bars_cache/seed 的长历史保留。
+      ADATA_BARS_HISTORY_FROM: "2023-08-20T16:00:00Z"
       # 代理：容器内访问币安的唯一出路（宿主 mihomo）；值来自 .env 的 ADATA_CRYPTO_PROXY
       # 🔴 2026-12-07 事故：宿主 shell 里设着 ADATA_CRYPTO_PROXY=http://127.0.0.1:7897，
       #    会把 ${...:-默认值} 覆盖掉 ⇒ 容器内 127.0.0.1 是容器自己 ⇒ 出网被拒、首轮 300s 超时。
