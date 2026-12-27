@@ -53,6 +53,10 @@ ACC = {
     "totalWalletBalance": "5000.00",
     "totalMarginBalance": "5100.00",
     "availableBalance": "4000.00",
+    # R1（2026-12-27）：available 自洽断言夹具（wallet 5000 − isolated 1000 = available 4000 = cross）
+    "totalCrossWalletBalance": "4000.00",
+    "positions": [{"symbol": "CRVUSDT", "positionAmt": "-2153.2",
+                   "isolatedWallet": "1000.00"}],
     "updateTime": 1_793_000_000_000,
 }
 LOCAL_EQ = {
@@ -178,7 +182,11 @@ def eq3(wallet: float, margin: float, avail: float) -> dict:
 #: 交易所真值（2026-11-04 07:51 那一轮的快照）
 EX3 = eq3(5160.28786237, 5167.70645458, 4882.99536431)
 ACC3 = {"totalWalletBalance": "5160.28786237", "totalMarginBalance": "5167.70645458",
-        "availableBalance": "4882.99536431"}
+        "availableBalance": "4882.99536431",
+        # R1：可用 = wallet − Σ isolatedWallet（5160.28786237 − 277.29249806 = 4882.99536431）
+        "totalCrossWalletBalance": "4882.99536431",
+        "positions": [{"symbol": "STXUSDT", "positionAmt": "-2292",
+                       "isolatedWallet": "277.29249806"}]}
 
 rep = rc.reconcile(
     {"orders": [], "trades": [], "positions": [], "equity": eq3(5160.45032363, 5167.86889713,
@@ -198,8 +206,10 @@ rep_old = rc.reconcile(
                                                                4883.34005428)},
     {"orders": [], "trades": [], "positions": [], "account": ACC3},
     env="testnet", require_positions=False, tolerances=old)
-ok("T1b 同一组数在旧容差 0.01 下 ⇒ 三条全红（证明改动必要，不是掩盖）",
-   sum(1 for a in rep_old.anomalies if a.kind == rc.KIND_EQUITY_MISMATCH) == 3,
+# R1（2026-12-27）：available 已退出本地↔交易所比对，旧容差下只剩 wallet/margin 两条红
+ok("T1b 同一组数在旧容差 0.01 下 ⇒ wallet/margin 两条红（证明改动必要，不是掩盖）",
+   {a.key for a in rep_old.anomalies if a.kind == rc.KIND_EQUITY_MISMATCH}
+   == {"total_wallet_balance", "total_margin_balance"},
    f"anomalies={[(a.kind, a.key, a.delta) for a in rep_old.anomalies]}")
 
 print("=== ⑤ 仍然抓得住真实错误：漏一笔成交（CRVUSDT 那笔 32.35 USDT）===")
@@ -213,8 +223,9 @@ rep = rc.reconcile(
     {"orders": [], "trades": [], "positions": [], "account": ACC3},
     env="testnet", require_positions=False)
 eq_anom = [a for a in rep.anomalies if a.kind == rc.KIND_EQUITY_MISMATCH]
-ok("T2 漏一笔 32.35 的成交 ⇒ **三条权益全判红**",
-   len(eq_anom) == 3, f"anomalies={[(a.kind, a.key, a.delta) for a in rep.anomalies]}")
+ok("T2 漏一笔 32.35 的成交 ⇒ wallet/margin 两条严比判红（R1：available 不再本地比）",
+   len(eq_anom) == 2 and {a.key for a in eq_anom} == {"total_wallet_balance", "total_margin_balance"},
+   f"anomalies={[(a.kind, a.key, a.delta) for a in rep.anomalies]}")
 ok("T2a 且 delta 点名真实差额（≈ −32.35；差 0.16 是既有的 fills-vs-income 残差）",
    all(abs(abs(float(a.delta)) - MISS) < 0.5 for a in eq_anom), f"{[a.delta for a in eq_anom]}")
 
@@ -229,27 +240,33 @@ bad_keys = {a.key for a in rep.anomalies if a.kind == rc.KIND_EQUITY_MISMATCH}
 ok("T3 差 5 USDT ⇒ wallet/margin 判红（0.2 抓得住 5 美元级错）",
    {"total_wallet_balance", "total_margin_balance"} <= bad_keys, f"red={bad_keys}")
 
-print("=== ⑥ available 的独立容差：噪声放过、真错抓住 ===")
-# 差 15 USDT：小于 available_abs(20) ⇒ 只有 available 不报（wallet/margin 已在 T3 证明会报）
+print("=== ⑥ R1（2026-12-27）：available 不再拿本地全仓式比；改交易所侧自洽断言 ===")
+# 本地 available 与交易所差 15/25：R1 下**不比**（逐仓下本地推不出来）⇒ 不判红
+for _d in (15.0, 25.0):
+    rep = rc.reconcile(
+        {"orders": [], "trades": [], "positions": [],
+         "equity": eq3(5160.45032363, 5167.86889713, 4883.34005428 - _d)},
+        {"orders": [], "trades": [], "positions": [], "account": ACC3},
+        env="testnet", require_positions=False)
+    ok(f"T4 R1: 本地 available 差 {_d:g} 不再判红（wallet/margin 一致、交易所自洽）",
+       rc.KIND_EQUITY_MISMATCH not in kinds(rep),
+       f"anomalies={[(a.kind, a.key, a.delta) for a in rep.anomalies]}")
+# 交易所侧自洽断言失败（available 对不上 cross / wallet − Σ isolated）⇒ 必须判红
+_bad = dict(ACC3, availableBalance="4857.99536431")   # −25 vs cross
 rep = rc.reconcile(
     {"orders": [], "trades": [], "positions": [],
-     "equity": eq3(5160.45032363, 5167.86889713, 4883.34005428 - 15.0)},
-    {"orders": [], "trades": [], "positions": [], "account": ACC3},
+     "equity": eq3(5160.45032363, 5167.86889713, 4882.99536431)},
+    {"orders": [], "trades": [], "positions": [], "account": _bad},
     env="testnet", require_positions=False)
-ok("T4 available 差 15（<20，交易所自身噪声量级）⇒ 不判红",
-   rc.KIND_EQUITY_MISMATCH not in kinds(rep),
-   f"anomalies={[(a.kind, a.key, a.delta) for a in rep.anomalies]}")
-rep = rc.reconcile(
-    {"orders": [], "trades": [], "positions": [],
-     "equity": eq3(5160.45032363, 5167.86889713, 4883.34005428 - 25.0)},
-    {"orders": [], "trades": [], "positions": [], "account": ACC3},
-    env="testnet", require_positions=False)
-ok("T5 available 差 25（>20）⇒ 判红（独立容差不是『不判』）",
+ok("T5 交易所自洽断言失败（available −25 vs cross/wallet−Σiso）⇒ 判红 key=available_balance",
    "available_balance" in {a.key for a in rep.anomalies
                            if a.kind == rc.KIND_EQUITY_MISMATCH},
    f"anomalies={[(a.kind, a.key, a.delta) for a in rep.anomalies]}")
-ok("T5a 异常 note 里写明该字段用的容差（留痕）",
-   any("容差 20" in (a.note or "") for a in rep.anomalies), [a.note for a in rep.anomalies])
+ok("T5a 异常 note 写明清 R1 自洽断言与容差（0.20，不是 20）",
+   any("自洽断言" in (a.note or "") and "0.20" in (a.note or "") for a in rep.anomalies),
+   [a.note for a in rep.anomalies])
+ok("T5b available_abs 容差保持 20.0（未改大）",
+   rc.Tolerances().available_abs == Decimal("20.0"), str(rc.Tolerances()))
 
 print(f"=== {PASS} PASS / {FAIL} FAIL ===")
 sys.exit(1 if FAIL else 0)

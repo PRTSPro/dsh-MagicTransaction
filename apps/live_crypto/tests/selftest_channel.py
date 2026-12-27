@@ -519,7 +519,11 @@ def base_exchange() -> dict:
         "positions": [{"symbol": "BTCUSDT", "positionSide": "BOTH", "positionAmt": "0.001",
                        "entryPrice": "9000"}],
         "account": {"totalWalletBalance": "1000.00", "totalMarginBalance": "1000.00",
-                    "availableBalance": "990.00"},
+                    "availableBalance": "990.00",
+                    # R1 夹具：1000 − isolated 10 = 990 = cross
+                    "totalCrossWalletBalance": "990.00",
+                    "positions": [{"symbol": "BTCUSDT", "positionAmt": "0.001",
+                                   "isolatedWallet": "10.00"}]},
     }
 
 
@@ -580,9 +584,11 @@ def t_reconcile() -> None:
     got = only("POSITION", base_local(), e)
     check_eq("⑤ 持仓不符：只判 POSITION_MISMATCH", got, [rc.KIND_POSITION_MISMATCH])
 
-    # ⑥ 权益不符
+    # ⑥ 权益不符（R1：同步改 available/cross 保持交易所自洽，只留 wallet 差异）
     e = base_exchange()
     e["account"]["totalWalletBalance"] = "999.00"
+    e["account"]["availableBalance"] = "989.00"
+    e["account"]["totalCrossWalletBalance"] = "989.00"
     got = only("EQUITY", base_local(), e)
     check_eq("⑥ 权益不符：只判 EQUITY_MISMATCH", got, [rc.KIND_EQUITY_MISMATCH])
 
@@ -597,12 +603,14 @@ def t_reconcile() -> None:
     got = only("trade price", base_local(), e)
     check_eq("成交价格不符 ⇒ PRICE_MISMATCH", got, [rc.KIND_PRICE_MISMATCH])
 
-    # 容差：权益默认 0.01
+    # 容差：权益默认 0.20（2026-11-04 老板批 A；R1 未改）
     e = base_exchange()
     e["account"]["totalWalletBalance"] = "1000.005"
-    check_eq("权益差 0.005 ≤ 容差 0.01 ⇒ 不误报", only("tol", base_local(), e), [])
-    e["account"]["totalWalletBalance"] = "1000.02"
-    check_eq("权益差 0.02 > 容差 ⇒ 判出", only("tol", base_local(), e),
+    check_eq("权益差 0.005 ≤ 容差 0.20 ⇒ 不误报", only("tol", base_local(), e), [])
+    e["account"]["totalWalletBalance"] = "1000.25"
+    e["account"]["totalCrossWalletBalance"] = "990.25"
+    e["account"]["availableBalance"] = "990.25"
+    check_eq("权益差 0.25 > 容差 0.20 ⇒ 判出", only("tol", base_local(), e),
              [rc.KIND_EQUITY_MISMATCH])
 
     # 报告结构

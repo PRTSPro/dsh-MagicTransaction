@@ -293,6 +293,14 @@ class Tolerances:
     #: ⇒ ⚠️ **不许**为了让它变绿去调大 `available_abs`：那只是把假红推后（价格一动又红），
     #:    不是修好。处置口径（保留红 / 降级为诊断 / 改成逐仓口径另立判据）要老板拍 ——
     #:    证据与三个选项见 `工作区\实盘对账收口_20261105\修复报告.md`。
+    #:
+    #: 🔴 **2026-12-27 老板拍 R1（W56）**：逐仓下 `available_balance` **不再拿本地全仓式去比**
+    #:    （本地 ledger 推不出 `isolatedWallet`）；改为两件事：
+    #:      (a) **交易所侧自洽断言**：`availableBalance ≈ totalCrossWalletBalance`
+    #:          且 `availableBalance ≈ totalWalletBalance − Σ positions[].isolatedWallet`
+    #:          （容差沿用 `equity_abs=0.20`；抓响应半截/字段错位/multiAssets 翻转）；
+    #:      (b) 本地侧仍逐字段严比 `total_wallet_balance` / `total_margin_balance`（±0.20）。
+    #:    `available_abs` **数值保持 20.0 不变**（不再用于本地↔交易所比对）。见 `_available_selfcheck`。
     available_abs: Decimal = Decimal("20.0")
     equity_snapshot_max_gap_ms: int = 5_000
 
@@ -304,6 +312,10 @@ class Tolerances:
 _EQUITY_TOL = {"total_wallet_balance": "equity_abs",
                "total_margin_balance": "equity_abs",
                "available_balance": "available_abs"}
+#: R1（2026-12-27 老板拍板）：本地 ↔ 交易所**仍逐字段严比**的两个权益字段。
+#: `available_balance` 退出本地↔交易所比对（逐仓下本地推不出来），改走
+#: `_available_selfcheck` 的交易所侧自洽断言。
+_LOCAL_EQUITY_COMPARE: tuple[str, ...] = ("total_wallet_balance", "total_margin_balance")
 
 
 @dataclass
@@ -562,6 +574,98 @@ def _equity_basis(local: Mapping[str, Any], explicit: str | None) -> str:
     return EQUITY_BASIS_LEDGER
 
 
+def _available_selfcheck(exchange: Mapping[str, Any], raw_acc: Mapping[str, Any],
+                         ee: Mapping[str, Any], le: Mapping[str, Any], *,
+                         tol: Decimal, require_equity: bool,
+                         rep: "ReconcileReport") -> None:
+    """R1（2026-12-27 老板拍板）：`available_balance` 的**交易所侧自洽断言**。
+
+    读哪些字段（都来自同一次 `/fapi/v2/account` 响应）：
+      * `availableBalance`（交易所可用余额；逐仓下 = 跨仓钱包余额）
+      * `totalCrossWalletBalance`（跨仓钱包余额）
+      * `totalWalletBalance`（钱包余额，含逐仓钱包）
+      * `positions[].isolatedWallet`（每只**非零持仓**的逐仓钱包；Σ 即被逐仓锁走的部分）
+
+    比什么（容差 = `Tolerances.equity_abs` = 0.20；**不动 `available_abs=20.0`**）：
+      ① `availableBalance ≈ totalCrossWalletBalance`
+      ② `availableBalance ≈ totalWalletBalance − Σ isolatedWallet`
+
+    抓什么故障：响应半截/字段错位（`availableBalance` 缺失或对不上 cross）、`multiAssetsMargin`
+    翻转（可用余额不再等于跨仓钱包）、逐仓持仓的 `isolatedWallet` 缺失/错位。
+    任何一侧缺字段/类型异常 ⇒ fail-closed 判红（`EQUITY_MISMATCH key=available_balance`）。
+    正常时**不再**拿本地全仓式 `equity − margin_used` 与 `availableBalance` 比（那条在逐仓下
+    本地永远推不出来，见 `Tolerances.available_abs` 的 2026-11-05 实测）。
+    """
+    if not require_equity:
+        return
+    if all(ee.get(s) is None for s, _ in EQUITY_FIELDS):
+        return                                      # 整体缺失已由调用方判红（key='*'），不重复报
+    acc = raw_acc.get("account") if isinstance(raw_acc.get("account"), Mapping) else raw_acc
+    if not isinstance(acc, Mapping):
+        acc = {}
+    avail = ee.get("available_balance")
+    cross = _dec(_pick(acc, ("totalCrossWalletBalance",)))
+    wallet = _dec(_pick(acc, ("totalWalletBalance",)))
+    pos = acc.get("positions")
+    if pos is None:
+        pos = exchange.get("positions")
+    missing = [name for name, val in (("availableBalance", avail),
+                                      ("totalCrossWalletBalance", cross),
+                                      ("totalWalletBalance", wallet)) if val is None]
+    iso_err = None
+    iso = Decimal("0")
+    if pos is None:
+        missing.append("positions(Σ isolatedWallet)")
+    elif not isinstance(pos, (list, tuple)):
+        iso_err = f"positions 类型异常：{type(pos).__name__}"
+    else:
+        for p in pos:
+            if not isinstance(p, Mapping):
+                continue
+            try:
+                amt = _dec(p.get("positionAmt"))
+            except Exception:                       # noqa: BLE001
+                amt = None
+            if amt is None or amt == 0:
+                continue
+            iw = _dec(p.get("isolatedWallet"))
+            if iw is None:
+                iso_err = f"持仓 {p.get('symbol')} 缺 isolatedWallet"
+                break
+            iso += iw
+    if missing or iso_err:
+        dtl = ("；".join(x for x in (
+            ("缺字段 " + ",".join(missing)) if missing else "",
+            iso_err or "") if x))
+        rep.anomalies.append(Anomaly(
+            kind=KIND_EQUITY_MISMATCH, key="available_balance",
+            local=str(avail), exchange=str(cross), delta=None,
+            note=f"交易所 available 自洽断言无法执行（fail-closed）：{dtl}"))
+        return
+    d1 = avail - cross
+    d2 = avail - (wallet - iso)
+    rep.checked["equity_selfcheck.availableBalance"] = str(avail)
+    rep.checked["equity_selfcheck.totalCrossWalletBalance"] = str(cross)
+    rep.checked["equity_selfcheck.totalWalletBalance"] = str(wallet)
+    rep.checked["equity_selfcheck.isolated_wallet_sum"] = str(iso)
+    rep.checked["equity_selfcheck.delta_avail_vs_cross"] = str(d1)
+    rep.checked["equity_selfcheck.delta_avail_vs_wallet_minus_iso"] = str(d2)
+    bad: list[str] = []
+    if abs(d1) > tol:
+        bad.append(f"availableBalance − totalCrossWalletBalance = {d1}")
+    if abs(d2) > tol:
+        bad.append(f"availableBalance − (totalWalletBalance − Σ isolatedWallet) = {d2}")
+    if bad:
+        rep.anomalies.append(Anomaly(
+            kind=KIND_EQUITY_MISMATCH, key="available_balance",
+            local=str(avail), exchange=str(cross),
+            delta=str(d1) if abs(d1) > tol else str(d2),
+            note=f"交易所 available 自洽断言失败（R1，容差 {tol}）：" + "；".join(bad)))
+    if le.get("available_balance") is not None and avail is not None:
+        # 仅诊断留痕（不再判红）：本地全仓式 available 与交易所逐仓 available 的差
+        rep.checked["equity_delta.available_balance"] = str(le["available_balance"] - avail)
+
+
 def reconcile(local: Mapping[str, Any], exchange: Mapping[str, Any], *,
               tolerances: Tolerances | None = None, env: str = "",
               require_equity: bool = True,
@@ -746,10 +850,9 @@ def reconcile(local: Mapping[str, Any], exchange: Mapping[str, Any], *,
                 rep.checked["equity_snapshot_gap_ms"] = gap
     except (TypeError, ValueError):
         pass
-    for snake, _camel in EQUITY_FIELDS:
-        # 🔴 每个权益字段用**自己那一档**容差（2026-11-04）：`available_balance` 是派生量且
-        #    交易所三字段经常不自洽（见 `Tolerances.available_abs` 的实测分布），不能与
-        #    wallet/margin 共用 0.2。**不是**"随便放宽"：两者的口径与噪声来源不同。
+    # R1（2026-12-27 老板拍板）：本地↔交易所只严比 wallet / margin（±equity_abs=0.20）；
+    # `available_balance` 改走交易所侧自洽断言（`_available_selfcheck`）。
+    for snake in _LOCAL_EQUITY_COMPARE:
         _tol = getattr(tol, _EQUITY_TOL.get(snake, "equity_abs"))
         eqf, df = _cmp_dec(le[snake], ee[snake], _tol)
         if not eqf:
@@ -761,6 +864,8 @@ def reconcile(local: Mapping[str, Any], exchange: Mapping[str, Any], *,
         if le[snake] is not None and ee[snake] is not None:
             # 不论是否超限都把差值记进 checked（可见、便于事后标定噪声；`_cmp_dec` 相等时不给 delta）
             rep.checked[f"equity_delta.{snake}"] = str(le[snake] - ee[snake])
+    _available_selfcheck(exchange, raw_acc, ee, le, tol=tol.equity_abs,
+                         require_equity=require_equity, rep=rep)
 
     return rep
 

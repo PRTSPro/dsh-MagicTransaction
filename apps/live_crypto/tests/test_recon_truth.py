@@ -55,6 +55,10 @@ ACC = {
     "totalWalletBalance": "10000.00",
     "totalMarginBalance": "10050.00",
     "availableBalance": "8550.00",
+    # R1（2026-12-27）：交易所 available 自洽断言需要的三个字段
+    "totalCrossWalletBalance": "8550.00",
+    "positions": [{"symbol": "BTCUSDT", "positionAmt": "0.05",
+                   "isolatedWallet": "1450.00"}],
     "totalUnrealizedProfit": "50.00",
     "totalPositionInitialMargin": "1500.00",
     "updateTime": 1_792_732_600_000,
