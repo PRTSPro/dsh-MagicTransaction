@@ -3420,6 +3420,11 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     _mg_out: dict = {"enabled": False}
     _exec_tgts = dict(tgts)
     _mg_new_trims: list = []
+    _mg_trim_info: list = []
+    # W57（2026-12-28）：manage 的 trimmed **等 execute 成功后再落盘**（不再下单前写死）。
+    #   `_mg_commit` = 本轮是否该写 manage_state（exec=on 且非 dry）；真正的写盘在
+    #   `ex.execute()` 之后按 `placed` 里 status=FILLED 的减档逐条提交（见下方 W57 段）。
+    _mg_commit = bool(exec_on and not dry_run)
     if acct is None:
         _mg_out = {"enabled": False, "why": "无账户（拿不到持仓）⇒ 本轮不跑 manage"}
     else:
@@ -3441,7 +3446,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                     entry_times=_mg_entries,
                     state_path=st / _manage_live.MANAGE_STATE_FILE,
                     today=(_iso(cur_bar_ms + int(_bar_ms)) if cur_bar_ms else _iso(now_ms)),
-                    commit=bool(exec_on and not dry_run),
+                    commit=_mg_commit, defer_commit=True,     # W57：先算，execute 成功后再提交
                     strategy_name=spec.get("name"))
                 _mg_out["enabled"] = True
                 _mg_new_trims = list(_mg_out.get("new_trims") or [])
@@ -3528,6 +3533,36 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
             # 验收项②：全仓账户下单必须 rc≠0 —— 不许"拒了单还报绿"
             out.update(ok=False, code="MARGIN_MODE_NOT_ISOLATED",
                        reason="有标的保证金模式不是逐仓（回测按逐仓建模）⇒ 该标的单全拒")
+        # ── W57（2026-12-28）：manage 的 trimmed **等 execute 成功后再落盘** ──
+        #    修前：run_live_manage(commit=True) 在 ex.execute 之前就写 manage_state.json
+        #          ⇒ 下单被拒/失败仍记 trimmed ⇒ 下一轮同一仓位段不再触发（永久漏掉这次减档）。
+        #    现在：只把 `placed` 里 status=FILLED 的减档写盘（trims_after_exec）；被拒/失败/
+        #          非 FILLED 不写 ⇒ 下一轮仍会触发重试。写盘失败 ⇒ ok=False（fail-closed 可见）。
+        if _mg_commit and _mg_new_trims:
+            try:
+                from . import manage_live as _manage_live        # noqa: PLC0415
+                _mg_committed, _mg_uncommitted = _manage_live.trims_after_exec(
+                    _mg_new_trims, _mg_trim_info, r.placed)
+                _mg_commit_res = _manage_live.commit_manage_trims(
+                    st / _manage_live.MANAGE_STATE_FILE, _mg_committed,
+                    strategy_name=spec.get("name"))
+                _mg_out["state_saved"] = bool(_mg_commit_res.get("saved"))
+                _mg_out["state_pending"] = len(_mg_uncommitted)
+                if _mg_commit_res.get("trimmed_n") is not None:
+                    _mg_out["trimmed_n"] = int(_mg_commit_res["trimmed_n"])
+                _mg_out["commit"] = {
+                    "committed_n": len(_mg_committed),
+                    "uncommitted_n": len(_mg_uncommitted),
+                    "committed": [{"symbol": t.get("symbol"),
+                                   "entry_time": t.get("entry_time"),
+                                   "cid": (t.get("fill") or {}).get("cid")}
+                                  for t in _mg_committed],
+                    "uncommitted": _mg_uncommitted[:10],
+                }
+            except Exception as _mce:                       # noqa: BLE001 —— fail-closed
+                out.update(ok=False, code="MANAGE_COMMIT_FAILED",
+                           reason=f"{type(_mce).__name__}: {str(_mce)[:300]}")
+                _mg_out["commit"] = {"error": f"{type(_mce).__name__}: {str(_mce)[:300]}"}
     else:
         out["exec"] = {"note": "ADATA_CRYPTO_EXEC != on ⇒ 本轮不下单（只对账）"}
         # 🔴 **不下单也要观测**（2026-11-04）：EXEC=off 是安全态、也是常见的观察态，
@@ -3705,8 +3740,8 @@ def _manage_summary(mg: Any) -> "dict | None":
     out: dict[str, Any] = {"enabled": bool(mg.get("enabled"))}
     if "ok" in mg:
         out["ok"] = bool(mg.get("ok"))
-    for k in ("held_n", "entry_time_unknown", "state_saved", "trimmed_n",
-              "why", "error", "exec_plans"):
+    for k in ("held_n", "entry_time_unknown", "state_saved", "state_pending", "trimmed_n",
+              "why", "error", "exec_plans", "commit"):
         if k in mg:
             out[k] = mg[k]
     if "scaled_applied" in mg:

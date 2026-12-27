@@ -25,6 +25,20 @@ ctx 契约**（`ctx.held` / `ctx.pos()` / `ctx.reduce()` / `ctx.st`），不复�
 * 只在**真要执行**的轮次（`commit=True`，= exec=on 且非 dry-run）才写盘；
   dry-run 只算触发、不改状态（否则切回 exec=on 时该减的档会被「预演」吃掉）
 
+## commit 顺序（W57，2026-12-28）：先 execute、后 commit
+
+修前：`magic.run_round` 在 `ex.execute()` **之前**就 `commit=True` 把 trimmed 写死 ⇒
+下单被拒 / 失败时 state 仍记 trimmed ⇒ 下一轮同一仓位段不再触发（永久漏掉这次减档）。
+
+现在生产 magic 路径拆成三步：
+1. `run_live_manage(..., commit=True, defer_commit=True)` —— 只算（含 `scaled`），不落盘；
+2. `trims_after_exec(new_trims, trim_info, placed)` —— 按 `ex.execute()` 的 `placed`
+   判定哪些算「成交」（同 symbol+side、非 dry 占位、`status == FILLED`）；
+3. `commit_manage_trims(state_path, committed)` —— 只把成交的写盘（幂等、只加不删）。
+
+被拒 / 失败 / 非 FILLED 的减档不写 state ⇒ 下一轮 `evaluate_manage` 看见同一仓位段
+仍在 `trimmed` 之外 ⇒ 自动重试。非 defer 的 `commit=True` 只留给独立/影子调用。
+
 ## 与回测的一致性
 
 * `entry_time`：回测 = 该仓位段的开局时刻（bar 时间）；live = 由台账 fills
@@ -368,25 +382,137 @@ def merge_trim_plans(plans: list[dict], new_trims: list[dict], positions,
     return out, info
 
 
+def trims_after_exec(new_trims: list[dict], trim_info: list[dict] | None,
+                     placed: list[dict] | None) -> tuple[list[dict], list[dict]]:
+    """按 `ex.execute()` 的结果判定哪些减档算「已成交」（W57）。
+
+    判据（三条全过才提交）：
+      1. `merge_trim_plans` 的 info 里该标的被安排成单（状态 ∈ placed / covered_by_plan）；
+      2. `placed` 里有同 symbol + 同 side 的记录（被拒 / 失败的不在 placed 里）；
+      3. 该记录 `status` 归一化 == FILLED，且不是 dry_run 占位（dry 不发真单）。
+
+    返回 `(committed, uncommitted)`；uncommitted 带 `why` 供轮明细留痕。
+    """
+    info_by_sym: dict[str, dict] = {}
+    for it in (trim_info or []):
+        if isinstance(it, dict) and it.get("symbol"):
+            info_by_sym[str(it["symbol"])] = it
+    pl = [p for p in (placed or []) if isinstance(p, dict)]
+    committed: list[dict] = []
+    uncommitted: list[dict] = []
+    for tr in (new_trims or []):
+        if not isinstance(tr, dict):
+            continue
+        sym = str(tr.get("symbol") or "")
+        base = {"symbol": sym, "entry_time": tr.get("entry_time")}
+        it = info_by_sym.get(sym)
+        if it is None:
+            uncommitted.append({**base, "why": "no_plan_info"})
+            continue
+        pst = str(it.get("status") or "")
+        if pst not in ("placed", "covered_by_plan"):
+            uncommitted.append({**base, "why": f"plan_{pst or 'unknown'}"})
+            continue
+        want_side = str(it.get("side") or "").upper()
+        cands = [p for p in pl if str(p.get("symbol") or "") == sym
+                 and (not want_side or str(p.get("side") or "").upper() == want_side)]
+        hit = None
+        why = "not_placed"          # 不在 placed ⇒ 被拒 / 失败（两者都没进 placed）
+        for p in cands:
+            if p.get("dry_run"):
+                why = "dry_run_placeholder"
+                continue
+            stt = str(p.get("status") or "").upper()
+            if stt == "FILLED":
+                hit = p
+                break
+            why = f"status_{stt or 'UNKNOWN'}"
+        if hit is None:
+            uncommitted.append({**base, "why": why})
+            continue
+        rec = dict(tr)
+        rec["fill"] = {"status": "FILLED", "side": hit.get("side"),
+                       "qty": hit.get("qty"), "cid": hit.get("cid"),
+                       "exch_order_id": hit.get("exch_order_id"),
+                       "price": hit.get("price")}
+        committed.append(rec)
+    return committed, uncommitted
+
+
+def commit_manage_trims(state_path: str | os.PathLike, trims: list[dict],
+                        *, strategy_name: str | None = None) -> dict:
+    """execute 成功之后才落盘（W57）：只把已确认 FILLED 的减档写进 manage_state.json。
+
+    - `trims` 为空 ⇒ 不读不写（`saved=False`，state 文件一个字节都不动）；
+    - 读盘上当前状态（读坏 ⇒ `ManageStateError`，fail-closed）；
+    - **只加不删**：已有 trimmed（别的仓位段）原样保留；同键重复提交幂等（不重复计数）。
+
+    返回 `{"saved", "added", "trimmed_n", "state_file"}`。
+    """
+    path = Path(state_path)
+    recs = [r for r in (trims or []) if isinstance(r, dict)]
+    if not recs:
+        return {"saved": False, "added": 0, "trimmed_n": None, "state_file": str(path)}
+    state = load_state(path, strategy=strategy_name)
+    added = 0
+    for rec in recs:
+        sym = str(rec.get("symbol") or "")
+        et = str(rec.get("entry_time") or "")
+        if not sym or not et:
+            raise ManageStateError(f"待提交的 trimmed 缺 symbol/entry_time：{rec!r}")
+        try:
+            scale = float(rec.get("scale", 1.0))
+        except (TypeError, ValueError) as e:
+            raise ManageStateError(f"待提交的 trimmed.scale 非法：{rec!r}") from e
+        key = (sym, et)
+        if key in state["trimmed"]:
+            continue
+        state["trimmed"][key] = {
+            "symbol": sym, "entry_time": et, "scale": scale,
+            "close_frac": rec.get("close_frac"), "note": rec.get("note"),
+            "at": rec.get("at"),
+        }
+        added += 1
+    saved = False
+    if added:
+        state["strategy"] = strategy_name or state.get("strategy")
+        save_state(path, state, strategy=strategy_name)
+        saved = True
+    return {"saved": saved, "added": added, "trimmed_n": len(state["trimmed"]),
+            "state_file": str(path)}
+
+
 def run_live_manage(*, strategy, positions, marks, entry_times,
                     state_path: str | os.PathLike, today: str,
-                    commit: bool, strategy_name: str | None = None) -> dict:
-    """live 一轮：读状态 → 调 manage → （commit 时）原子落盘 → 返回摘要（JSON-safe）。"""
+                    commit: bool, strategy_name: str | None = None,
+                    defer_commit: bool = False) -> dict:
+    """live 一轮：读状态 → 调 manage → （commit 且非 defer 时）原子落盘 → 返回摘要。
+
+    `defer_commit=True`（W57 生产 magic 路径）：**不在这里落盘**，只把待提交的减档算出来
+    （`state_pending`）；调用方在 `ex.execute()` 之后用 `trims_after_exec` +
+    `commit_manage_trims` 收口 —— 被拒 / 失败的减档不写 state，下一轮自动重试。
+    """
     path = Path(state_path)
     state = load_state(path, strategy=strategy_name)
     res = evaluate_manage(strategy, positions=positions, marks=marks,
                           entry_times=entry_times, today=today, state=state)
     saved = False
+    pending = 0
     if commit and res["new_trims"]:
-        state["strategy"] = strategy_name or state.get("strategy")
-        save_state(path, state, strategy=strategy_name)
-        saved = True
+        if defer_commit:
+            pending = len(res["new_trims"])
+        else:
+            state["strategy"] = strategy_name or state.get("strategy")
+            save_state(path, state, strategy=strategy_name)
+            saved = True
     # 当前持仓里已被减档（或本轮刚减）的 → 目标权重缩放因子
     scaled: dict[str, float] = {}
     for sym, et in list(entry_times.items()):
         rec = state["trimmed"].get((str(sym), str(et)))
         if rec and float(rec.get("scale", 1.0)) not in (0.0, 1.0):
             scaled[str(sym)] = float(rec.get("scale", 1.0))
+    n_total = len(state.get("trimmed") or {})
+    base_n = max(n_total - len(res["new_trims"]), 0)       # 盘上已落盘的条数（不含本轮待提交）
     out = {
         "ok": True,
         "held_n": res["held_n"],
@@ -394,8 +520,9 @@ def run_live_manage(*, strategy, positions, marks, entry_times,
         "decisions": res["decisions"],
         "new_trims": res["new_trims"],
         "state_saved": saved,
+        "state_pending": pending,
         "state_file": str(path),
-        "trimmed_n": len(state.get("trimmed") or {}),
+        "trimmed_n": (n_total if saved else base_n),
         "scaled": scaled,
     }
     return out
