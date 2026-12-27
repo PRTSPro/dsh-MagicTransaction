@@ -623,7 +623,17 @@ def sync_fills(client: UmClient, led, symbols: list[str], days: int = 1) -> dict
     `orderId → orders.exch_order_id` 反查我们的 cid；反查不到就留空（对账会按
     `order_id+trade_id` 配对，也能对上）。
     """
-    end = int(time.time() * 1000)
+    # 🔴 2026-12-27（W56）：`userTrades.endTime` 必须用**交易所对齐时钟**（`client.now_ms()`），
+    #    不能用本地墙钟。实测 testnet 服务器比本地快 ~56.7s（`time_sync.offset_ms=56772`）：
+    #    刚成交的 fill 其 `time` 是交易所时钟（领先本地 57s），而 `end=本地 now` 会把它排除在
+    #    userTrades 查询窗口之外 ⇒ 下单当轮的 `_fills_sync` 漏掉这笔成交 ⇒ 对账立刻报
+    #    POSITION_MISMATCH / total_wallet 假红（2026-12-27 16:02 首笔真减档实测踩到：
+    #    fill ts 16:03:19(exchange) vs 本地 16:02:23；下一分钟 tick 才补上）。
+    _fn = getattr(client, "now_ms", None)
+    try:
+        end = int(_fn()) if callable(_fn) else int(time.time() * 1000)
+    except Exception:                                          # noqa: BLE001
+        end = int(time.time() * 1000)
     start = end - int(days) * 86_400_000
     by_order: dict[int, str] = {}
     try:

@@ -906,7 +906,13 @@ def fetch_exchange_truth(client: Any, *, symbols: Sequence[str] | None = None,
     orders = client.open_orders() if not symbols else client.open_orders()
     positions = client.position_risk()
     account = client.account()
-    end = int(_time.time() * 1000)
+    # W56（2026-12-27）：同 `tick.sync_fills` —— userTrades 的 endTime 必须用交易所对齐时钟，
+    # 否则 testnet 时钟快 57s 时刚成交的 fill 会被排除在查询窗口外，当轮对账假红。
+    _fn = getattr(client, "now_ms", None)
+    try:
+        end = int(_fn()) if callable(_fn) else int(_time.time() * 1000)
+    except Exception:                                          # noqa: BLE001
+        end = int(_time.time() * 1000)
     start = end - int(trades_days) * 86_400_000
     trades: list = []
     syms = list(symbols or sorted({o.get("symbol") for o in orders if o.get("symbol")}
