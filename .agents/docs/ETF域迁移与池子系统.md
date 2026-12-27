@@ -727,3 +727,53 @@ JSON（正常 / `--dry-run` / 中止三路）新增 `fails_recycled: [{code, rea
 `empty_never` 三桶的分类判定不许动；④ 回归 ≥3 条且"本地推断一律不许回收"。先跑一天基线再动，避免
 两个变量同时改导致归因不清。
 
+## 附：2026-12-16 / 12-17 两天塌方（`日更机械` 停摆 ~4.5 天；W46，2026-12-27）
+
+- **现象**：`ETF质检` E6 塌方日 `2026-12-16`、`2026-12-17` 各 **412 只**（近 60 个有数据日峰值 1,967 = 20.9%，
+  E6 门槛 1,771）；E1/E1b/E2~E5/E7/E8 全绿。
+- **根因（停摆，不是源侧封禁）**：`_state\日更\机械_*.json` 在 **2026-12-16 01:34 之后 ~ 12-20 12:46 之前
+  一条没有**（约 4.5 天调度停摆；12-20 12:46 才见 `加密_日中缝.json`）。12-20 09:58 补跑
+  （window 11-18~12-18）时 tx 只取到部分标的（516 只），**批次兜底只补 `end`=12-18**（1,706 只）
+  ⇒ 12-16/17 只剩 tx 那部分（412 只）；之后每日窗口只有 2 天（`--days` 默认 / rawbackfill `--days 1`），
+  从未回补这两天。
+- **2026-12-27 试补未成**：`ETF日更.py --since 2026-12-16 --end 2026-12-16 --no-factor --workers 1 --pause 1.0`
+  （带 `--dry-run` 时同样发请求但不落盘）——**287 只就撞 WAF 挑战页**：三台主机各被挑战一次（HTTP 501）
+  全进冷却 30min（已取 287 / 未取 2,394，熔断不写盘）⇒ 现通道一次补不齐 1,555 只。
+  已按流程把 2 天登记进 `_state\缺口账本\etf.json`（**状态 open，不豁免，E6 仍 FAIL**）。
+- **⚠️ 先修再补**：中段补数会写出 `adj_factor` / `close_adj` = **NULL** 的行 —— `ETF日更.py` 行组装
+  `if last_date and d <= last_date: k = None`（以为"已有行"，实为"该 (code,d) 有行"）⇒ 新行 `k_new` 为 NULL，
+  `COALESCE(o.adj_factor, k_new)` 也 NULL。12-16/17 现有 **203 只 × 2 天**空值（缺陷单 **DEF-20261227-02**）。
+  **在它修好之前，不要靠中段补数把 E6 弄绿**（E6 只数 ts_code，会把 NULL 复权价的行当成补回来了；
+  E7 也因 NULL 比较为 false 跳过）。
+- **顺带发现**：E6 详情里给的补数命令 `--since <塌方首日>` 其首日来自 `day_symbol_shortfall()` 的紧凑格式
+  （`20261216`）——`ETF日更.py::day_ledger()` 用 `DATE '{start}'`，**紧凑日期被 DuckDB 拒绝**
+  （`invalid date field format`）⇒ 手工补数要写 `--since 2026-12-16`（带连字符）。
+
+## 附：W47（2026-12-27）— DEF-20261227-02 已修 + 203 只×2 天 NULL 行已补齐
+
+- **修**（`ETF日更.py`）：行组装抽成 `build_pull_rows(pulled, head, events, start, end, exist_adj, prev_base)`：
+  「已有行」不再用 `d <= last_date` 判，改看 `exist_adj[(code,d)]`（窗口内库内已有行的 adj_factor）；
+  · 已有行且因子非空 ⇒ `k=None`（SQL 取库内 `o.adj_factor`，原行为不变）；
+  · **中段缺口新行 / 存量空因子行** ⇒ `k = 前一条非空 adj_factor × Π(事件 in (prev_date, d])`（无事件 = 前值顺延）；
+  · `d > last_date`（近端新行）与「从无历史的新标的」两分支**一字未改**。
+  写库前加 fail-closed：`ny` 里 `adj_factor IS NULL` > 0 行 ⇒ `SystemExit` 拒绝落盘；
+  `ny` 的 SQL 抽成 `ny_sql(year)` 供自检复用（与 main 同一段 SQL）。
+  自检 **+3**（㉒a 缺口 k=前值顺延 / 已有行 k=None / 近端新行=last_f×ratio；㉒b 走真 `ny_sql` → NULL 行=0；
+  ㉒c 变异：把 `k_new` 置 NULL ⇒ NULL 行 3 > 0，判据能变红）。`--self-test` **97 条全 PASS**。
+- **存量 203 只×2 天 NULL 已补**：用修复后的路径走 raw 重放（`--codes-file` = 414 只有 raw 的码，
+  `--since 2026-12-16 --end 2026-12-17 --no-factor --workers 1 --pause 1.0`，414 只全 replay、0 网络）
+  ⇒ 12-16 / 12-17 各 414 行、**adj_factor / close_adj NULL = 0**（抽样 159262.SZ、159611.SZ：12-16/17 的
+  adj=1.0 与 12-15/12-18 一致；全量 414 只 `f16 == f15` 0 例不一致）。
+- **补数仍被 WAF 挡住（两轮 + 重放）**：
+  ① `--since 2026-12-16 --end 2026-12-17 --workers 1 --pause 1.0`（全池 2695）：414 replay + 268 网络
+     （打的是 150xxx 老代码 ⇒ 落旧日期目录、对 12-16/17 无增益），三台主机各 1 次 501 → 熔断；
+  ② 11:28 主机冷却后定向 `--codes-file`（active-missing 1,537 只，`--no-factor`）：取到 326 只
+     → 再次三台挑战页 → 熔断（主机冷却 1h 起、指数退避）；`--day-source em` 小样本 10/10
+     RemoteDisconnected（不可用）；
+  ③ 每次熔断后对 raw 已覆盖的码做 replay-write（0 网络）⇒ 最终 **12-16 = 736 只 / 12-17 = 734 只**
+     （峰值 1,967 的 37.4%；E6 门槛 1,771，**仍 FAIL**，账本 2 条 open 保留）。
+  下一轮要等主机冷却（约 1h，之后按 `cool_next` 翻倍）→ 当前实测约 300 请求/轮就触 501 ⇒ 缺口 1,035 只
+  还需 ~3~4 轮。
+- **E8**：熔断轮会把当日 `cum_frac` 写低（WARN）；之后成功的 replay 轮（734/736 = 99.7%）已把当日
+  读数覆盖回 `OK`（`low_days` 为空）。
+

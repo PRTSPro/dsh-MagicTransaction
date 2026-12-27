@@ -2753,9 +2753,15 @@ DOMAIN_INPUTS: dict = {
                       "scripts/v2/落地/TradFi日更.py",
                       "scripts/v2/质检/TradFi质检.py",
                       "scripts/v2/原始层规则.py",
-                      ".agents/docs/TradFi域.md"],
+                      ".agents/docs/TradFi域.md",
+                      # 🔴 2026-12-27（W46）：T1 判「应有快照日」改读交易日历（expected_meta_day）⇒
+                      #    改日历/日历模块必须能触发本域（同 ETF 域质检 / 东财域质检 2026-11-17 那条）。
+                      "元数据/交易日历.csv", "scripts/v2/交易日历.py"],
     # 🔴 2026-11-17：`ETF质检.py:15` 读日历（ETF 年度事实层的期望日）⇒ 改日历必须能触发本域。
-    "ETF 域质检": ["scripts/v2/落地/ETF*.py", f"{_F}/etf", "元数据/交易日历.csv"],
+    # 2026-12-27（W46）：ETF 域口径正本（ETF域迁移与池子系统.md）此前无任何域登记输入面 ⇒
+    #   `--affect` 对它 fail-closed rc=4（同 2026-11-16 文本完整性域的先例）⇒ 登记到本域。
+    "ETF 域质检": ["scripts/v2/落地/ETF*.py", f"{_F}/etf", "元数据/交易日历.csv",
+                   ".agents/docs/ETF域迁移与池子系统.md"],
     # 🔴 2026-11-17：`东财质检.py:173` 读日历（东财域期望日）⇒ 改日历必须能触发本域。
     "东财域质检": ["scripts/v2/落地/东财落地.py", f"{_E}/ducklake_fin", "元数据/交易日历.csv"],
     "池库体检": ["scripts/v2/落地/中证*.py", f"{_E}/ducklake_pools"],

@@ -953,6 +953,103 @@ def event_multiplier(events, after=None, upto=None):
     return m
 
 
+_MISSING = object()
+
+
+def build_pull_rows(pulled, head, events, start, end, exist_adj=None, prev_base=None):
+    """本轮 `pulled` 的 bars → 待写行 `(ts_code, date, o, h, l, c, k_new, vol, amount)`。
+
+    🔴 2026-12-27（DEF-20261227-02）**中段缺口新行的因子**：
+    旧判据 `if last_date and d <= last_date: k = None` 把「d ≤ 库内 max(trade_date)」当成
+    「该 (code,d) 已有行」—— 但停摆/漏跑后补**中间缺日**时，d ≤ last_date 且**该日没有行**
+    ⇒ k_new = NULL，写库 `COALESCE(o.adj_factor, p.k_new)` 两边都 NULL ⇒ adj_factor/close_adj
+    全空（实测 2026-12-16/17 有 203 只 × 2 天，`ETF质检` 的 E6 只数 ts_code 还看不见）。
+    现在按 **`exist_adj[(code,d)]` 是否已有非空因子** 判：
+      · 已有行且因子非空 ⇒ `k=None`（SQL 取库内 `o.adj_factor`，原行为不变）；
+      · 缺口新行（或已有行但因子为 NULL 的存量）⇒
+        `k = 前一条非空 adj_factor × Π(事件比例 in (prev_date, d])`
+        （前值优先取窗口内 < d 的最近已有行，其次 `prev_base` = 窗口前最后一条非空；
+          无事件即前值顺延）；
+      · `d > last_date`（正常近端新行）⇒ 原公式 `last_f × Π(事件 in (last_date, d])` 一字未改；
+      · 从无历史的新标的 ⇒ 原公式 `Π(事件 up to d)` 一字未改。
+    负例化身：把缺口分支改回 `k = None` ⇒ `--self-test` ㉒b/㉒c FAIL（ny 里 NULL 行 > 0）。
+
+    参数：
+      exist_adj: {(ts_code, 'YYYY-MM-DD'): adj_factor | None} —— 窗口 [start,end] 的库内已有行；
+      prev_base: {ts_code: (日期, adj_factor)} —— 窗口之前最后一条**非空**因子。
+    """
+    rows = []
+    _seen: dict = {}          # (code, date) → rows 下标：**重复日期只留最后一份**（见上方 older 注释）
+    exist_adj = exist_adj or {}
+    prev_base = prev_base or {}
+    _by_code: dict = {}
+    for (_c, _dd), _f in exist_adj.items():
+        if _f is not None:
+            _by_code.setdefault(_c, []).append((_dd, _f))
+    for _c in _by_code:
+        _by_code[_c].sort()
+    for code, bars in pulled.items():
+        last_date, last_f = head.get(code, (None, 1.0))
+        evs = [(d, r) for d, r in events.get(code, []) if last_date and d > last_date]
+        for b in bars:
+            d, o, c_, h, l, v = b[0], float(b[1]), float(b[2]), float(b[3]), float(b[4]), float(b[5])
+            if d < start or d > end:          # 近端窗口比回看起点更早 ⇒ 只取窗口内
+                continue
+            if not (o > 0 and c_ > 0 and h > 0 and l > 0) or h < l:
+                continue
+            if last_date and d <= last_date:
+                _ex = exist_adj.get((code, d), _MISSING)
+                if _ex is not _MISSING and _ex is not None:
+                    k = None                               # 已有行（因子非空）：只覆盖价量
+                else:
+                    # 中段缺口新行 / 存量空因子行 ⇒ 前值顺延 × 缺口内事件比例
+                    _p = None
+                    for _dd, _ff in _by_code.get(code, ()):
+                        if _dd < d:
+                            _p = (_dd, _ff)
+                        else:
+                            break
+                    if _p is None:
+                        _p = prev_base.get(code)
+                    if _p is not None:
+                        k = float(_p[1]) * event_multiplier(events.get(code, []),
+                                                            after=_p[0], upto=d)
+                    else:
+                        k = event_multiplier(events.get(code, []), upto=d)
+            elif last_date:
+                k = last_f * event_multiplier(evs, after=last_date, upto=d)
+            else:
+                k = event_multiplier(events.get(code, []), upto=d)      # 无历史的新标的
+            vol = int(round(v * 100))
+            _row = (code, d, o, h, l, c_, k, vol, round(c_ * vol, 2))
+            _k2 = (code, d)
+            if _k2 in _seen:                      # 同一天重复 ⇒ 覆盖（后到者 = 更新的那份）
+                rows[_seen[_k2]] = _row
+            else:
+                _seen[_k2] = len(rows)
+                rows.append(_row)
+    return rows
+
+
+def ny_sql(y: int) -> str:
+    """把 `pull` → `ny`（写库形态）的 SQL：已有行沿用库内因子，新行用 `k_new`；`mult` 照乘。
+
+    抽成函数只为**可测**（`--self-test` ㉒ 用它复现「中段缺口 → NULL 行」），SQL 与旧版逐字一致。
+    """
+    return f"""
+        CREATE OR REPLACE TEMP TABLE ny AS
+        SELECT p.ts_code, p.trade_date, p.open_raw, p.high_raw, p.low_raw, p.close_raw,
+               COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS adj_factor,
+               p.open_raw  * COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS open_adj,
+               p.high_raw  * COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS high_adj,
+               p.low_raw   * COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS low_adj,
+               p.close_raw * COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS close_adj,
+               p.vol, p.amount, NULL AS pct_chg, 1 AS trade_status, 'tx_bfq' AS amount_unit
+        FROM pull p LEFT JOIN old o ON o.ts_code = p.ts_code AND o.trade_date = p.trade_date
+        LEFT JOIN mult m ON m.ts_code = p.ts_code AND m.trade_date = p.trade_date
+        WHERE year(p.trade_date) = {y}"""
+
+
 def fact_day_symbols(con, glob, day) -> set:
     """事实层**某一天已有行的标的集合**（当日累计闸门的"历史"半边，老板 2026-11-11 批 A）。
 
@@ -1701,6 +1798,21 @@ def main() -> int:
     end = a.end or default_end()
     start = a.since or (datetime.date.fromisoformat(end)
                         - datetime.timedelta(days=a.days)).isoformat()
+    # ── 中段缺口新行的因子基线（🔴 DEF-20261227-02，2026-12-27）────────────────────────
+    #    「(code,d) 已有行」≠「d <= last_date」：补中间缺日时 d ≤ 库内 max 日但该日**没有行**
+    #    ⇒ 旧逻辑给 k=None ⇒ ny 的 COALESCE(o.adj_factor, p.k_new) 两边 NULL（203 只×2 天）。
+    #    ① 窗口内已有行的 adj_factor（判「已有行」+ 是否空值）；② 窗口前最后一条**非空**因子。
+    _exist_adj: dict = {}
+    for _c, _d, _f in con.execute(
+            f"SELECT ts_code, CAST(trade_date AS VARCHAR), adj_factor FROM read_parquet('{glob}') "
+            f"WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)", [start, end]).fetchall():
+        _exist_adj[(_c, str(_d))] = (None if _f is None else float(_f))
+    _prev_base: dict = {}
+    for _c, _d, _f in con.execute(
+            f"SELECT ts_code, max(trade_date), arg_max(adj_factor, trade_date) "
+            f"FROM read_parquet('{glob}') WHERE trade_date < CAST(? AS DATE) "
+            f"AND adj_factor IS NOT NULL GROUP BY 1", [start]).fetchall():
+        _prev_base[_c] = (str(_d), float(_f))
     # ── 请求根数自适应（2026-11-04）：近端窗口只需要覆盖 [start, end] ──────────────
     #    旧行为不管窗口多长都拉 260(bfq)/200(qfq) 根 ⇒ 每次响应 ~18.7KB；日更真正要的
     #    只有最近 ~20 个交易日。字节数也是 WAF 的观测量，能省就省（--count 可显式覆盖）。
@@ -2190,31 +2302,8 @@ def main() -> int:
         n_need = con.execute("SELECT count(*) FROM ev_need").fetchone()[0]
 
     # ── 组装拉取行（新行因子 = 末值顺延 × 事件比例；已有行因子留空待 SQL 取库内值） ──
-    rows = []
-    _seen: dict = {}          # (code, date) → rows 下标：**重复日期只留最后一份**（见上方 older 注释）
-    for code, bars in pulled.items():
-        last_date, last_f = head.get(code, (None, 1.0))
-        evs = [(d, r) for d, r in events.get(code, []) if last_date and d > last_date]
-        for b in bars:
-            d, o, c_, h, l, v = b[0], float(b[1]), float(b[2]), float(b[3]), float(b[4]), float(b[5])
-            if d < start or d > end:          # 近端窗口比回看起点更早 ⇒ 只取窗口内
-                continue
-            if not (o > 0 and c_ > 0 and h > 0 and l > 0) or h < l:
-                continue
-            if last_date and d <= last_date:
-                k = None                                   # 已有行：因子取库内值（只覆盖价量）
-            elif last_date:
-                k = last_f * event_multiplier(evs, after=last_date, upto=d)
-            else:
-                k = event_multiplier(events.get(code, []), upto=d)      # 无历史的新标的
-            vol = int(round(v * 100))
-            _row = (code, d, o, h, l, c_, k, vol, round(c_ * vol, 2))
-            _k2 = (code, d)
-            if _k2 in _seen:                      # 同一天重复 ⇒ 覆盖（后到者 = 更新的那份）
-                rows[_seen[_k2]] = _row
-            else:
-                _seen[_k2] = len(rows)
-                rows.append(_row)
+    # 🔴 DEF-20261227-02：中段缺口新行按 exist_adj 判「有没有行」+ 前值顺延（见 build_pull_rows）。
+    rows = build_pull_rows(pulled, head, events, start, end, _exist_adj, _prev_base)
     print(f"拉取完成：{len(pulled)} 只 | 拉取行 {len(rows):,} | 事件 {n_events} 起"
           f"（窗口内 {n_events_win} 起 / 需修正 {n_need} 起）| 失败标的 {n_fail_codes}")
 
@@ -2273,18 +2362,7 @@ def main() -> int:
         #    修法：`ny` 也乘 `mult`（`COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0)`）。
         #    不会重复计：`mult` 只由 `old` 的行生成，新行（o 为空）不在 `mult` 里，其 `k_new`
         #    已经含过事件比例；`kept` 与 `ny` 的行集互斥且各自只乘一次。
-        con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE ny AS
-        SELECT p.ts_code, p.trade_date, p.open_raw, p.high_raw, p.low_raw, p.close_raw,
-               COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS adj_factor,
-               p.open_raw  * COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS open_adj,
-               p.high_raw  * COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS high_adj,
-               p.low_raw   * COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS low_adj,
-               p.close_raw * COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS close_adj,
-               p.vol, p.amount, NULL AS pct_chg, 1 AS trade_status, 'tx_bfq' AS amount_unit
-        FROM pull p LEFT JOIN old o ON o.ts_code = p.ts_code AND o.trade_date = p.trade_date
-        LEFT JOIN mult m ON m.ts_code = p.ts_code AND m.trade_date = p.trade_date
-        WHERE year(p.trade_date) = {y}""")
+        con.execute(ny_sql(y))
         rep = con.execute("SELECT count(*) FROM ny n JOIN old o USING (ts_code, trade_date)").fetchone()[0]
         con.execute(f"""COPY (
             WITH old_fix AS (
@@ -2304,6 +2382,15 @@ def main() -> int:
         n_ny = con.execute("SELECT count(*) FROM ny").fetchone()[0]
         if n_out != n_old - rep + n_ny:
             raise SystemExit(f"行数校验失败 {y}：旧 {n_old:,} - 覆盖 {rep:,} + 新 {n_ny:,} ≠ 出 {n_out:,}，拒绝落盘")
+        # 🔴 2026-12-27（DEF-20261227-02）：**写出的行因子不许为 NULL** —— fail-closed 拒绝落盘。
+        #    旧现场：中段缺口新行 k_new=NULL ⇒ `COALESCE(o.adj_factor, p.k_new)` 两边 NULL ⇒
+        #    adj_factor/close_adj 全空静默写进事实层（12-16/17 有 203 只×2 天，E6 只数 ts_code 看不见）。
+        #    负例化身：把 build_pull_rows 的缺口分支改回 k=None ⇒ 自检 ㉒c 变红（本条也会抛）。
+        n_null_ny = con.execute("SELECT count(*) FROM ny WHERE adj_factor IS NULL").fetchone()[0]
+        if n_null_ny:
+            raise SystemExit(
+                f"写出行因子为空 {n_null_ny:,} 行（{y}）：拒绝落盘（DEF-20261227-02；"
+                f"中段缺口新行必须有 k_new —— 看 build_pull_rows 的 exist_adj 分支）")
         # 🔴 **fail-closed：自愈修正必须真的落进文件**（DEF-20261108-02 的判据化）——
         #    "打印了因子修正 N 行"≠"改到了"。逐行核对 `mult` 声称要改的每一行：
         #    出文件的 adj_factor 必须等于 `old.adj_factor × m`，差 1 行就**拒绝落盘**。
@@ -3237,6 +3324,67 @@ def _self_test() -> int:
        and reconcile_fails([("X", "bfq"), ("X", "bfq")],
                            pulled_codes={"X"}, halted_codes=set())[1]
        == [{"code": "X", "reason": "fetched"}])
+
+    # ㉒a~㉒c 中段缺口补数因子（🔴 DEF-20261227-02，2026-12-27）：
+    #   旧逻辑 `if last_date and d <= last_date: k = None`（"已有行"）在**补中间缺日**时给
+    #   新行 k_new=NULL ⇒ ny 的 COALESCE(o.adj_factor, p.k_new) 两边 NULL ⇒ adj_factor 空。
+    #   现在 = 前一条非空因子顺延 × (prev_date, d] 事件比例；已有行（因子非空）仍 k=None。
+    #   负例化身（改一处即变红）：把 build_pull_rows 的缺口分支改回 `k = None` ⇒ ㉒a 的
+    #   缺口 k 变 None、㉒b 的 NULL 行 > 0；把已有行分支改成"也重算" ⇒ ㉒a 的 T900003 FAIL。
+    _g_events = {"T900004.SH": [("2026-12-16", 3.0)]}
+    _g_head = {"T900001.SH": ("2026-12-18", 1.0), "T900002.SH": ("2026-12-18", 1.0),
+               "T900003.SH": ("2026-12-18", 2.0), "T900004.SH": ("2026-12-15", 1.0)}
+    _g_exist = {("T900002.SH", "2026-12-16"): None, ("T900003.SH", "2026-12-16"): 2.0}
+    _g_prev = {"T900001.SH": ("2026-12-15", 1.0), "T900002.SH": ("2026-12-15", 1.0),
+               "T900003.SH": ("2026-12-15", 1.0)}
+    _g_pull = {c: [["2026-12-16", 1.0, 1.01, 1.01, 1.0, 10.0]]
+               for c in ("T900001.SH", "T900002.SH", "T900003.SH", "T900004.SH")}
+    _gr = build_pull_rows(_g_pull, _g_head, _g_events, "2026-12-16", "2026-12-16",
+                          _g_exist, _g_prev)
+    _gk = {r[0]: r[6] for r in _gr}
+    ck(f"㉒a 中段缺口/空因子新行 k_new = 前值顺延（{_gk}）；已有行仍 k=None；"
+       f"近端新行仍 last_f×事件比例",
+       _gk.get("T900001.SH") == 1.0 and _gk.get("T900002.SH") == 1.0
+       and _gk.get("T900003.SH") is None and _gk.get("T900004.SH") == 3.0)
+    # ㉒b/㉒c 写库路径（用与 main **同一个** ny_sql）：缺口行落库后 adj_factor 不许 NULL；
+    #   变异（k_new 置 NULL = 旧行为）必须变红。
+    import pandas as _pd
+    _gc = duckdb.connect()
+    _gc.execute("""CREATE TEMP TABLE old (
+        ts_code VARCHAR, trade_date DATE, open_raw DOUBLE, high_raw DOUBLE, low_raw DOUBLE,
+        close_raw DOUBLE, adj_factor DOUBLE, open_adj DOUBLE, high_adj DOUBLE,
+        low_adj DOUBLE, close_adj DOUBLE, vol BIGINT, amount DOUBLE, pct_chg DOUBLE,
+        trade_status INTEGER, amount_unit VARCHAR)""")
+    _gc.execute("""INSERT INTO old VALUES
+        ('T900001.SH', DATE '2026-12-15', 1,1,1,1, 1.0, 1,1,1,1, 10, 10, NULL, 1, 'tx_bfq'),
+        ('T900001.SH', DATE '2026-12-18', 1,1,1,1, 1.0, 1,1,1,1, 10, 10, NULL, 1, 'tx_bfq'),
+        ('T900002.SH', DATE '2026-12-15', 1,1,1,1, 1.0, 1,1,1,1, 10, 10, NULL, 1, 'tx_bfq'),
+        ('T900002.SH', DATE '2026-12-16', 1,1,1,1, NULL, NULL,NULL,NULL,NULL, 10, 10, NULL, 1, 'tx_bfq'),
+        ('T900002.SH', DATE '2026-12-18', 1,1,1,1, 1.0, 1,1,1,1, 10, 10, NULL, 1, 'tx_bfq'),
+        ('T900003.SH', DATE '2026-12-15', 1,1,1,1, 1.0, 1,1,1,1, 10, 10, NULL, 1, 'tx_bfq'),
+        ('T900003.SH', DATE '2026-12-16', 1,1,1,1, 2.0, 2,2,2,2, 10, 10, NULL, 1, 'tx_bfq'),
+        ('T900003.SH', DATE '2026-12-18', 1,1,1,1, 2.0, 2,2,2,2, 10, 10, NULL, 1, 'tx_bfq'),
+        ('T900004.SH', DATE '2026-12-15', 1,1,1,1, 1.0, 1,1,1,1, 10, 10, NULL, 1, 'tx_bfq')""")
+    _gdf = _pd.DataFrame([list(r) for r in _gr],
+                         columns=["ts_code", "trade_date", "open_raw", "high_raw", "low_raw",
+                                  "close_raw", "k_new", "vol", "amount"])
+    _gdf["trade_date"] = _pd.to_datetime(_gdf["trade_date"]).dt.date
+    _gc.register("_gdf", _gdf)
+    _gc.execute("CREATE OR REPLACE TEMP TABLE pull AS SELECT * FROM _gdf")
+    _gc.execute("CREATE OR REPLACE TEMP TABLE mult (ts_code VARCHAR, trade_date DATE, m DOUBLE)")
+    _gc.execute(ny_sql(2026))
+    _gnull = _gc.execute("SELECT count(*) FROM ny WHERE adj_factor IS NULL").fetchone()[0]
+    _gv = dict(_gc.execute("SELECT ts_code, adj_factor FROM ny").fetchall())
+    ck(f"㉒b 中段缺口补数后 adj_factor NULL 行=0（实际 {_gnull}）；"
+       f"已有行仍库内 2.0 / 缺口行=前值 / 近端新行=3.0（{_gv}）",
+       _gnull == 0 and abs(_gv.get("T900003.SH", 0) - 2.0) < 1e-12
+       and abs(_gv.get("T900001.SH", 0) - 1.0) < 1e-12
+       and abs(_gv.get("T900004.SH", 0) - 3.0) < 1e-12)
+    _gc.execute("UPDATE pull SET k_new = NULL")          # ← 变异：旧行为（k_new=NULL）
+    _gc.execute(ny_sql(2026))
+    _gnull_mut = _gc.execute("SELECT count(*) FROM ny WHERE adj_factor IS NULL").fetchone()[0]
+    ck(f"㉒c 变异（k_new 置 NULL = 旧行为）⇒ NULL 行 {_gnull_mut} > 0（判据能变红）",
+       _gnull_mut == 3)
 
     print("自检：" + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

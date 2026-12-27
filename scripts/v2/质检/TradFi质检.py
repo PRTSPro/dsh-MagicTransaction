@@ -5,7 +5,9 @@ r"""TradFi 域质检（DEF-20261205-01 阶段 A 的判据执行体）
 判据（全部**硬失败**，不是 WARN；门禁接入后任一红即 rc=1）：
   T1 元数据双向差集 = 0：库内 `tradfi_symbol_meta` vs **当日**原始层快照
      （`contractType='TRADIFI_PERPETUAL'`；全量 252 / TRADING 251 两个集合都比，
-     不写死数字；快照日期不是今天 ⇒ 直接判红，不许拿昨天的快照冒充当日）。
+     不写死数字；**应有快照日按交易日历对齐**：交易日必须 == today（旧快照冒充当日照样红）；
+     非交易日（周末/节假日）按 `交易日历` 回退到最近一个交易日 —— 见 `expected_meta_day()`
+     与下方 2026-12-27 注）。
   T2 首根日线：每个 symbol 的 `min(date)` = 原始层字节里该 symbol 的首根日线
      （抽样 14 只逐只打印；其余也逐只对，不抽样）。
   T3 周末行：源侧 24/7 连续报价 ⇒ TRADING 标的的每个周六/周日都必须有行且成交额 > 0。
@@ -13,12 +15,12 @@ r"""TradFi 域质检（DEF-20261205-01 阶段 A 的判据执行体）
      `no_trade_flat` / `no_trade_moved`，**不许写 normal**；整行缺失 = `no_data`（缺口报出）。
   T5 不污染 crypto：`crypto.symbol_meta` 的 `contract_type` 取值集合仍只有 `PERPETUAL`，
      且与 TradFi 标的名集合交集 = 0；`ducklake_crypto_v2` 一个字节不写（只读核对）。
-  T6 表结构/非空：三张表存在；`session_marker`/`src` 无 NULL；元数据快照日 = 当日。
+  T6 表结构/非空：三张表存在；`session_marker`/`src` 无 NULL。（快照日不在这里判 —— 由 T1 按交易日历对齐。）
 
 用法：
     python 质检\TradFi质检.py            # 人读报告（rc=0/1）
     python 质检\TradFi质检.py --json     # envelope schema=1
-    python 质检\TradFi质检.py --self-test # 纯函数自证（12 例，含"改坏必红"）
+    python 质检\TradFi质检.py --self-test # 纯函数自证（21 例，含"改坏必红"）
 """
 from __future__ import annotations
 
@@ -68,14 +70,50 @@ def utc_today() -> date:
     return datetime.now(_UTC).date()
 
 
+def expected_meta_day(today: date, open_days) -> date | None:
+    """**应有快照日基线** = 不晚于 `today` 的最后一个**交易日**（`today` 是交易日 ⇒ `today`）。
+
+    🔴 2026-12-27（W46 · T1 误红修，**不是放宽**）：旧判据写死「快照日 == 今天」，
+    而 TradFi 日更挂 ashare 族（`日更机械.py` 步骤 6e，`daily-ingest` 的 cron 是
+    **周一至周五** 17:00）⇒ 非交易日不会有"当日快照"。实测 2026-12-27 02:41 全量门禁：
+    快照 `2026-12-25`（周五）vs `utc_today()` = `2026-12-26`（周六 UTC）⇒ T1 误红。
+    现在按 `交易日历` 对齐：today 是交易日 ⇒ 仍要求快照 == today（差一天照样红）；
+    today 非交易日 ⇒ 回退到最近交易日（见 `check_meta` 的区间口径）。
+
+    `open_days` = 交易日历的开市日（`YYYYMMDD` / `YYYY-MM-DD` 字符串或 `date`，顺序无关）。
+    找不到（日历覆盖不到 ≤ today 的开市日）⇒ `None`（调用方 fail-closed 判红）。
+    """
+    cut = today.strftime("%Y%m%d")
+    cand = sorted(str(d).replace("-", "") for d in (open_days or ())
+                  if str(d).replace("-", "") <= cut)
+    if not cand:
+        return None
+    s = cand[-1]
+    try:
+        return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+    except (ValueError, IndexError):
+        return None
+
+
 def diff_sets(src, lake) -> tuple[list[str], list[str]]:
     a, b = set(src), set(lake)
     return sorted(a - b), sorted(b - a)
 
 
 def check_meta(source_rows: list[dict], lake_rows: list[dict], snapshot_day: date,
-               today: date) -> dict:
-    """T1：全量集合 + TRADING 子集双向差集；快照必须是当日。"""
+               today: date, expected_day: date | None = None,
+               cal_error: str = "") -> dict:
+    """T1：全量集合 + TRADING 子集双向差集；快照日按交易日历对齐。
+
+    快照日口径（`expected_day` = `expected_meta_day(today, …)`）：
+      · **today 是交易日**（expected_day == today）⇒ 快照日必须 == today（严判，旧快照冒充当日照样红）；
+      · **today 非交易日**（expected_day < today）⇒ 快照日必须落在 `[expected_day, today]`
+        —— 最近交易日是"应有快照日"；`today`（周末/节假日）若有 6e 实际跑出的当日快照，
+        它比最近交易日更新（同是新鲜字节），拒它会在节假日之后连红（6e 的 cron 是周一至周五，
+        节假日也跑 17:00）⇒ 一并放行。快照更旧（< expected_day）或超前（> today）⇒ 红。
+      · `expected_day is None` 或 `cal_error` 非空（交易日历不可用）⇒ **fail-closed 判红**
+        （不许在无法判定"应有快照日"时静默放行）。
+    """
     errs: list[str] = []
     src_all = {r["symbol"] for r in source_rows}
     lake_all = {r["symbol"] for r in lake_rows}
@@ -92,8 +130,18 @@ def check_meta(source_rows: list[dict], lake_rows: list[dict], snapshot_day: dat
         errs.append(f"TRADING 子集差集非空：缺 {only_src_tr[:8]} / 多 {only_lake_tr[:8]}")
     if ct_set != [CT]:
         errs.append(f"库内 contract_type 取值集合 = {ct_set}（期望只有 {CT}）")
-    if snapshot_day != today:
-        errs.append(f"元数据快照日 {snapshot_day} != 今天 {today}（不能用旧快照冒充当日）")
+    exp = today if expected_day is None else expected_day
+    if cal_error:
+        errs.append(f"交易日历不可用，无法判定应有快照日（fail-closed）：{cal_error}")
+    elif exp == today:
+        if snapshot_day != today:
+            errs.append(f"元数据快照日 {snapshot_day} != 今天 {today}（不能用旧快照冒充当日）")
+    else:
+        if not (exp <= snapshot_day <= today):
+            errs.append(
+                f"元数据快照日 {snapshot_day} 不在 [{exp}, {today}]"
+                f"（今天 {today} 非交易日 ⇒ 按交易日历对齐最近交易日 {exp}；"
+                f"不得用更旧的快照冒充）")
     lake_snap = {str(r.get("snapshot_date")) for r in lake_rows if r.get("snapshot_date")}
     if lake_snap != {str(snapshot_day)}:
         errs.append(f"库内 snapshot_date 集合 = {sorted(lake_snap)}（期望 {snapshot_day}）")
@@ -103,6 +151,7 @@ def check_meta(source_rows: list[dict], lake_rows: list[dict], snapshot_day: dat
         "only_src": only_src[:20], "only_lake": only_lake[:20],
         "only_src_trading": only_src_tr[:20], "only_lake_trading": only_lake_tr[:20],
         "contract_types": ct_set, "snapshot_day": str(snapshot_day),
+        "expected_day": str(exp),
         "errors": errs,
     }
 
@@ -328,6 +377,42 @@ def self_test() -> int:
     stale = check_meta(src, lake, date(2026, 12, 4), date(2026, 12, 5))
     case("T1 用昨天快照冒充当日 ⇒ 必红", bool(stale["errors"]), stale["errors"][0] if stale["errors"] else "")
 
+    # 🔴 2026-12-27（W46）：T1 快照日按交易日历对齐 —— 非交易日回退最近交易日（修误红，不放宽）。
+    _opens = ["20261224", "20261225", "20261228"]      # 周四 / 周五 / 周一（26、27 是周末）
+
+    def _lake_on(snap: str):
+        return [{"symbol": "A", "status": "TRADING", "contract_type": CT, "snapshot_date": snap},
+                {"symbol": "B", "status": "TRADING", "contract_type": CT, "snapshot_date": snap}]
+
+    _sat, _sun, _mon = date(2026, 12, 26), date(2026, 12, 27), date(2026, 12, 28)
+    case("T1 应有快照日：周日 ⇒ 按交易日历回退到周五",
+         expected_meta_day(_sun, _opens) == date(2026, 12, 25),
+         str(expected_meta_day(_sun, _opens)))
+    _ok_sat = check_meta(src, _lake_on("2026-12-25"), date(2026, 12, 25), _sat,
+                         expected_meta_day(_sat, _opens))
+    case("T1 周六 + 快照=周五 ⇒ 应绿（修误红）", not _ok_sat["errors"],
+         json.dumps(_ok_sat, ensure_ascii=False))
+    _ok_sun = check_meta(src, _lake_on("2026-12-25"), date(2026, 12, 25), _sun,
+                         expected_meta_day(_sun, _opens))
+    case("T1 周日 + 快照=周五 ⇒ 应绿（修误红）", not _ok_sun["errors"],
+         json.dumps(_ok_sun, ensure_ascii=False))
+    _bad_td = check_meta(src, _lake_on("2026-12-25"), date(2026, 12, 25), _mon,
+                         expected_meta_day(_mon, _opens))
+    case("T1 交易日 + 快照=前一交易日 ⇒ 必红（交易日仍严判）", bool(_bad_td["errors"]),
+         _bad_td["errors"][0] if _bad_td["errors"] else "")
+    _bad_old = check_meta(src, _lake_on("2026-12-24"), date(2026, 12, 24), _sun,
+                          expected_meta_day(_sun, _opens))
+    case("T1 周日 + 快照比最近交易日更旧（周四）⇒ 必红", bool(_bad_old["errors"]),
+         _bad_old["errors"][0] if _bad_old["errors"] else "")
+    _ok_sun_today = check_meta(src, _lake_on("2026-12-27"), date(2026, 12, 27), _sun,
+                               expected_meta_day(_sun, _opens))
+    case("T1 周日 + 快照=当日（6e 节假日也跑）⇒ 应绿", not _ok_sun_today["errors"],
+         json.dumps(_ok_sun_today, ensure_ascii=False))
+    _bad_cal = check_meta(src, _lake_on("2026-12-25"), date(2026, 12, 25), _sun, None,
+                          "CalendarTooOld: 测试")
+    case("T1 交易日历不可用 ⇒ fail-closed 必红", bool(_bad_cal["errors"]),
+         _bad_cal["errors"][0] if _bad_cal["errors"] else "")
+
     k = [
         {"symbol": "A", "date": date(2026, 11, 28), "open": 1, "high": 2, "low": 1,
          "close": 2, "volume": 1, "quote_volume": 10, "session_marker": "normal"},
@@ -408,6 +493,15 @@ def main(argv: list[str]) -> int:
     con.execute("SET autoinstall_known_extensions=false")
     con.execute("SET autoload_known_extensions=false")
     today = utc_today()
+    # 🔴 2026-12-27（W46）：T1 的「应有快照日」按交易日历对齐 —— 交易日仍严判（== today），
+    #    非交易日回退到最近交易日（周六/周日不再误红）。日历不可用 ⇒ fail-closed（cal_error）。
+    try:
+        import 交易日历 as _CAL                      # noqa: PLC0415  (scripts\v2 已在 sys.path)
+        _cal = _CAL.load_calendar(today=today)
+        expected_day = expected_meta_day(today, _CAL.open_days(_cal))
+        cal_error = "" if expected_day is not None else f"交易日历里没有 ≤ {today} 的开市日"
+    except Exception as _e:                          # noqa: BLE001
+        expected_day, cal_error = None, f"{type(_e).__name__}: {str(_e)[:200]}"
     try:
         raw, snap_day = read_raw_exchange_info()
         src = source_rows(raw)
@@ -439,7 +533,7 @@ def main(argv: list[str]) -> int:
     src_by = {r["symbol"]: r for r in src}
     trading = {r["symbol"] for r in src if r["status"] == "TRADING"}
 
-    t1 = check_meta(src, meta_rows, snap_day, today)
+    t1 = check_meta(src, meta_rows, snap_day, today, expected_day, cal_error)
     t2 = check_first_dates(trading_first_map(src, src_first), lake_min)
     t3 = check_weekends(krows, trading,
                         max((r["date"] for r in krows), default=today),
@@ -454,6 +548,8 @@ def main(argv: list[str]) -> int:
     ok = not errs
     data = {
         "snapshot_day": str(snap_day), "today": str(today),
+        "expected_snapshot_day": (str(expected_day) if expected_day is not None else None),
+        "calendar_error": cal_error or None,
         "source": {"n_all": len(src), "n_trading": len(trading),
                    "underlying": {k: sum(1 for r in src if r["underlying_type"] == k)
                                   for k in sorted({r["underlying_type"] for r in src})}},
@@ -465,7 +561,8 @@ def main(argv: list[str]) -> int:
         emit_envelope(CMD, ok, data)
         return 0 if ok else 1
 
-    print(f"== TradFi 域质检 · 快照 {snap_day} / 今天 {today} ==")
+    print(f"== TradFi 域质检 · 快照 {snap_day} / 今天 {today} / "
+          f"应有快照日 {expected_day if expected_day is not None else '-'} ==")
     print(f"  源侧：TRADIFI={len(src)} TRADING={len(trading)}")
     print(f"  T1 元数据：源 {t1['n_src_all']} 库 {t1['n_lake_all']}；"
           f"TRADING 源 {t1['n_src_trading']} 库 {t1['n_lake_trading']}；"

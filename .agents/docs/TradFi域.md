@@ -64,12 +64,21 @@ session_marker / fetched_at`
 
 | 项 | 判据 | 2026-12-06 实测 |
 |:--|:--|:--|
-| T1 | 库内 `tradfi_symbol_meta` vs **当日**原始层 exchangeInfo：全量 252 双向差集 0；TRADING 251 双向差集 0；快照日 ≠ 今天直接红 | 252/252、251/251，差集 0 |
+| T1 | 库内 `tradfi_symbol_meta` vs **当日**原始层 exchangeInfo：全量 252 双向差集 0；TRADING 251 双向差集 0；**快照日按交易日历对齐**（交易日 ⇒ 必须 == today；非交易日 ⇒ 落 [最近交易日, today]；更旧/超前都红） | 252/252、251/251，差集 0 |
 | T2 | 每 symbol `min(date)` = 原始层字节里的首根日线（**逐只对，不抽样**；14 只单列） | 252/252 一致 |
 | T3 | TRADING 标的自源侧首根到**全局末日**的每个周六/日都有行且 `quote_volume>0`；内部缺口 = `no_data` 报出 | 10,506 个周末行 0 坏、0 缺口 |
 | T4 | 逐行重算 `session_marker`，必须与 OHLCV 一致；零成交行写 `normal` 即红 | 19 条零成交全部 `no_trade_flat` |
 | T5 | `crypto.symbol_meta.contract_type` 集合仍只有 `{PERPETUAL}`；**在役加密行**与 TradFi 标的名交集 = 0 | 689 行 / 交集 0 |
-| T6 | 三表存在；`session_marker`/`src` 无 NULL；meta 快照日 = 当日 | 全部通过 |
+| T6 | 三表存在；`session_marker`/`src` 无 NULL（快照日口径见 T1） | 全部通过 |
+
+**T1 快照日口径（2026-12-27 修，**误红修、不是放宽**）**：旧判据写死「快照日 == 今天」⇒ 非交易日必误红
+（实测 2026-12-27 02:41 全量门禁：快照 `2026-12-25`（周五）vs `utc_today()` `2026-12-26`（周六）⇒ 红）。
+现在 `expected_meta_day(today, 交易日历开市日)` 取 **≤ today 的最后一个交易日**：
+· today 是交易日 ⇒ 快照必须 == today（**交易日仍严判**，旧快照冒充当日照样红）；
+· today 非交易日 ⇒ 快照须落在 `[最近交易日, today]`（6e 的 cron 周一至周五、节假日也跑 ⇒
+  当日快照同样新鲜）；更旧/超前 ⇒ 红；
+· 交易日历不可用 ⇒ **fail-closed 判红**（不许静默放行）。
+自检 21 例含 7 条 T1 新用例（周六/周日+周五快照 ⇒ 绿；交易日+前一日 ⇒ 红；更旧 ⇒ 红；日历不可用 ⇒ 红）。
 
 **T5 的口径细节（2026-12-06 实测）**：crypto 的 `symbol_meta` 是**全历史**表，保留
 `DELISTED_ARCHIVED` 行；币安会把退市加密币 ticker 复用给 TradFi（实测 `ANTUSDT` / `NUUSDT`：
@@ -82,7 +91,7 @@ crypto 侧 `DELISTED_ARCHIVED`，源侧 `TRADIFI_PERPETUAL/EQUITY/TRADING`）。
 - **ⓐ 抽掉当日 `tradfi_symbol_meta` 一只（模拟新增标的没进库）**：删 `XAUUSDT` ⇒
   T1 报 `库内缺 1 只：['XAUUSDT']` + `TRADING 子集差集非空`，rc=1。
 
-`--self-test` 12 例（纯函数，不联网/不写盘），含上两条的同口径负例。
+`--self-test` 21 例（纯函数，不联网/不写盘），含上两条的同口径负例 + 7 条 T1 快照日日历对齐用例。
 
 ## 5. 落地 `落地\TradFi日更.py`
 
