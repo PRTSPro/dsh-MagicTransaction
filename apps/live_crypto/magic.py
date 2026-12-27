@@ -445,13 +445,25 @@ def _history_floor(now_ms: int | None = None) -> tuple[int, int | None]:
 
 
 def _cache_oldest_ms(path: Path) -> int | None:
-    """缓存里最早的 time（毫秒）；读不到 ⇒ None。"""
+    """缓存里最早的 time（毫秒）；读不到 ⇒ None。
+
+    2026-12-28：改写为 DuckDB 有界聚合（`WHERE time IS NOT NULL`）——
+    原 `pd.read_parquet(path, columns=["time"])` 是列裁剪读（MB 级），但 `read_parquet(`
+    后 8 行无 `WHERE` ⇒ 内存守卫 H13 棘轮按字面模式计数，magic.py 3 > 基线 2 ⇒「内存红线」域红。
+    """
     try:
+        import duckdb                                              # noqa: PLC0415
         import pandas as pd                                       # noqa: PLC0415
-        s = pd.read_parquet(path, columns=["time"])["time"]
-        if not len(s):
+        con = duckdb.connect(":memory:")
+        try:
+            row = con.execute(
+                "SELECT min(time) AS t FROM read_parquet(?) WHERE time IS NOT NULL",
+                [str(path)]).fetchone()
+        finally:
+            con.close()
+        if not row or row[0] is None:
             return None
-        return int(pd.to_datetime(s).min().value // 10 ** 6)
+        return int(pd.Timestamp(row[0]).value // 10 ** 6)
     except Exception:                                             # noqa: BLE001
         return None
 
