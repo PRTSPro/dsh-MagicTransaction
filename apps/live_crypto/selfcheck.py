@@ -1381,21 +1381,56 @@ def _funding_max_age_s(state_dir: Path, *, floor_s: float = 2 * 3600) -> tuple[f
        **慢路径**（新 bar 才跑），而慢路径的节奏 = **策略周期**（`magic_last_bar` 按
        `spec["interval"]` 推进）。挂 4h / 1d 周期策略时，正常节奏本来就是 4h / 24h 一次
        —— 写死 2h 会把"正常"判成"停摆"，容器天天 `unhealthy`（比不判还糟）。
-    周期从 `<state>/active_strategy.json` 的 `interval` 读（与引擎同一个指针）；
-    读不到/读不懂 ⇒ 退回 2h 下限（fail-closed：宁可早红，不静默）。
+
+    ## 周期从哪读（W59，2026-12-28：修无指针时的假红）
+
+    1. **优先** `<state>/active_strategy.json` 的 `interval`（旧路径，部署时写指针才有）；
+    2. 指针**不存在** ⇒ 走**引擎同一份视图** `intraday.load_spec(None, state_dir=…)`：
+       `ADATA_CRYPTO_STRATEGY_FILE`（或内置缺省）解析出的策略文件 `CONFIG.live.interval` /
+       `CONFIG.bars`（`4h` / `240min`）—— 容器生产走 env 指定策略、**没有**指针，旧实现
+       因此退回 2h：4h 策略每轮之后满 2h 就转红、下一轮又转绿（C14 假红）。
+    3. 指针存在但读不懂 / `interval` 读不懂 ⇒ 退回 2h 下限（**不**回退策略文件：坏指针
+       是权威故障，照旧 fail-closed）；
+    4. 指针缺失且引擎视图也取不到 interval（load_spec 抛错等）⇒ 退回 2h 下限（fail-closed：
+       宁可早红，不静默放宽）。
     """
+    sd = Path(state_dir)
+    p = sd / "active_strategy.json"
     try:
-        doc = json.loads((Path(state_dir) / "active_strategy.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = p.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raw = None
+    except OSError:
         return floor_s, "2 小时（读不到活跃指针，用下限）"
-    iv = doc.get("interval") if isinstance(doc, dict) else None
-    sec = _interval_seconds(iv)
-    if sec is None:
-        return floor_s, f"2 小时（指针 interval={iv!r} 读不懂，用下限）"
-    need = 2 * sec + 900
-    if need <= floor_s:
-        return floor_s, f"2 小时（周期 {iv}）"
-    return float(need), f"{need / 3600:.2f} 小时（周期 {iv} × 2 + 15 分钟）"
+    if raw is not None:
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            doc = None
+        iv = doc.get("interval") if isinstance(doc, dict) else None
+        sec = _interval_seconds(iv)
+        if sec is None:
+            return floor_s, f"2 小时（指针 interval={iv!r} 读不懂，用下限）"
+        need = 2 * sec + 900
+        if need <= floor_s:
+            return floor_s, f"2 小时（周期 {iv}）"
+        return float(need), f"{need / 3600:.2f} 小时（周期 {iv} × 2 + 15 分钟）"
+    # 指针不存在 ⇒ 引擎视角（与 run_round 同一份 load_spec / 同一个解析顺序）
+    try:
+        from .intraday import load_spec                        # noqa: PLC0415
+        spec = load_spec(None, state_dir=sd)
+        iv = spec.get("interval")
+        sec = _interval_seconds(iv)
+        if sec is None:
+            return floor_s, f"2 小时（引擎视图 interval={iv!r} 读不懂，用下限）"
+        need = 2 * sec + 900
+        tag = f"引擎视图 {spec.get('name')}/{spec.get('source')}"
+        if need <= floor_s:
+            return floor_s, f"2 小时（{tag} 周期 {iv}）"
+        return float(need), f"{need / 3600:.2f} 小时（{tag} 周期 {iv} × 2 + 15 分钟）"
+    except Exception as e:                                     # noqa: BLE001
+        return floor_s, (f"2 小时（无活跃指针且引擎视图取不到 interval："
+                         f"{type(e).__name__}: {str(e)[:60]}）")
 
 
 def _check_funding_sync(state_dir: Path, *, now_ms: int | None = None,
