@@ -721,6 +721,10 @@ def do_markdown(con, days: list, scope: str, force: bool, limit: int, keep_pdf: 
                 stat["fail_ids"].append(rid)
         # 索引**必须按库里真实状态重建**（含本次未做的），否则 --no-md 会把链接刷空
         rebuild_index(con, day)
+        _dorph = prune_disk_orphan_md(con, day)
+        if _dorph:
+            print("[md] 磁盘孤儿 md %d 篇 → 移回收目录（不删）：%s"
+                  % (len(_dorph), ",".join(_dorph[:10])))
     return stat
 
 
@@ -745,6 +749,42 @@ def prune_orphan_md(con, day: str) -> list:
         con.execute("DELETE FROM rep_md_index WHERE rep_id IN (%s)"
                     % ",".join(["?"] * len(orphans)), orphans)      # 批量删；禁用 executemany（硬约束 5）
     return orphans
+
+
+def prune_disk_orphan_md(con, day: str) -> list:
+    """把当日 md 目录里**磁盘有、`rep_master` 没有**的孤儿 md 移到回收目录（只移不删）+ 落台账。
+
+    2026-12-28（WAIT-20261226-04）：12-15 / 12-22 各出现 1 篇孤儿 md（源侧撤稿/改写后，
+    当日 `rep_master` 整日重写把 rep_id 删掉，已写下的 md 留在盘上）。原来的
+    `prune_orphan_md` 只清 `rep_md_index` 的行，管不到磁盘文件。回收根 =
+    `rep_md\\_trash\\<日>\\`，台账 = `rep_md\\_trash\\ledger.jsonl`（每条 src/dst/bytes/sha256，可手工移回）。
+    """
+    iso = R.iso_day(day)
+    base = R.MD_ROOT / iso[:4] / iso
+    if not base.is_dir():
+        return []
+    alive = {r[0] for r in con.execute(
+        "SELECT rep_id FROM rep_master WHERE pub_date = ?", [iso]).fetchall()}
+    trash_dir = R.MD_ROOT / "_trash" / iso
+    ledger = R.MD_ROOT / "_trash" / "ledger.jsonl"
+    moved = []
+    for p in sorted(base.glob("*.md")):
+        if p.name == "_index.md" or p.stem in alive:
+            continue
+        trash_dir.mkdir(parents=True, exist_ok=True)
+        dst = trash_dir / p.name
+        if dst.exists():
+            dst = trash_dir / ("%s__%s.md" % (p.stem, datetime.now().strftime("%H%M%S")))
+        data = p.read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        os.replace(p, dst)
+        rec = {"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "day": iso,
+               "rep_id": p.stem, "src": str(p), "dst": str(dst),
+               "bytes": len(data), "sha256": sha}
+        with open(ledger, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        moved.append(p.stem)
+    return moved
 
 
 def _md_index(con, day, rid, path, nbytes, pages, engine, status, note="", sha="") -> None:
