@@ -63,12 +63,13 @@ DDL = (
         client_order_id VARCHAR, exch_order_id BIGINT, symbol VARCHAR, side VARCHAR,
         order_type VARCHAR, qty DOUBLE, price DOUBLE, reduce_only BOOLEAN,
         status VARCHAR, intent_ts VARCHAR, result_ts VARCHAR, raw VARCHAR,
-        px_source VARCHAR)""",
+        px_source VARCHAR, leg VARCHAR)""",
     #: 就地迁移（幂等；失败不阻断 —— 只为老库补列）
     """CREATE TABLE IF NOT EXISTS fills (
         trade_id BIGINT, exch_order_id BIGINT, client_order_id VARCHAR, symbol VARCHAR,
         side VARCHAR, price DOUBLE, qty DOUBLE, quote_qty DOUBLE, fee DOUBLE,
-        fee_asset VARCHAR, realized_pnl DOUBLE, is_maker BOOLEAN, ts VARCHAR)""",
+        fee_asset VARCHAR, realized_pnl DOUBLE, is_maker BOOLEAN, ts VARCHAR,
+        leg VARCHAR)""",
     #: 🔴 `margin` 的口径 **2026-11-05 改了**（DEF-20261103-23）：
     #: 从「开仓价锁定量 `|amt|×entry/lev`」改成「**与交易所账户级占用同一口径的占用量**」
     #: （`positionInitialMargin` → `|notional|/lev` → `|amt|×mark/lev` 逐级回退），
@@ -146,6 +147,10 @@ MIGRATIONS = (
     #                    丢掉：复盘/回测对照要的是这一档。
     "ALTER TABLE positions ADD COLUMN IF NOT EXISTS margin_basis VARCHAR",
     "ALTER TABLE positions ADD COLUMN IF NOT EXISTS margin_entry DOUBLE",
+    # W71 C2（2026-12-28）：**显式 leg 列**（`iso` / `r5`；旧策略/旧行 NULL）。
+    # orders 记下单时的腿（供 manage 认 ISOI 减档）；fills 由 cid→orders 回填（`record_fills`）。
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS leg VARCHAR",
+    "ALTER TABLE fills ADD COLUMN IF NOT EXISTS leg VARCHAR",
 )
 
 
@@ -245,7 +250,8 @@ class Ledger:
     def record_intent(self, client_order_id: str, symbol: str, side: str, qty: float,
                       *, price: float | None = None, order_type: str = "MARKET",
                       reduce_only: bool = False,
-                      signal_px: float | None = None) -> bool:
+                      signal_px: float | None = None,
+                      leg: str | None = None) -> bool:
         """记录**意向**（在下单前调用 —— 崩溃后要能回答"我发过没有"）。
 
         `signal_px` = **计划价**（DEF-20261031-15③ / -16③，2026-11-01）：下单那一刻算这张单
@@ -268,12 +274,13 @@ class Ledger:
         #    位置式那条立刻报 "table orders has 13 columns but 12 values were supplied"。
         #    加列是常态，位置式 INSERT 迟早再炸一次。
         "INSERT INTO orders (client_order_id, exch_order_id, symbol, side, order_type, "
-        "qty, price, reduce_only, status, intent_ts, result_ts, raw, signal_px) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "qty, price, reduce_only, status, intent_ts, result_ts, raw, signal_px, leg) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [client_order_id, None, symbol, side, order_type, float(qty),
                  None if price is None else float(price), bool(reduce_only),
                  "INTENT", _now(), None, None,
-                 None if signal_px is None else float(signal_px)])
+                 None if signal_px is None else float(signal_px),
+                 (str(leg) if leg not in (None, "") else None)])
             return True
         finally:
             con.close()
@@ -415,22 +422,56 @@ class Ledger:
             con.close()
 
     def record_fills(self, fills: list[dict]) -> int:
-        """成交写入（按 `trade_id` 去重）。返回**实际新增**行数（调用侧要读回核对）。"""
+        """成交写入（按 `trade_id` 去重）。返回**实际新增**行数（调用侧要读回核对）。
+
+        W71 C2（2026-12-28）：`fills.leg` = 显式腿（`iso`/`r5`）。row 自带 `leg` 优先；
+        否则按 `client_order_id`（其次 `exchange order_id`）从 `orders.leg` 回填；
+        都没有 ⇒ NULL（旧策略/条件单/承接单，读方容错）。**显式列名插入**（加法列不炸）。
+        """
         if not fills:
             return 0
         con = self._con()
         try:
+            # 预取 cid / exch_order_id → leg（只取有 leg 的行；旧库/旧单为空）
+            by_cid: dict[str, str] = {}
+            by_oid: dict[int, str] = {}
+            try:
+                for cid, oid, lg in con.execute(
+                        "SELECT client_order_id, exch_order_id, leg FROM orders "
+                        "WHERE leg IS NOT NULL").fetchall():
+                    if cid and str(cid).strip():
+                        by_cid[str(cid)] = str(lg)
+                    if oid is not None:
+                        try:
+                            by_oid[int(oid)] = str(lg)
+                        except (TypeError, ValueError):
+                            pass
+            except Exception:                                  # noqa: BLE001 —— leg 列缺失的老库容错
+                by_cid, by_oid = {}, {}
             before = con.execute("SELECT count(*) FROM fills").fetchone()[0]
             for f in fills:
+                leg = f.get("leg")
+                if leg in (None, ""):
+                    cid = f.get("client_order_id")
+                    if cid not in (None, ""):
+                        leg = by_cid.get(str(cid))
+                if leg in (None, "") and f.get("order_id") is not None:
+                    try:
+                        leg = by_oid.get(int(f.get("order_id")))
+                    except (TypeError, ValueError):
+                        leg = None
+                leg = str(leg) if leg not in (None, "") else None
                 con.execute(
-                    "INSERT INTO fills SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS "
+                    "INSERT INTO fills (trade_id, exch_order_id, client_order_id, symbol, "
+                    "side, price, qty, quote_qty, fee, fee_asset, realized_pnl, is_maker, "
+                    "ts, leg) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS "
                     "(SELECT 1 FROM fills WHERE trade_id = ?)",
                     [int(f["trade_id"]), int(f.get("order_id") or 0), f.get("client_order_id"),
                      f["symbol"], f.get("side"), float(f.get("price") or 0),
                      float(f.get("qty") or 0), float(f.get("quote_qty") or 0),
                      float(f.get("fee") or 0), f.get("fee_asset"),
                      float(f.get("realized_pnl") or 0), bool(f.get("is_maker")),
-                     str(f.get("ts") or _now()), int(f["trade_id"])])
+                     str(f.get("ts") or _now()), leg, int(f["trade_id"])])
             after = con.execute("SELECT count(*) FROM fills").fetchone()[0]
             return int(after - before)
         finally:
@@ -765,13 +806,13 @@ class Ledger:
         con = self._con()
         try:
             q = ("SELECT client_order_id, exch_order_id, symbol, side, status, qty, price, "
-                 "px_source, reduce_only, intent_ts, signal_px FROM orders")
+                 "px_source, reduce_only, intent_ts, signal_px, leg FROM orders")
             args: list = []
             if since_ts:
                 q += " WHERE intent_ts >= ?"
                 args.append(since_ts)
             cols = ["client_order_id", "exch_order_id", "symbol", "side", "status", "qty",
-                    "price", "px_source", "reduce_only", "intent_ts", "signal_px"]
+                    "price", "px_source", "reduce_only", "intent_ts", "signal_px", "leg"]
             return [dict(zip(cols, r)) for r in con.execute(q, args).fetchall()]
         finally:
             con.close()
@@ -780,13 +821,13 @@ class Ledger:
         con = self._con()
         try:
             q = ("SELECT trade_id, exch_order_id, client_order_id, symbol, side, price, qty, "
-                 "fee, ts FROM fills")
+                 "fee, ts, leg FROM fills")
             args: list = []
             if since_ts:
                 q += " WHERE ts >= ?"
                 args.append(since_ts)
             cols = ["trade_id", "exch_order_id", "client_order_id", "symbol", "side",
-                    "price", "qty", "fee", "ts"]
+                    "price", "qty", "fee", "ts", "leg"]
             return [dict(zip(cols, r)) for r in con.execute(q, args).fetchall()]
         finally:
             con.close()

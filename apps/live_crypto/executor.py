@@ -31,10 +31,11 @@ r"""executor.py —— 加密实盘的**执行层**：目标权重 → 风控 �
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -206,6 +207,39 @@ def min_notional(symbol_info: dict) -> Decimal:
     return Decimal("50")
 
 
+def min_open_qty(symbol_info: dict, px: float) -> Decimal | None:
+    """**最小开仓数量**（W71 Q5 / G1 `_feasible` 同式）：
+    `max(ceil(minQty/step)*step, ceil(MIN_NOTIONAL/px/step)*step)`。
+
+    G1 用它在**决策层**对固定阈值 N=45 做过滤；live 执行层（`ADATA_LIVE_SLOT_PRECHECK=1`）
+    再按**当前决策实际槽名义**重算 `3 × min_open_qty × px` 门槛（`execute` 里用）。
+    拿不到合法 step/px ⇒ None（调用方跳过该预检并留痕，不猜）。
+    """
+    try:
+        px_d = Decimal(str(px))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if px_d <= 0:
+        return None
+    filt = _filters(symbol_info)
+    lot = filt.get("LOT_SIZE") or filt.get("MARKET_LOT_SIZE") or {}
+    mlot = filt.get("MARKET_LOT_SIZE") or {}
+    step = _dec(lot.get("stepSize") or mlot.get("stepSize") or filt.get("stepSize") or "0.001")
+    if not step or step <= 0:
+        return None
+    mins = [v for v in (_dec(lot.get("minQty") or "0"),
+                        _dec(mlot.get("minQty") or "0")) if v is not None]
+    mn = max(mins) if mins else Decimal(0)
+    mn_not = min_notional(symbol_info)
+    try:
+        q1 = (mn / step).to_integral_value(rounding="ROUND_CEILING") * step
+        q2 = (mn_not / px_d / step).to_integral_value(rounding="ROUND_CEILING") * step
+    except (InvalidOperation, TypeError):
+        return None
+    out = max(q1, q2)
+    return out if out > 0 else None
+
+
 def build_client_order_id(utc_date: str, symbol: str, seq: int,
                           tag: str | None = None) -> str:
     """`<YYYYMMDD>-<SYMBOL>[-<tag>]-<seq>`（≤36 字符、只含 `[A-Za-z0-9_-]`）。
@@ -258,15 +292,29 @@ def _exchange_code(e: BaseException) -> str:
 
 def plan_orders(targets: dict[str, float], *, equity: float,
                 positions: list[dict], price_of: dict[str, float],
-                limits: risk_mod.RiskLimits, absent: str = "skip") -> list[dict]:
+                limits: risk_mod.RiskLimits, absent: str = "skip",
+                legs: dict[str, str | None] | None = None,
+                leverage: dict[str, float | None] | None = None,
+                pos_legs: dict[str, str | None] | None = None) -> list[dict]:
     """目标权重 → 差额订单清单（**纯函数**，不发单、不读盘）。
 
     `equity` 会先经 `risk.sizing_equity()` 收口（= `min(真实权益, equity_cap)`），
-    所以"按哪个权益算仓位"全仓只有一处。
+    所以"按哪个权益算仓位"全仓只有一处。（虚拟子账户模式下调用方传 `equity=V`
+    且 `limits` 的 `equity_cap` 不截断 —— 见 `subaccount.py`。）
 
-    `targets`：{symbol: 目标权重}（正=多，**0.0 = 显式平掉**）。
-    `positions`：币安 `positionRisk` 的行（要 `symbol`/`positionAmt`/`markPrice`）。
-    差额口径：目标名义 = equity × weight；差额 = 目标名义 − 当前名义（`positionAmt × markPrice`）。
+    `targets`：{symbol: 目标权重}（正=多，负=空，**0.0 = 显式平掉**）。
+    `positions`：币安 `positionRisk` 的行（要 `symbol`/`positionAmt`/`markPrice`/`leverage`）。
+    **带符号**：`positionAmt < 0` 是空仓（`cur_notional = amt × px < 0`），
+    `w < 0` 是目标空仓；所有差额/敞口/方向都按**带符号**算（W71：G1 双向腿）。
+
+    ## W71（2026-12-28）新增
+
+    * **C5 同轮反手**：`cur_notional` 与 `tgt_notional` 异号（long↔short）⇒ 拆成
+      「先平旧（`reduce_only=True` 全量）+ 后开新（`reduce_only=False` 目标名义）」两张单
+      （`note=flip:close` / `flip:open`，后者带 `flip_open=True`）；不再只平不开等下一根 bar。
+    * **C3 leg/leverage 透传**：`legs`（symbol→目标腿）/`leverage`（symbol→决策杠杆）/
+      `pos_legs`（symbol→当前持仓腿）随订单下行；减仓单取**当前持仓**的 leg/杠杆。
+    * **C6 max_positions** 由 `execute` 守（本函数只看单）。
 
     ## 🔴 「缺席」与「显式 0」是两件事（DEF-20261027-22，2026-10-27 修）
 
@@ -274,22 +322,33 @@ def plan_orders(targets: dict[str, float], *, equity: float,
     **策略异常/某标的缺数据 = 市价全平**（且 `reduce_only=True` 绕过全部风控）。
     2026-10-27 实测：`plan_orders({}, 有 3 个持仓)` 产出 **3 张全平单**。
 
-    现在由 `absent` 决定（默认 `"skip"` = fail-closed）：
+    现在由 `absent` 决定（默认 `"skip"` = fail-closed）：`sym in targets`（含 0.0）
+    ⇒ 按差额下单；`sym not in targets` 但有持仓 ⇒ `skip(reason=no_target)` 不平仓。
 
-    | 情形 | 语义 | 动作 |
-    |:--|:--|:--|
-    | `sym in targets`（含 `0.0`） | 策略**显式**表态 | 按差额下单（0 ⇒ 平仓） |
-    | `sym not in targets` 但有持仓 | **数据缺失/策略没表态** | `skip(reason=no_target)`，**不平仓** |
+    ## 差额口径（逐位保留的旧规则）
 
-    ⚠️ 为什么不能简单地"缺席就不动"就完事：那样**真正掉出池的持仓会永远不平**。
-    正解是让**策略产物显式区分"零目标"与"无目标"**（`magic._targets_from_decisions` 已按此改）；
-    `absent="close"` 只留给"我确知目标集是全集"的调用方，**不要**在数据可能缺的路径上用。
+    🔴 差额为 0 ⇒ `skip(no_delta)`（DEF-20261101-06）；死区 = `equity×deadband_ratio`
+    （目标为 0 不吃死区，DEF-20261031-05）；任何减仓都带 `reduce_only=True`
+    （DEF-20261031-07）；敞口带符号（DEF-20261027-21）。
     """
     if absent not in ("skip", "close"):
         raise ValueError(f"absent 只能是 skip|close，收到 {absent!r}")
     equity = risk_mod.sizing_equity(equity, limits)      # 🔴 唯一收口（2026-10-28）
     cur = {p["symbol"]: p for p in positions or []}
+    legs = legs or {}
+    leverage = leverage or {}
+    pos_legs = pos_legs or {}
     out: list[dict] = []
+
+    def _opt_float(x) -> float | None:
+        try:
+            v = float(x)
+        except (TypeError, ValueError):
+            return None
+        if not (v == v) or v in (float("inf"), float("-inf")) or v <= 0:
+            return None
+        return v
+
     for sym in sorted(set(targets) | {s for s in cur if abs(float(cur[s].get("positionAmt") or 0)) > 0}):
         pos = cur.get(sym) or {}
         amt = float(pos.get("positionAmt") or 0.0)
@@ -310,58 +369,99 @@ def plan_orders(targets: dict[str, float], *, equity: float,
         cur_notional = amt * px
         tgt_notional = equity * w
         delta = tgt_notional - cur_notional
-        # 🔴 **差额为 0 就不是单**（DEF-20261101-06 附带发现，2026-11-01 部署后实测）：
-        #    旧实现只在"死区"里挡「非零目标的小额微调」，而 `abs(delta)≈0` 且 `tgt_notional==0`
-        #    （= 策略说清零、本来就没仓）会**照原样产出一张 `notional=0.0` 的 SELL 单** ⇒
-        #    被风控按 `INPUT_INVALID 名义额非法 0.0` 拒掉。生产实测（2026-11-01 05:52:39 轮）：
-        #    目标 40 只里 37 只是显式 0、无仓 ⇒ `planned=37 / rejected=36`，全是这种**幻影单**。
-        #    危害不止噪声：`planned` 是 C7/C11 判据的**输入**（"本轮想下几单"），
-        #    被幻影单顶成 37 之后，**真正无事可做的稳态轮**会被 C7 判成"有信号没落单"（假红），
-        #    同时 C11 的"24h 零业务动作"永远判不出来（假绿）。
-        #    ⇒ 差额为 0 走 `skip(no_delta)`，与"已经就在目标上"语义一致；**不放松任何风控**
-        #    （这些单本来也只会被 `INPUT_INVALID` 拒掉，从来发不出去）。
-        #    判据：`tests/test_target_semantics.py` T-noDelta（`notional=0` 必须不产生 order）。
         if abs(delta) <= 1e-9:
             out.append({"symbol": sym, "action": "skip", "reason": "no_delta",
                         "cur_notional": round(cur_notional, 2)})
             continue
-        # 死区：差额小于「权益 × deadband_ratio」不动（避免频繁微调烧手续费）。
-        # 🔴 DEF-20261031-05（2026-11-01）：**目标为 0 的平仓/清零不吃死区**。
-        #    旧实现把 20U 残仓（差额 20 < 4444×0.5% = 22.2）判成 `within_deadband` ⇒
-        #    残仓永存、且 skipped 明细里永远有 `reason=within_deadband & tgt_notional=0` 的行。
-        #    反向不放宽：目标非 0 的小额微调**仍然**跳过（省手续费），别让死区形同虚设。
         deadband = equity * float(getattr(limits, "deadband_ratio", 0.005))
-        if abs(delta) < deadband and tgt_notional > 0:
+        if abs(delta) < deadband and abs(tgt_notional) > 0:
             out.append({"symbol": sym, "action": "skip", "reason": "within_deadband",
                         "delta": round(delta, 2)})
             continue
-        side = "BUY" if delta > 0 else "SELL"
-        # 🔴 DEF-20261031-07（2026-11-01）：**任何减仓都带 reduceOnly**，不只"目标清零"。
-        #    旧式 `and tgt_notional <= 0` 让部分减仓产出普通 SELL ⇒ 若仓位在"计划→下单"
-        #    之间被外部缩小（另一引擎/手动平仓/部分成交），这张 SELL 会**反手开空**
-        #    （纯多头系统里最坏形态：敞口符号错，风控与台账全按多头算）。
-        #    生产实证：`20261031-MASKUSDT-112500-1 SELL 75.0 reduce_only=False`。
-        #    超卖部分由交易所 `-2022 ReduceOnly rejected` 兜底 = 这正是要的 fail-closed。
-        reduce_only = (delta < 0 and cur_notional > 0)
-        # 🔴 敞口带符号（DEF-20261027-21）：已有仓位时 `delta` 的符号**就是**敞口变化；
-        #    无仓却要 SELL 是"开空"（本系统只做多，但别把它误当减仓）。
-        if cur_notional > 0:
-            exposure_delta = delta
-        elif delta > 0:
-            exposure_delta = delta
+
+        tgt_leg = legs.get(sym)
+        tgt_lev = _opt_float(leverage.get(sym))
+        cur_leg = pos_legs.get(sym)
+        cur_lev = _opt_float(pos.get("leverage"))
+        base = {"symbol": sym, "action": "order", "price": px}
+
+        if abs(cur_notional) <= 1e-12:
+            # 新开仓（无现有仓位）：方向随目标符号（正=多/负=空）
+            order = {**base, "side": ("BUY" if tgt_notional > 0 else "SELL"),
+                     "notional": abs(tgt_notional), "reduce_only": False,
+                     "exposure_delta": abs(tgt_notional),
+                     "cur_notional": round(cur_notional, 2),
+                     "tgt_notional": round(tgt_notional, 2),
+                     "leg": tgt_leg}
+            if tgt_lev is not None:
+                order["leverage"] = tgt_lev
+            out.append(order)
+            continue
+
+        if abs(tgt_notional) <= 1e-12:
+            # 显式平仓（多→SELL / 空→BUY），全量 reduce_only
+            n = abs(cur_notional)
+            order = {**base, "side": ("SELL" if cur_notional > 0 else "BUY"),
+                     "notional": n, "reduce_only": True, "exposure_delta": -n,
+                     "cur_notional": round(cur_notional, 2), "tgt_notional": 0.0,
+                     "leg": (cur_leg if cur_leg is not None else tgt_leg)}
+            if cur_lev is not None:
+                order["leverage"] = cur_lev
+            out.append(order)
+            continue
+
+        if (cur_notional > 0) != (tgt_notional > 0):
+            # 🔴 W71 C5：同轮反手 ⇒ 拆「先平旧（reduce_only 全量）+ 后开新（目标名义）」
+            n_close = abs(cur_notional)
+            close_o = {**base, "side": ("SELL" if cur_notional > 0 else "BUY"),
+                       "notional": n_close, "reduce_only": True,
+                       "exposure_delta": -n_close,
+                       "cur_notional": round(cur_notional, 2), "tgt_notional": 0.0,
+                       "leg": (cur_leg if cur_leg is not None else tgt_leg),
+                       "note": "flip:close"}
+            if cur_lev is not None:
+                close_o["leverage"] = cur_lev
+            n_open = abs(tgt_notional)
+            open_o = {**base, "side": ("BUY" if tgt_notional > 0 else "SELL"),
+                      "notional": n_open, "reduce_only": False,
+                      "exposure_delta": n_open,
+                      "cur_notional": 0.0, "tgt_notional": round(tgt_notional, 2),
+                      "leg": tgt_leg, "note": "flip:open", "flip_open": True}
+            if tgt_lev is not None:
+                open_o["leverage"] = tgt_lev
+            out.extend([close_o, open_o])
+            continue
+
+        # 同向：加仓（|目标| > |当前|）或减仓（|目标| < |当前|）
+        if abs(tgt_notional) > abs(cur_notional):
+            n = abs(tgt_notional) - abs(cur_notional)
+            order = {**base, "side": ("BUY" if tgt_notional > 0 else "SELL"),
+                     "notional": n, "reduce_only": False, "exposure_delta": n,
+                     "cur_notional": round(cur_notional, 2),
+                     "tgt_notional": round(tgt_notional, 2),
+                     "leg": (tgt_leg if tgt_leg is not None else cur_leg)}
+            if tgt_lev is not None:
+                order["leverage"] = tgt_lev
+            out.append(order)
         else:
-            exposure_delta = abs(delta)
-        out.append({"symbol": sym, "action": "order", "side": side,
-                    "notional": abs(delta), "reduce_only": reduce_only,
-                    "exposure_delta": exposure_delta,
-                    "cur_notional": round(cur_notional, 2),
-                    "tgt_notional": round(tgt_notional, 2), "price": px})
+            n = abs(cur_notional) - abs(tgt_notional)
+            order = {**base, "side": ("SELL" if cur_notional > 0 else "BUY"),
+                     "notional": n, "reduce_only": True, "exposure_delta": -n,
+                     "cur_notional": round(cur_notional, 2),
+                     "tgt_notional": round(tgt_notional, 2),
+                     "leg": (tgt_leg if tgt_leg is not None else cur_leg)}
+            if tgt_lev is not None:
+                order["leverage"] = tgt_lev
+            elif cur_lev is not None:
+                order["leverage"] = cur_lev
+            out.append(order)
     # 🔴 **先减后加**（2026-10-28 实测缺陷，换仓轮）：
     #    轮级闸是逐单推进的（DEF-20261027-17），而"减仓"只有先执行才能把敞口腾出来。
     #    按标的字母序排时，`BTC BUY` 会排在 `SOL SELL` 前面 ⇒ 满仓换仓时买单被判
     #    `GROSS_EXCEEDED`（实测：权益 5000 / 现敞口 4700，BTC 补 1050 被拒，而同一轮
     #    卖 SOL 1500 在后面）。这不是"风控太严"，是**执行顺序把合法的换仓变成越界**。
     #    ⚠️ 只调顺序、不改任何限额；减仓单本来就绕过开仓类限额，先跑不会放松任何东西。
+    #    W71 C5：同标的 flip 的 close（delta<0）天然排在 open（delta>0）之前。
     orders = [p for p in out if p.get("action") == "order"]
     rest = [p for p in out if p.get("action") != "order"]
     orders.sort(key=lambda p: (0 if (p.get("exposure_delta") or 0) < 0 else 1, p["symbol"]))
@@ -443,7 +543,11 @@ def watch_liq(positions, acct, ledger, *, dry: bool = False) -> tuple[list[dict]
 def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             utc_date: str, dry_run: bool = False,
             allowed_symbols: frozenset[str] | None = None,
-            round_tag: str | None = None) -> ExecResult:
+            round_tag: str | None = None,
+            pos_legs: dict[str, str | None] | None = None,
+            subaccount: dict | None = None,
+            max_positions: int | None = None,
+            slot_precheck: bool | None = None) -> ExecResult:
     """按计划下单。**逐笔隔离**：一笔失败不影响其它。
 
     🔴 `allowed_symbols` 必须由调用方按**流动性**算出来（`tick.top_liquid_symbols`）。
@@ -469,8 +573,31 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
     #    · `equity`      = `sizing_equity()` 收口后的**下单基数** ⇒ 只用于仓位规模。
     #    旧代码只把 sizing 口径给了风控、日初权益仍用原始值 ⇒ (5000-4444)/5000 = 假亏 11.12%，
     #    账户一分钱没亏却每轮 100% 停开仓（1438 条假风控事件、magic 引擎 3 天 0 成交）。
-    real_equity = float(acct["equity"])
-    equity = risk_mod.sizing_equity(real_equity, limits)   # 🔴 与 plan_orders 同一收口
+    real_equity_acct = float(acct["equity"])
+    lim_eff = limits
+    risk_equity = real_equity_acct
+    equity = risk_mod.sizing_equity(real_equity_acct, limits)   # 🔴 与 plan_orders 同一收口
+    day_start = float(ledger.day_start_equity(utc_date) or 0.0)
+    sub_info = None
+    if subaccount:
+        # 🔴 W71 C9 / Q1-B（老板 2026-12-28）：虚拟子账户
+        #    V = capital_cap_usdt + (real_equity − baseline_equity)
+        #    单槽 sizing / 日亏 5% / 保证金分母**全用 V**；equity_cap 不截断 V（支持等比复利）。
+        #    真实账户权益只留在 ledger/out["account"]，不混进风控分母。
+        _cap = float(subaccount["capital_cap_usdt"])
+        _base = float(subaccount["baseline_equity"])
+        v = _cap + (real_equity_acct - _base)
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError(
+                f"虚拟子账户权益 V={v:.4f} 非正（real={real_equity_acct:.4f}, "
+                f"cap={_cap:g}, baseline={_base:g}）⇒ 拒绝执行")
+        risk_equity = v
+        equity = v                                   # 不截断（不用 equity_cap）
+        lim_eff = replace(limits, equity_cap=0.0)
+        day_start = (_cap + (day_start - _base)) if day_start > 0 else 0.0
+        sub_info = {"capital_cap_usdt": _cap, "baseline_equity": _base,
+                    "virtual_equity": round(v, 8),
+                    "real_equity": round(real_equity_acct, 8)}
     positions_live = client.position_risk()
     gross = sum(abs(float(p.get("positionAmt") or 0) * float(p.get("markPrice") or 0))
                 for p in positions_live)
@@ -479,7 +606,23 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
     #    （另一引擎 / 手动平仓 / 部分成交）→ 照发原数量就会超卖。
     #    夹到实际持仓 + 带 reduceOnly ⇒ 交易所侧再兜一层 `-2022`，双保险 fail-closed。
     pos_amt_live = {p.get("symbol"): float(p.get("positionAmt") or 0) for p in positions_live}
-    day_start = ledger.day_start_equity(utc_date) or 0.0
+    # 当前持仓腿（来自台账 fills 的段起点 leg；None = 未知/旧策略，不做冲突判定）
+    leg_state: dict[str, str] = {}
+    for _s, _lg in (pos_legs or {}).items():
+        if _lg not in (None, ""):
+            leg_state[str(_s)] = str(_lg)
+    mp_limit = max_positions if max_positions is not None else getattr(limits, "max_positions", None)
+    if mp_limit is not None:
+        try:
+            mp_limit = int(mp_limit)
+        except (TypeError, ValueError):
+            mp_limit = None
+    if mp_limit is not None and mp_limit < 1:
+        mp_limit = None
+    open_syms = {str(s) for s, a in pos_amt_live.items() if abs(float(a or 0)) > 0}
+    _slot_pre = (slot_precheck if slot_precheck is not None else
+                 (os.environ.get("ADATA_LIVE_SLOT_PRECHECK") or "").strip().lower()
+                 in ("1", "true", "on", "yes"))
 
     # 🔴 D3 杠杆对齐（2026-10-23 失真勘察）：币安的杠杆是**符号级设置**（`POST /fapi/v1/leverage`
     #    一次性生效），**不是每单参数**；回测里 `--leverage` 却是每单可给。
@@ -487,12 +630,18 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
     #    ① 下单前把符号杠杆设成配置值（让实盘与策略假设 `lev=1` 一致）；
     #    ② 风控用**账户实际杠杆**（`positionRisk.leverage`）而不是配置值 ——
     #       外部若把杠杆改成 20x，敞口不变但保证金占用变 1/20 ⇒ 必须能看出来。
+    #    W71 C4（2026-12-28）：**每决策杠杆**——订单带 `leverage` 时按该订单逐笔设/核；
+    #    没带的（v1 等旧路径）仍按 `limits.max_leverage` 批量设 ⇒ v1 行为逐字不变（2x）。
     want_lev = int(limits.max_leverage)
     lev_by_sym = {p.get("symbol"): float(p.get("leverage") or 0) for p in positions_live
                   if p.get("symbol")}
     symbols_to_trade = sorted({p["symbol"] for p in plans if p["action"] == "order"})
+    explicit_lev_syms = {str(p.get("symbol")) for p in plans
+                         if p.get("action") == "order" and p.get("leverage") is not None}
     lev_errors: list[str] = []
     for sym in symbols_to_trade:
+        if sym in explicit_lev_syms:
+            continue                       # 逐单设/核（在下面循环里，按订单 leverage）
         try:
             client.set_leverage(sym, want_lev)
             lev_by_sym[sym] = float(want_lev)
@@ -550,9 +699,9 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
 
     # 🔴 轮级闸（DEF-20261027-17）：状态**随单推进**，不再轮初拍一次后用到底。
     gate = risk_mod.RoundGate(
-        limits=limits,
+        limits=lim_eff,
         state=risk_mod.AccountState(
-            equity=equity, real_equity=real_equity, gross_notional=gross,
+            equity=equity, real_equity=risk_equity, gross_notional=gross,
             # 🔴 账户级保证金占用闸的分子（老板 2026-11-03 令）：交易所真值
             # `totalPositionInitialMargin`（= Σ逐仓锁定保证金，开仓时锁定量，与回测
             # `p.margin` 同口径）。**必须传**：`AccountState.margin_used` 缺省是 `None`
@@ -567,7 +716,26 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             day_start_equity=day_start,
             orders_today=ledger.orders_today(utc_date),
             allowed_symbols=allowed,
+            subaccount=sub_info,
         ))
+
+    def _track_fill(sym_: str, side_: str, qty_f: float, order_leg_) -> None:
+        """同一轮内按已成交/演练单推进持仓与 leg（C5/leg 冲突/C6 计数用）。"""
+        cur = float(pos_amt_live.get(sym_, 0.0))
+        delta = qty_f if str(side_).upper() == "BUY" else -qty_f
+        new = cur + delta
+        if abs(new) <= 1e-12:
+            pos_amt_live[sym_] = 0.0
+            open_syms.discard(sym_)
+            leg_state.pop(sym_, None)
+            return
+        pos_amt_live[sym_] = new
+        if abs(cur) <= 1e-12 or (cur > 0) != (new > 0):
+            open_syms.add(sym_)
+            if order_leg_ not in (None, ""):
+                leg_state[sym_] = str(order_leg_)
+        elif order_leg_ not in (None, "") and sym_ not in leg_state:
+            leg_state[sym_] = str(order_leg_)
 
     for p in plans:
         if p["action"] != "order":
@@ -576,6 +744,9 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
         sym = p["symbol"]
         notional = float(p["notional"])
         side = p["side"]
+        reduce_only = bool(p.get("reduce_only"))
+        exp_delta = (None if p.get("exposure_delta") is None else float(p["exposure_delta"]))
+        open_like = (not reduce_only) and (exp_delta is None or exp_delta > 0)
         # 保证金模式不是逐仓 ⇒ 直接拒（P4：回测按逐仓建模，实盘必须同形状；
         # 放在风控之前 —— 这条不是"额度"问题，是"模型与实盘不是一个东西"）
         if sym in margin_bad:
@@ -588,13 +759,79 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
                 "reason": f"保证金模式不是逐仓（回读 marginType={_mt}，要求 isolated）"
                           f"⇒ 拒单；回测按逐仓建模，全仓下强平行为不同"})
             continue
-        # 实际杠杆（设过就是配置值；设失败就是账户原值 —— 超配会被 LEVERAGE_EXCEEDED 拦）
-        actual_lev = lev_by_sym.get(sym) or float(limits.max_leverage)
+        # 🔴 W71 C6（2026-12-28）：并发持仓标的数守门（开仓/加仓前计「当前持仓标数 + 本轮新开」）
+        if mp_limit is not None and open_like:
+            if sym not in open_syms and len(open_syms) >= mp_limit:
+                detail = {"max_positions": mp_limit, "held_syms": len(open_syms),
+                          "symbol": sym}
+                ledger.record_risk(risk_mod.R_MAX_POSITIONS, sym, side, notional,
+                                   detail, dry=bool(dry_run))
+                res.rejected.append({
+                    "symbol": sym, "code": risk_mod.R_MAX_POSITIONS,
+                    "reason": (f"并发持仓标的数 {len(open_syms)} ≥ 上限 {mp_limit}"
+                               f"（本轮新开={sorted(open_syms - {str(s) for s, a in pos_amt_live.items() if abs(a) > 0})[:6]}）"
+                               f"⇒ 拒开仓；减仓免检")})
+                continue
+        # 🔴 W71 C1/C8：同币多腿冲突 fail-closed（现有仓位 leg ≠ 订单 leg ⇒ 拒）
+        order_leg = p.get("leg")
+        cur_leg = leg_state.get(sym)
+        if (order_leg not in (None, "") and cur_leg not in (None, "")
+                and str(order_leg) != str(cur_leg)
+                and abs(float(pos_amt_live.get(sym, 0.0))) > 0):
+            detail = {"symbol": sym, "order_leg": str(order_leg),
+                      "position_leg": str(cur_leg), "side": side,
+                      "notional": notional, "reduce_only": reduce_only}
+            ledger.record_risk(risk_mod.R_LEG_CONFLICT, sym, side, notional,
+                               detail, dry=bool(dry_run))
+            res.rejected.append({
+                "symbol": sym, "code": risk_mod.R_LEG_CONFLICT,
+                "reason": (f"同币多腿冲突：现有仓位 leg={cur_leg}，本单 leg={order_leg} "
+                           f"⇒ 拒单（只允许先平旧腿；不允许把新腿叠到旧仓上）")})
+            continue
+        # 🔴 W71 C4：每决策杠杆（订单带 leverage ⇒ 逐单设/核；不带 ⇒ 沿用批量口径）
+        x_lev = p.get("leverage")
+        actual_lev = lev_by_sym.get(sym)
+        if x_lev is not None:
+            try:
+                desired_lev = float(x_lev)
+            except (TypeError, ValueError):
+                desired_lev = None
+            if desired_lev is None or not math.isfinite(desired_lev) or desired_lev <= 0:
+                ledger.record_risk(risk_mod.R_INPUT_INVALID, sym, side, notional,
+                                   {"reason": f"订单 leverage 非法：{x_lev!r}"},
+                                   dry=bool(dry_run))
+                res.rejected.append({"symbol": sym, "code": risk_mod.R_INPUT_INVALID,
+                                     "reason": f"订单 leverage 非法：{x_lev!r}"})
+                continue
+            if desired_lev <= float(limits.max_leverage) + 1e-12:
+                if actual_lev is None or abs(float(actual_lev) - desired_lev) > 1e-9:
+                    try:
+                        nlev = int(round(desired_lev))
+                        if abs(float(nlev) - desired_lev) > 1e-9:
+                            raise ValueError(f"杠杆必须是整数（收到 {desired_lev}）")
+                        client.set_leverage(sym, nlev)
+                        lev_by_sym[sym] = float(nlev)
+                        actual_lev = float(nlev)
+                    except Exception as e:                 # noqa: BLE001
+                        lev_errors.append(f"{sym}: {type(e).__name__}: {str(e)[:120]}")
+                        ledger.record_risk("LEVERAGE_SET_FAILED", sym, side, notional,
+                                           {"leverage": desired_lev,
+                                            "error": f"{type(e).__name__}: {str(e)[:160]}"},
+                                           dry=bool(dry_run))
+                        res.rejected.append({
+                            "symbol": sym, "code": "LEVERAGE_SET_FAILED",
+                            "reason": (f"按决策杠杆设 {desired_lev:g}x 失败 ⇒ 拒单"
+                                       f"（不静默降成账户原杠杆）")})
+                        continue
+            # desired > max_leverage ⇒ 不设交易所杠杆，交给风控按 R_LEVERAGE 拒
+            intent_lev = float(desired_lev)
+        else:
+            # 旧路径：设过就是配置值；设失败就是账户原值（超配会被 LEVERAGE_EXCEEDED 拦）
+            intent_lev = float(actual_lev) if (actual_lev or 0) > 0 else float(limits.max_leverage)
         intent = risk_mod.OrderIntent(
             symbol=sym, side=side, notional=notional,
-            reduce_only=bool(p.get("reduce_only")), leverage=actual_lev,
-            exposure_delta=(None if p.get("exposure_delta") is None
-                            else float(p["exposure_delta"])))
+            reduce_only=reduce_only, leverage=intent_lev,
+            exposure_delta=exp_delta)
         d = gate.consider(intent)
         if not d.ok:
             # DEF-20261031-10 ②：dry 轮的风控拒单**不写事实表**，只落 dry_events.jsonl
@@ -603,23 +840,58 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
                                dry=bool(dry_run))
             res.rejected.append({"symbol": sym, "code": d.code, "reason": d.reason})
             continue
+        if open_like:
+            open_syms.add(sym)
 
         # 数量：名义 / 价格 → 量化到 stepSize；名义不足 MIN_NOTIONAL ⇒ 不发
         info = client.symbol_info(sym)
         px = float(p["price"])
+        # 🔴 W71 Q5（2026-12-28 老板拍板）：执行层按**当前决策实际槽名义**重算
+        #    `3 × min_open_qty(px) × px` 门槛（G1 锁定件固定 N=45 保持不动）；
+        #    不满足 ⇒ 跳过开仓 + 结构化告警（进 rejected/risk_events，不静默）。
+        #    开关：`ADATA_LIVE_SLOT_PRECHECK=1`（G1 阴影/容器配）；缺省 off ⇒ 旧行为。
+        if _slot_pre and open_like:
+            mq = min_open_qty(info, px)
+            _tn = p.get("tgt_notional")
+            slot_n = abs(float(_tn)) if _tn is not None else abs(notional)
+            if mq is None:
+                detail = {"symbol": sym, "leg": p.get("leg"), "px": px,
+                          "slot_notional": round(slot_n, 8), "why": "无法从交易所过滤器算 min_open_qty"}
+                ledger.record_risk("SLOT_PRECISION_SKIP", sym, side, slot_n,
+                                   detail, dry=bool(dry_run))
+                res.rejected.append({
+                    "symbol": sym, "code": "SLOT_PRECISION_SKIP",
+                    "reason": "无法计算 min_open_qty（缺过滤器/价格）⇒ 跳过开仓（fail-closed）",
+                    "slot_notional": round(slot_n, 8), "leg": p.get("leg")})
+                continue
+            need = float(mq) * 3.0 * px
+            if need > slot_n + 1e-9:
+                detail = {"symbol": sym, "leg": p.get("leg"), "px": px,
+                          "min_open_qty": str(mq), "required_notional": round(need, 8),
+                          "slot_notional": round(slot_n, 8),
+                          "why": "3×min_open_qty(px)×px > 实际槽名义（Q5 预检）"}
+                ledger.record_risk("SLOT_PRECISION_SKIP", sym, side, slot_n,
+                                   detail, dry=bool(dry_run))
+                res.rejected.append({
+                    "symbol": sym, "code": "SLOT_PRECISION_SKIP",
+                    "reason": (f"3×min_open_qty×px={need:.4f} > 实际槽名义 {slot_n:.4f}"
+                               f"（min_open_qty={mq}, px={px}）⇒ 跳过开仓"),
+                    "required_notional": round(need, 8),
+                    "slot_notional": round(slot_n, 8), "leg": p.get("leg")})
+                continue
         qty = quantize_qty(Decimal(str(notional / px)), info)
         if qty is None:
             res.rejected.append({"symbol": sym, "code": "QTY_UNQUANTIZABLE",
                                  "reason": f"notional={notional:.2f} px={px} 量化后≤0"})
             continue
-        if not p.get("reduce_only") and qty * Decimal(str(px)) < min_notional(info):
+        if not reduce_only and qty * Decimal(str(px)) < min_notional(info):
             res.rejected.append({"symbol": sym, "code": "BELOW_MIN_NOTIONAL",
                                  "reason": f"{qty}x{px} < MIN_NOTIONAL"})
             continue
         # 🔴 DEF-20261031-07 ②（2026-11-01）：减仓单不得超过**实际持仓**（见上方 pos_amt_live）。
         #    夹紧而不是直接拒：超卖部分是"计划过期"，把能减的部分减掉才是对的；
         #    夹完 ≤0 ⇒ 说明外部已经平光 ⇒ 拒单（绝不把 SELL 变成开空）。
-        if p.get("reduce_only"):
+        if reduce_only:
             held = abs(pos_amt_live.get(sym, 0.0))
             if Decimal(str(qty)) > Decimal(str(held)):
                 qty = quantize_qty(Decimal(str(held)), info)
@@ -634,18 +906,19 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
         if dry_run:
             res.placed.append({"symbol": sym, "side": side, "qty": str(qty), "cid": cid,
                                "dry_run": True})
+            _track_fill(sym, side, float(qty), order_leg)
             continue
         # 🔴 cid 撞车 = 台账会静默吞掉这笔单（DEF-20261027-23）⇒ 当**失败**处理，不下单。
         #    fail-closed：宁可这单不发，也不发一笔台账记不下的单。
         if not ledger.record_intent(cid, sym, side, float(qty),
-                                    reduce_only=bool(p.get("reduce_only"))):
+                                    reduce_only=reduce_only, leg=order_leg):
             res.failed.append({"symbol": sym, "cid": cid, "code": "DUPLICATE_CID",
                                "error": f"cid {cid} 已存在 ⇒ 台账无法记录，本单不发"})
             continue
         try:
             r = client.place_order(symbol=sym, side=side, order_type="MARKET",
                                    new_client_order_id=cid, quantity=qty,
-                                   reduce_only=True if p.get("reduce_only") else None)
+                                   reduce_only=True if reduce_only else None)
             # 🔴 `PlaceResult` 的证据在 `.order`（dict）里，**不是** `.order_id`
             #    （2026-10-23 实测：写 `getattr(r,"order_id")` 拿到的永远是 None ⇒
             #     台账 exch_order_id 全空 ⇒ 对账只能按 (symbol,side,qty,price) 模糊配对）
@@ -661,6 +934,14 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             res.placed.append({"symbol": sym, "side": side, "qty": str(qty), "cid": cid,
                                "exch_order_id": exch_id, "status": str(status),
                                "price": px_fill or None, "price_source": px_src})
+            if str(status).strip().upper() == "FILLED":
+                try:
+                    fq = float(order.get("executedQty") or 0.0)
+                except (TypeError, ValueError):
+                    fq = 0.0
+                if fq <= 0:
+                    fq = float(qty)
+                _track_fill(sym, side, fq, order_leg)
         except Exception as e:                              # noqa: BLE001
             # 🔴 DEF-20261115-03（2026-12-01）：失败也必须带**原因码**，否则轮明细只有
             #    `failed: 2`（1000BONKUSDT 被 -4005 拒了两次都看不出来）。

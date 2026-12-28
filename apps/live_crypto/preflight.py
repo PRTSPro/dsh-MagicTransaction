@@ -156,14 +156,24 @@ def round_gap_limit_s() -> tuple[float, str]:
 
 
 # ─────────────────────────── 逐项检查 ───────────────────────────
+def _active_strategy_name() -> str | None:
+    """活跃策略名（给 `g1` 专属风控档的白名单守卫用）；读不到 ⇒ None（守卫 fail-closed）。"""
+    try:
+        from .intraday import load_spec                            # noqa: PLC0415
+
+        return str(load_spec(None).get("name") or "") or None
+    except Exception:                                              # noqa: BLE001
+        return None
+
+
 def check_risk_profile() -> dict:
-    """P1 风控档 × 环境：`intraday` 档只能 testnet（`guard_profile` 是唯一判据）。"""
+    """P1 风控档 × 环境：`intraday` 档只能 testnet；`g1` 档只对白名单策略。"""
     from . import risk as R
 
     prof = (os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip().lower()
     env = (os.environ.get("BINANCE_ENV") or "testnet").strip().lower()
     try:
-        lim = R.load_limits_for_trading(env, prof)
+        lim = R.load_limits_for_trading(env, prof, strategy_name=_active_strategy_name())
     except RuntimeError as e:
         return _bad("P1 风控档", f"{prof} + {env} ⇒ 拒绝：{e}", profile=prof, env=env)
     return _ok("P1 风控档",
@@ -414,7 +424,7 @@ def _limits_for_p9():
 
         env = (os.environ.get("BINANCE_ENV") or "testnet").strip().lower()
         prof = (os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip().lower()
-        return load_limits_for_trading(env, prof)
+        return load_limits_for_trading(env, prof, strategy_name=_active_strategy_name())
     except Exception:                                                              # noqa: BLE001
         return None
 
@@ -627,7 +637,7 @@ def check_strategy_vs_limits() -> dict:
 
         prof = (os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip().lower()
         env = (os.environ.get("BINANCE_ENV") or "testnet").strip().lower()
-        lim = load_limits_for_trading(env, prof)
+        lim = load_limits_for_trading(env, prof, strategy_name=spec.get("name"))
     except Exception as e:                                         # noqa: BLE001
         return _unknown("P7 权重自洽", f"判不了（{type(e).__name__}: {str(e)[:80]}）")
 
@@ -643,10 +653,25 @@ def check_strategy_vs_limits() -> dict:
         max_w, max_lev = float(tw["max_abs_w"]), float(lim.max_leverage)
         src = f"最近一轮实际目标 max|w|（{tw['ts'] or '?'}，{tw['n']} 个标的）"
     # 权益按**上限**算（这是最乐观的假设：真账户更小 ⇒ 可表达的权重更小）
-    expressible = (lim.max_notional / lim.equity_cap) if lim.equity_cap > 0 else 0.0
+    # W71 C9/P1-1：若启用虚拟子账户（`ADATA_CAPITAL_CAP_USDT` 或 spec.live.capital_cap_usdt），
+    # 可表达权重按**本金口径**（如 300）算，而不是旧 `equity_cap`（缺省 10000）。
+    try:
+        from . import subaccount as _sa                              # noqa: PLC0415
+        _vcap = _sa.parse_cap(os.environ, spec)
+    except Exception:                                                # noqa: BLE001
+        _vcap = None
+    if _vcap:
+        eq_basis = float(_vcap)
+        eq_txt = f"虚拟子账户本金 {eq_basis:g}"
+    else:
+        eq_basis = float(lim.equity_cap)
+        eq_txt = f"权益基数≤{lim.equity_cap:g}"
+    expressible = (lim.max_notional / eq_basis) if eq_basis > 0 else 0.0
     detail = (f"{spec.get('name')}｜最大腿权重 {max_w:g}（来源：{src}）｜层杠杆 {max_lev:g}｜"
-              f"限额 单笔≤{lim.max_notional:g} 权益基数≤{lim.equity_cap:g} "
-              f"杠杆≤{lim.max_leverage:g} ⇒ 单腿最多能表达 {expressible:.3f}")
+              f"限额 单笔≤{lim.max_notional:g} {eq_txt} "
+              f"杠杆≤{lim.max_leverage:g}"
+              + (f" 并发≤{lim.max_positions}" if lim.max_positions is not None else "")
+              + f" ⇒ 单腿最多能表达 {expressible:.3f}")
     # 🔴 并发总敞口（2026-10-28）：策略的 `{layer}_cap` 是**并发仓数上限**，
     #    `cap × weight` 才是它能同时压上的最大敞口。风控 `max_gross_ratio` 小于它就
     #    必然有腿被 `R_GROSS` 拒 —— 而**回测引擎没有总敞口闸**（全仓 grep 0 命中）

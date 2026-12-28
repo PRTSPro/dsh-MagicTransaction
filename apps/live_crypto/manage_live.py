@@ -67,17 +67,26 @@ class ManageStateError(RuntimeError):
     """manage_state.json 读不懂 / 写不进 —— fail-closed（不许静默当成空状态重减）。"""
 
 
+_TRADE_COLS = ["decision_time", "symbol", "time", "date", "action", "side", "size",
+               "price", "notional", "fee", "pnl", "note", "leg"]
+
+
 class _LiveStateStub:
     """`CryptoManageCtx` 的 `state` 参数占位（live 没有回测的三件套 parquet）。
 
-    v1 的 manage 只读 `ctx.held/ctx.pos/ctx.reduce/ctx.st`；若未来某策略在 manage 里读
-    `ctx.trades()/ctx.equity()`，这里给的是**空表**（不是假数据）。
+    W71 C1（2026-12-28）：`ctx.trades()` 不再恒空 —— 允许传入由台账 fills 构造的
+    带 `leg` 的 trades 表（`trades_from_fills`）。策略（G1）用 `ctx.trades()` 的
+    `action='open'` 行 + `leg` 判 ISOI 减档；没传时仍是空表（旧行为逐字不变）。
     """
 
-    def __init__(self) -> None:
-        self.trades = pd.DataFrame(columns=[
-            "decision_time", "symbol", "time", "date", "action", "side", "size",
-            "price", "notional", "fee", "pnl", "note"])
+    def __init__(self, trades: "pd.DataFrame | None" = None) -> None:
+        if trades is not None and isinstance(trades, pd.DataFrame):
+            tr = trades.copy()
+            if "leg" not in tr.columns:
+                tr["leg"] = None
+            self.trades = tr
+        else:
+            self.trades = pd.DataFrame(columns=_TRADE_COLS)
         self.positions = pd.DataFrame(columns=[
             "symbol", "time", "date", "size", "direction", "entry_price",
             "entry_time", "leverage", "margin", "mark_price", "unrealized"])
@@ -117,6 +126,141 @@ def entry_times_from_fills(fills: Iterable[dict]) -> dict[str, str]:
                 start[sym] = str(f.get("ts") or "")
             pos[sym] = new
     return {s: t for s, t in start.items() if t}
+
+
+def _scan_segments(fills: Iterable[dict]) -> tuple[dict[str, str], dict[str, str]]:
+    """按仓位段扫 fills → `(entry_times, entry_legs)`：段起点时刻与该笔的 `leg`。
+
+    段规则与 `entry_times_from_fills` **同一份**（0→非0 / 翻向 = 新段；归零清空）。
+    """
+    rows = [f for f in (fills or []) if str(f.get("symbol") or "").strip()]
+    rows.sort(key=lambda f: (str(f.get("ts") or ""), int(f.get("trade_id") or 0)))
+    pos: dict[str, float] = {}
+    start: dict[str, str] = {}
+    leg_at: dict[str, str | None] = {}
+    for f in rows:
+        sym = str(f["symbol"])
+        try:
+            qty = abs(float(f.get("qty") or 0.0))
+        except (TypeError, ValueError):
+            continue
+        if qty <= 0:
+            continue
+        side = str(f.get("side") or "").strip().upper()
+        if side not in ("BUY", "SELL"):
+            continue
+        delta = qty if side == "BUY" else -qty
+        old = float(pos.get(sym, 0.0))
+        new = old + delta
+        if abs(new) <= 1e-12:
+            pos[sym] = 0.0
+            start.pop(sym, None)
+            leg_at.pop(sym, None)
+        else:
+            if abs(old) <= 1e-12 or (old > 0) != (new > 0):
+                start[sym] = str(f.get("ts") or "")
+                lg = f.get("leg")
+                leg_at[sym] = (str(lg) if lg not in (None, "") else None)
+            pos[sym] = new
+    return ({s: t for s, t in start.items() if t},
+            {s: v for s, v in leg_at.items() if s in start})
+
+
+def entry_legs_from_fills(fills: Iterable[dict]) -> dict[str, str | None]:
+    """`{symbol: 当前仓位段的 leg}`（与 `entry_times_from_fills` 同段口径；缺 leg ⇒ None）。"""
+    return _scan_segments(fills)[1]
+
+
+def trades_from_fills(fills: Iterable[dict]) -> pd.DataFrame:
+    """台账 fills → 与回测 `state/trades.parquet` 同构的 trades 视图（W71 C1/C2）。
+
+    列与回测最小集一致：`symbol,time,date,action,side,size,price,notional,fee,note,leg`
+    （另带 `decision_time`）。`action` 按仓位段推导（与回测 `open/close/reduce/increase` 同义）：
+    `time` = 该笔 fill 的 `ts`（与 `entry_times_from_fills` 同一个字符串 ⇒ G1 的
+    `idx[(sym, entry_time)]` 精确命中）。翻向（一单翻仓）按「先 close 旧段、再 open 新段」
+    两条同刻行展开；正常由 C5 拆单时本来就是两笔 fills。
+    """
+    rows_in = [f for f in (fills or []) if str(f.get("symbol") or "").strip()]
+    rows_in.sort(key=lambda f: (str(f.get("ts") or ""), int(f.get("trade_id") or 0)))
+    pos: dict[str, float] = {}
+    out: list[dict] = []
+
+    def _row(f: dict, sym: str, ts: str, action: str, size: float,
+             leg: str | None) -> dict:
+        try:
+            px = float(f.get("price") or 0.0)
+        except (TypeError, ValueError):
+            px = 0.0
+        try:
+            fee = float(f.get("fee") or 0.0)
+        except (TypeError, ValueError):
+            fee = 0.0
+        return {
+            "decision_time": ts, "symbol": sym, "time": ts, "date": ts[:10],
+            "action": action, "side": str(f.get("side") or "").upper(),
+            "size": float(size), "price": px, "notional": float(size) * px,
+            "fee": fee, "pnl": None, "note": "", "leg": leg,
+        }
+
+    for f in rows_in:
+        sym = str(f["symbol"])
+        try:
+            qty = abs(float(f.get("qty") or 0.0))
+        except (TypeError, ValueError):
+            continue
+        if qty <= 0:
+            continue
+        side = str(f.get("side") or "").strip().upper()
+        if side not in ("BUY", "SELL"):
+            continue
+        ts = str(f.get("ts") or "")
+        lg = f.get("leg")
+        leg = str(lg) if lg not in (None, "") else None
+        delta = qty if side == "BUY" else -qty
+        old = float(pos.get(sym, 0.0))
+        new = old + delta
+        if abs(old) <= 1e-12:
+            out.append(_row(f, sym, ts, "open", qty, leg))
+        elif (old > 0) == (new > 0):
+            if abs(new) > abs(old) + 1e-12:
+                out.append(_row(f, sym, ts, "increase", qty, leg))
+            elif abs(new) <= 1e-12:
+                out.append(_row(f, sym, ts, "close", qty, leg))
+            else:
+                out.append(_row(f, sym, ts, "reduce", qty, leg))
+        else:
+            # 翻向：一单同时平旧 + 开新（正常应被 C5 拆成两笔；这里兜底展开两条）
+            out.append(_row(f, sym, ts, "close", abs(old), None))
+            out.append(_row(f, sym, ts, "open", abs(new), leg))
+        pos[sym] = new
+    if not out:
+        return pd.DataFrame(columns=_TRADE_COLS)
+    return pd.DataFrame(out, columns=_TRADE_COLS)
+
+
+def leg_for_entry(trades: "pd.DataFrame | None", symbol: str,
+                  entry_time: str) -> str | None:
+    """从 trades 视图查 `(symbol, entry_time)` 对应开仓行的 leg（取不到 ⇒ None）。"""
+    if trades is None or len(trades) == 0:
+        return None
+    try:
+        for _, r in trades.iterrows():
+            if (str(r.get("symbol")) == str(symbol)
+                    and str(r.get("time")) == str(entry_time)
+                    and str(r.get("action")) == "open"):
+                lg = r.get("leg")
+                if lg is None:
+                    return None
+                try:
+                    if lg != lg:                      # NaN
+                        return None
+                except Exception:                     # noqa: BLE001
+                    pass
+                s = str(lg)
+                return s if s and s.lower() != "nan" else None
+    except Exception:                                 # noqa: BLE001
+        return None
+    return None
 
 
 def build_held_frame(positions: Iterable[dict], marks: dict | None = None,
@@ -210,6 +354,8 @@ def load_state(path: str | os.PathLike, *, strategy: str | None = None) -> dict:
             "symbol": sym, "entry_time": et, "scale": scale,
             "close_frac": rec.get("close_frac"), "note": rec.get("note"),
             "at": rec.get("at"),
+            # W71 C8：可选 leg（旧文件无该键 ⇒ None 仍可读，语义不变）
+            "leg": (str(rec.get("leg")) if rec.get("leg") not in (None, "") else None),
         }
     return {"strategy": doc.get("strategy") or strategy, "trimmed": trimmed}
 
@@ -226,7 +372,8 @@ def save_state(path: str | os.PathLike, state: dict, *, strategy: str | None = N
         "trimmed": [
             {"symbol": str(k[0]), "entry_time": str(k[1]),
              "scale": float(v.get("scale", 1.0)), "close_frac": v.get("close_frac"),
-             "note": v.get("note"), "at": v.get("at")}
+             "note": v.get("note"), "at": v.get("at"),
+             **({"leg": str(v["leg"])} if v.get("leg") not in (None, "") else {})}
             for k, v in items
         ],
     }
@@ -240,9 +387,10 @@ def save_state(path: str | os.PathLike, state: dict, *, strategy: str | None = N
 
 
 def evaluate_manage(strategy, *, positions, marks, entry_times, today: str,
-                    state: dict) -> dict:
+                    state: dict, trades: "pd.DataFrame | None" = None) -> dict:
     """纯内存执行一次 `strategy.manage(ctx)`；`state["trimmed"]` 就地更新（新键）。
 
+    `trades`：带 `leg` 的 trades 视图（`trades_from_fills`）；`None` = 旧行为（空表）。
     返回 `{"decisions", "new_trims", "entry_time_unknown", "held_n"}`。
     不写盘；`run_live_manage` / 影子回放共用这一份实现。
     """
@@ -254,7 +402,7 @@ def evaluate_manage(strategy, *, positions, marks, entry_times, today: str,
     before = set(trimmed)
     st_ctx: dict[str, Any] = {"trimmed": set(before)}
     held, unknown = build_held_frame(positions, marks, entry_times)
-    ctx = CryptoManageCtx(_LiveStateStub(), str(today), held, st_ctx,
+    ctx = CryptoManageCtx(_LiveStateStub(trades), str(today), held, st_ctx,
                           bars_path=None, fields=[])
     strategy.manage(ctx)
     decisions = [dict(d) for d in (getattr(ctx, "_decisions", None) or [])]
@@ -274,8 +422,9 @@ def evaluate_manage(strategy, *, positions, marks, entry_times, today: str,
         if ds:
             note = str(ds[0].get("note") or "")
         scale = (1.0 - frac) if (0.0 < frac <= 1.0) else 1.0
+        leg = leg_for_entry(trades, sym, et)
         rec = {"symbol": sym, "entry_time": et, "scale": scale,
-               "close_frac": frac, "note": note, "at": str(today)}
+               "close_frac": frac, "note": note, "at": str(today), "leg": leg}
         trimmed[(sym, et)] = rec
         new_trims.append(dict(rec))
     return {"decisions": decisions, "new_trims": new_trims,
@@ -317,23 +466,45 @@ def merge_trim_plans(plans: list[dict], new_trims: list[dict], positions,
       * 缺持仓 / 缺价格 / frac 非法 ⇒ 跳过并在返回的 info 里写明（不静默）。
     """
     pos_amt = {}
+    pos_lev: dict[str, float] = {}
     for p in positions or []:
         if isinstance(p, dict) and p.get("symbol"):
             try:
                 pos_amt[str(p["symbol"])] = float(p.get("positionAmt") or 0.0)
             except (TypeError, ValueError):
                 pass
-    trim_by_sym = {}
+            try:
+                lv = float(p.get("leverage") or 0.0)
+                if lv > 0:
+                    pos_lev[str(p["symbol"])] = lv
+            except (TypeError, ValueError):
+                pass
+    # W71 C8：同币多腿 trim 冲突 ⇒ fail-closed（该标的本轮不产任何单、不提交 state）
+    by_sym: dict[str, list[dict]] = {}
     for tr in new_trims or []:
-        sym = str(tr.get("symbol") or "")
-        if sym:
-            trim_by_sym[sym] = tr
+        if isinstance(tr, dict):
+            sym = str(tr.get("symbol") or "")
+            if sym:
+                by_sym.setdefault(sym, []).append(tr)
+    trim_by_sym: dict[str, dict] = {}
+    conflict_syms: dict[str, list[str]] = {}
+    for sym, trs in by_sym.items():
+        legs = sorted({str(t.get("leg")) for t in trs if t.get("leg") not in (None, "")})
+        if len(legs) > 1:
+            conflict_syms[sym] = legs
+        else:
+            trim_by_sym[sym] = trs[0]
+    blocked_syms = set(trim_by_sym) | set(conflict_syms)
     out: list[dict] = []
     for p in plans or []:
-        if (p.get("action") == "order" and str(p.get("symbol")) in trim_by_sym):
+        if (p.get("action") == "order" and str(p.get("symbol")) in blocked_syms):
             continue  # 该标的的旧计划由下面的 trim 计划/覆盖判断接管
         out.append(p)
     info: list[dict] = []
+    for sym, legs in conflict_syms.items():
+        info.append({"symbol": sym, "status": "leg_conflict",
+                     "why": f"同币多腿 trim 冲突（legs={legs}）⇒ fail-closed 不下单、不提交",
+                     "legs": legs})
     for sym, tr in trim_by_sym.items():
         amt = float(pos_amt.get(sym) or 0.0)
         try:
@@ -367,18 +538,23 @@ def merge_trim_plans(plans: list[dict], new_trims: list[dict], positions,
             info.append({"symbol": sym, "status": "covered_by_plan",
                          "side": side, "notional": round(notional, 8),
                          "plan_notional": round(float(covered.get("notional") or 0.0), 8),
-                         "close_frac": frac})
+                         "close_frac": frac, "leg": tr.get("leg")})
             continue
-        out.append({
+        trim_plan = {
             "symbol": sym, "action": "order", "side": side,
             "notional": notional, "reduce_only": True,
             "exposure_delta": -notional,
             "cur_notional": amt * px,
             "tgt_notional": amt * px * (1.0 - frac),
             "price": px, "note": "manage:trim",
-        })
+            "leg": tr.get("leg"),
+        }
+        if sym in pos_lev:
+            trim_plan["leverage"] = float(pos_lev[sym])
+        out.append(trim_plan)
         info.append({"symbol": sym, "status": "placed", "side": side,
-                     "notional": round(notional, 8), "close_frac": frac})
+                     "notional": round(notional, 8), "close_frac": frac,
+                     "leg": tr.get("leg")})
     return out, info
 
 
@@ -471,6 +647,7 @@ def commit_manage_trims(state_path: str | os.PathLike, trims: list[dict],
             "symbol": sym, "entry_time": et, "scale": scale,
             "close_frac": rec.get("close_frac"), "note": rec.get("note"),
             "at": rec.get("at"),
+            "leg": (str(rec.get("leg")) if rec.get("leg") not in (None, "") else None),
         }
         added += 1
     saved = False
@@ -485,17 +662,20 @@ def commit_manage_trims(state_path: str | os.PathLike, trims: list[dict],
 def run_live_manage(*, strategy, positions, marks, entry_times,
                     state_path: str | os.PathLike, today: str,
                     commit: bool, strategy_name: str | None = None,
-                    defer_commit: bool = False) -> dict:
+                    defer_commit: bool = False,
+                    trades: "pd.DataFrame | None" = None) -> dict:
     """live 一轮：读状态 → 调 manage → （commit 且非 defer 时）原子落盘 → 返回摘要。
 
     `defer_commit=True`（W57 生产 magic 路径）：**不在这里落盘**，只把待提交的减档算出来
     （`state_pending`）；调用方在 `ex.execute()` 之后用 `trims_after_exec` +
     `commit_manage_trims` 收口 —— 被拒 / 失败的减档不写 state，下一轮自动重试。
+    `trades`：带 leg 的 trades 视图（W71 C1）；缺省 None = 旧空表行为。
     """
     path = Path(state_path)
     state = load_state(path, strategy=strategy_name)
     res = evaluate_manage(strategy, positions=positions, marks=marks,
-                          entry_times=entry_times, today=today, state=state)
+                          entry_times=entry_times, today=today, state=state,
+                          trades=trades)
     saved = False
     pending = 0
     if commit and res["new_trims"]:

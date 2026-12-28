@@ -71,6 +71,7 @@ import os
 import re
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1811,17 +1812,24 @@ def _size_basis(con, dec_pq: str) -> dict:
 #: ⇒ 敞口/保证金/风控/C4/虚拟账户读数全部只反映一个边沿，不是真实组合。
 SEMANTICS_STATE = "state"
 SEMANTICS_EDGE = "edge"
-SEMANTICS = (SEMANTICS_STATE, SEMANTICS_EDGE)
+#: W71 C7（2026-12-28 老板拍板 Q3-A）：「**仅当前 bar 决策行**」边沿执行语义：
+#: 只有 `time == as_of` 的决策行可执行（无行 ⇒ 0 单；显式 signal=0 仍平仓）；
+#: 其余持仓不动；同时在结果里保留 `state_*` 状态视图（供 C4/C17/轮明细观测）。
+SEMANTICS_BAR = "bar"
+SEMANTICS = (SEMANTICS_STATE, SEMANTICS_EDGE, SEMANTICS_BAR)
 SEMANTICS_ENV = "ADATA_MAGIC_SIGNAL_SEMANTICS"
 #: 进 `_dec_cache_key`：语义一变，同窗口的旧结果**必须作废**（否则缓存会继续供旧语义）。
-SEMANTICS_CACHE_VERSION = "sem2"
+#: `sem3`（W71）：返回体扩了 legs/leverage/state_* ⇒ 旧 `sem2` 缓存不能复用。
+SEMANTICS_CACHE_VERSION = "sem3"
 
 
 def signal_semantics(explicit: str | None = None) -> str:
     """解析目标提取语义：**显式参数 > env > 缺省 `state`**。
 
     * `state`（缺省）= 每只标的取 `time <= as_of` 的**最近一次声明**（= 回测口径）；
-    * `edge` = 只取 `time = max(time)` 那一批（= 「本 bar 的边沿」，信号扫描口径）。
+    * `edge` = 只取 `time = max(time)` 那一批（= 「本 bar 的边沿」，信号扫描口径）；
+    * `bar`（W71 Q3）= **只取 `time == as_of` 的决策行**（严格边沿执行；G1 用）。
+      需给 `as_of_ms`（不给 ⇒ `targets_from_decisions` 抛错）。
 
     非法值 ⇒ **抛错**，不静默退化成缺省 —— 否则一个拼写错误就会让实盘从「整本组合」
     悄悄退回「只认一个边沿」，而读数上完全看不出来。
@@ -1843,24 +1851,19 @@ def targets_from_decisions(dec_pq: str, *,
     """**决策 parquet（策略输出）→ 目标权重**（纯读盘；不跑策略、不联网 ⇒ 可离线测）。
 
     DEF-20261102-10 的修复面就在这里（2026-11-04）：
+    * **尺寸列按"有没有真实值"选**（`_size_basis`）；
+    * **`frac` 口径必须乘杠杆**（`frac_to_weight`）；`sizing` 回报实际口径。
 
-    * **尺寸列按"有没有真实值"选**，而不是"列在不在"（见 `_size_basis`）；
-    * **`frac` 口径必须乘杠杆**（`frac_to_weight`）—— `frac` 是**保证金/权益**，不是名义/权益；
-    * `sizing` 回报实际口径：`weight`（原样）/ `frac_x_lev`（已换算）——
-      两者**不许混读**（把 `frac_x_lev` 当"未换算的旧口径"会再次把名义算小 3 倍）。
+    ## W71（2026-12-28）新增（加法式，旧语义逐字不变）
+    * **C3**：返回 `legs` / `leverage`（与尺寸/止损**同一行同源**）⇒ 设目标 leg 与每决策
+      杠杆可下行到 `plan_orders`→`execute`→台账；
+    * **C7**：语义 `bar` = **只取 `time == as_of` 的决策行**（严格边沿执行；无行 ⇒ 0 单；
+      显式 signal=0 仍平仓）。同时保留**状态视图** `state_*`（每标的最近一次声明，
+      = 回测口径）供 C4/C17/轮明细观测；`stops` 取状态视图（止损挂单按持仓语义）。
+    * `_dec_cache_key` 的 `SEMANTICS_CACHE_VERSION` 升 `sem3`（旧缓存不含新字段）。
 
-    其余语义一律沿用旧实现（别顺手改）：`signal=0 ⇒ 显式 0.0（平仓）`、
-    `signal=1 但回溯不到真实尺寸 ⇒ absent`、`w_src` 必须带**来源时刻**做新鲜度闸。
-
-    ## 为什么不能直接 `signal × weight`（2026-10-27 实测策略输出后定）
-
-    旧契约策略（`crypto_magic_r1_b` 的 sg2 CTE）把重量写成
-    `CASE WHEN sig=1 AND lag(sig)=0 THEN w_tgt ELSE 0.000001 END`
-    ⇒ **`1e-06` 是占位**（"这一刻没有新目标"），**不是**真实权重；而 `signal` 是**持续态**
-    （`sig=1` 连出 N 根 = 持有中）。所以真正要的是"最新那根 `signal=1`，往回找**最近一次
-    真实尺寸**及其来源时刻"，而不是把当行 `signal × 当行尺寸` 相乘（那会把 1e-6 当目标建仓）。
-    ⚠️ `signal=0` 必须落**显式 0.0**（平的意图），不能靠"从 targets 里消失"表达 ——
-    那与"缺数据"无法区分，执行层只能当全平（DEF-20261027-22）。
+    其余语义沿用旧实现：`signal=0 ⇒ 显式 0.0（平仓）`、`signal=1 但回溯不到真实尺寸 ⇒ absent`、
+    `w_src` 带来源时刻、`as_of` 只认 `time <= as_of`（未来行计数留痕）。
     """
     import duckdb                                       # noqa: PLC0415
 
@@ -1869,25 +1872,16 @@ def targets_from_decisions(dec_pq: str, *,
     asof_ts = None
     if as_of_ms is not None:
         asof_ts = _pd_asof.Timestamp(int(as_of_ms), unit="ms").to_pydatetime()
+    if sem == SEMANTICS_BAR and asof_ts is None:
+        raise ValueError("signal_semantics=bar 必须给 as_of_ms（只有当前 bar 的决策行可执行）")
     con = duckdb.connect(":memory:")
     try:
         basis = _size_basis(con, dec_pq)
         size_col = basis["size_col"]
         cols = set(basis["cols"])
-        # `leverage` 列缺席时给 NULL（而不是让 SQL 直接 binder error）——这样 frac 口径会走到
-        # `frac_to_weight` 的**结构化报错**，而不是一句 DuckDB 内部错误。
         lev_expr = "leverage" if "leverage" in cols else "CAST(NULL AS DOUBLE)"
-        # 🔴 `stop_px` 必须与尺寸列**同一行同源**（2026-11-11）：策略只在开仓那一行写价位，
-        #    而"目标权重"也来自那一行 ⇒ 两者同源才是同一个仓位的语义。
-        #    ⚠️ 不许改成"每标的取最近一条非空 stop_px"：`lb` 腿没有价位，那样会让它
-        #    继承上一条 `sh` 腿的旧止损 ⇒ 把 lb 的仓位提前打掉（回测里不存在这种行为）。
         stop_expr = "stop_px" if "stop_px" in cols else "CAST(NULL AS DOUBLE)"
-        # 🔴 DEF-20261117-02（2026-12-01）：**决策时间戳必须 ≤ as_of（最后一根可用 bar）**。
-        #    病灶：原实现取全表 `max(time)` 当"当前决策"，而策略侧未完成的 4h 桶也会出行、
-        #    戳在未来（决策表长期存在未来 3h45m 的行）⇒ 执行层把"未来桶的中间快照"当目标
-        #    **立即执行**（出单现场 11-14 20:46~23:47 连开 10 腿、策略真正要的 3 腿从未执行）。
-        #    现在：给了 `as_of_ms` 就只认 `time <= as_of` 的行；未来行**计数留痕**
-        #    （`ignored_future_rows`，不许静默丢），且 as_of 之前没有任何行 ⇒ 目标为空 + 显式标记。
+        leg_expr = "leg" if "leg" in cols else "CAST(NULL AS VARCHAR)"
         _asof_cond = "" if asof_ts is None else " WHERE time <= CAST(? AS TIMESTAMP)"
         _asof_params: list = [] if asof_ts is None else [asof_ts]
         latest = con.execute(
@@ -1899,138 +1893,156 @@ def targets_from_decisions(dec_pq: str, *,
             "SELECT count(*) FROM read_parquet(?)"
             + (" WHERE time > CAST(? AS TIMESTAMP)" if asof_ts is not None else " WHERE 1=0"),
             [dec_pq, *_asof_params]).fetchone()[0])
-        # 每行取"该标的在 <= 本 bar 的最近一次真实尺寸"，**连同它的来源时刻与杠杆**
-        # （一次窗口函数扫完，不用三个相关子查询）。
-        # 🔴 2026-12-09（老板令「容器/虚拟账户尽量接近回测」）：`cur` 按语义分岔 ——
-        #    · state（缺省）：每只标的取 `time <= as_of` 的**最近一次声明**（= 回测口径，
-        #      `strategy_rs/src/main.rs:3383`「每个标的取最近一次声明的 weight」）；
-        #    · edge：只取 `time = max(time)` 那一批（= 本 bar 的边沿，信号扫描口径）。
-        #    两种语义下 `signal` 与 `w` 都来自**同一行**（`real` 的 `r.time <= c.time`），
-        #    不会出现"signal 取最近、weight 取更早"的错配。
-        if sem == SEMANTICS_EDGE:
-            _cur_cte = ("     cur AS (SELECT ts_code, time, signal FROM d\n"
-                        "             WHERE time = (SELECT max(time) FROM d)),\n")
+
+        def _extract(kind: str) -> list:
+            if kind == SEMANTICS_BAR:
+                _cur_cte = ("     cur AS (SELECT ts_code, time, signal FROM d\n"
+                            "             WHERE time = CAST(? AS TIMESTAMP)),\n")
+                extra = [asof_ts]
+            elif kind == SEMANTICS_EDGE:
+                _cur_cte = ("     cur AS (SELECT ts_code, time, signal FROM d\n"
+                            "             WHERE time = (SELECT max(time) FROM d)),\n")
+                extra = []
+            else:
+                _cur_cte = ("     cur AS (SELECT ts_code, time, signal FROM (\n"
+                            "               SELECT ts_code, time, signal,\n"
+                            "                      row_number() OVER (PARTITION BY ts_code\n"
+                            "                                         ORDER BY time DESC) AS rn\n"
+                            "               FROM d) WHERE rn = 1),\n")
+                extra = []
+            return con.execute(
+                "WITH d AS (SELECT * FROM read_parquet(?)" + _asof_cond + "),\n"
+                + _cur_cte +
+                f"    real AS (SELECT ts_code, time, {size_col} AS w, {lev_expr} AS lev,\n"
+                f"                      {stop_expr} AS sp, {leg_expr} AS leg FROM d\n"
+                f"             WHERE abs({size_col}) > {PLACEHOLDER}),\n"
+                "     j AS (SELECT c.ts_code AS ts_code, c.signal AS signal, r.w AS w,\n"
+                "                  r.time AS w_time, r.lev AS lev, r.sp AS sp,\n"
+                "                  r.leg AS leg,\n"
+                "                  row_number() OVER (PARTITION BY c.ts_code\n"
+                "                                     ORDER BY r.time DESC) AS rn\n"
+                "           FROM cur c LEFT JOIN real r\n"
+                "             ON r.ts_code = c.ts_code AND r.time <= c.time)\n"
+                "SELECT ts_code, signal, w, w_time, lev, sp, leg FROM j WHERE rn = 1",
+                [dec_pq, *_asof_params, *extra]).fetchall()
+
+        max_age = _max_weight_age_s() if max_age_s is None else float(max_age_s)
+        _pol = _stale_policy(stale_policy)
+
+        def _build(kind: str) -> dict:
+            rows = _extract(kind)
+            triples: list[tuple] = []
+            stops: dict = {}
+            legs: dict[str, str] = {}
+            leverage: dict[str, float] = {}
+            for ts_code, sig, w, w_time, lev, sp, lg in rows:
+                if size_col == "frac" and w is not None:
+                    try:
+                        w = frac_to_weight(w, lev)
+                    except SizingUnavailable as e:
+                        raise SizingUnavailable(f"{ts_code}: {e}") from e
+                triples.append((ts_code, sig, w))
+                if sp is not None and w is not None:
+                    try:
+                        _v = float(sp)
+                    except (TypeError, ValueError):
+                        _v = 0.0
+                    if _v > 0.0 and math.isfinite(_v):
+                        stops[str(ts_code)] = {"stop_px": _v,
+                                               "time": str(w_time) if w_time is not None else None}
+                if w is not None:
+                    try:
+                        _lv = float(lev)
+                    except (TypeError, ValueError):
+                        _lv = 0.0
+                    if math.isfinite(_lv) and _lv > 0:
+                        leverage[str(ts_code)] = _lv
+                if lg not in (None, ""):
+                    legs[str(ts_code)] = str(lg)
+            targets, absent = map_targets(triples)
+            stops = {k: v for k, v in stops.items() if abs(targets.get(k) or 0.0) > 0.0}
+            # leg/leverage 只保留**有非零目标**的标的（平仓/减仓单用当前持仓的腿与杠杆）
+            legs = {k: v for k, v in legs.items() if abs(targets.get(k) or 0.0) > 1e-9}
+            leverage = {k: v for k, v in leverage.items() if abs(targets.get(k) or 0.0) > 1e-9}
+            w_times = {str(r[0]): r[3] for r in rows if r[3] is not None}
+            if latest is None:
+                targets, expired = {}, {}
+            elif kind in (SEMANTICS_STATE, SEMANTICS_BAR):
+                expired = {}
+            else:
+                targets, expired = apply_freshness(targets, w_times, as_of=latest,
+                                                   max_age_s=max_age, policy=_pol)
+            stale = {k: v for k, v in expired.items()
+                     if isinstance(v, dict) and v.get("action") == STALE_POLICY_HOLD}
+            if stale:
+                expired = {k: v for k, v in expired.items() if k not in stale}
+                absent = sorted(set(absent) | set(stale))
+            feed_lag_s = None
+            feed_stale = False
+            if asof_ts is not None and latest is not None:
+                feed_lag_s = _secs_between(asof_ts, latest)
+            if (_pol == STALE_POLICY_HOLD and feed_lag_s is not None
+                    and feed_lag_s > float(max_age)):
+                feed_stale = True
+                _why = {"reason": (f"数据面停摆：最新决策 {latest} 落后最后一根 bar {asof_ts}"
+                                   f"（{feed_lag_s / 3600:.1f}h > 上限 {float(max_age) / 3600:.1f}h）"
+                                   "⇒ 不新开、不平仓"),
+                        "action": STALE_POLICY_HOLD, "feed_lag_s": round(feed_lag_s, 1)}
+                for _sym in list(targets):
+                    stale.setdefault(_sym, dict(_why))
+                targets = {}
+                absent = sorted(set(absent) | set(stale))
+                stops = {}
+                legs, leverage = {}, {}
+            if (expired or stale) and size_col == "frac":
+                for _d in (expired, stale):
+                    for _sym, _info in _d.items():
+                        if isinstance(_info, dict):
+                            _info["sizing"] = SIZING_FRAC_X_LEV
+                            _reason = str(_info.get("reason") or "")
+                            if "frac_stale" not in _reason:
+                                _info["reason"] = "frac_stale：" + _reason
+            return {"targets": targets, "stops": stops, "absent": absent,
+                    "expired": expired, "stale": stale, "feed_lag_s": feed_lag_s,
+                    "feed_stale": feed_stale, "legs": legs, "leverage": leverage}
+
+        if sem == SEMANTICS_BAR:
+            ex = _build(SEMANTICS_BAR)
+            stv = _build(SEMANTICS_STATE)
+            out = {
+                "targets": ex["targets"], "stops": stv["stops"], "absent": ex["absent"],
+                "expired": ex["expired"], "stale": ex["stale"],
+                "feed_lag_s": stv["feed_lag_s"], "feed_stale": stv["feed_stale"],
+                "legs": ex["legs"], "leverage": ex["leverage"],
+                "state_targets": stv["targets"], "state_absent": stv["absent"],
+                "state_stops": stv["stops"], "state_expired": stv["expired"],
+                "state_stale": stv["stale"],
+            }
         else:
-            _cur_cte = ("     cur AS (SELECT ts_code, time, signal FROM (\n"
-                        "               SELECT ts_code, time, signal,\n"
-                        "                      row_number() OVER (PARTITION BY ts_code\n"
-                        "                                         ORDER BY time DESC) AS rn\n"
-                        "               FROM d) WHERE rn = 1),\n")
-        rows = con.execute(
-            "WITH d AS (SELECT * FROM read_parquet(?)" + _asof_cond + "),\n"
-            + _cur_cte +
-            f"    real AS (SELECT ts_code, time, {size_col} AS w, {lev_expr} AS lev,\n"
-            f"                      {stop_expr} AS sp FROM d\n"
-            f"             WHERE abs({size_col}) > {PLACEHOLDER}),\n"
-            "     j AS (SELECT c.ts_code AS ts_code, c.signal AS signal, r.w AS w,\n"
-            "                  r.time AS w_time, r.lev AS lev, r.sp AS sp,\n"
-            "                  row_number() OVER (PARTITION BY c.ts_code\n"
-            "                                     ORDER BY r.time DESC) AS rn\n"
-            "           FROM cur c LEFT JOIN real r\n"
-            "             ON r.ts_code = c.ts_code AND r.time <= c.time)\n"
-            "SELECT ts_code, signal, w, w_time, lev, sp FROM j WHERE rn = 1",
-            [dec_pq, *_asof_params]).fetchall()
-    finally:
-        con.close()
-
-    # 🔴 `frac` ⇒ 名义：显式换算（**不是**在 SQL 里悄悄乘，方便单测逐位验证）
-    triples: list[tuple] = []
-    stops: dict = {}
-    for ts_code, sig, w, w_time, lev, sp in rows:
-        if size_col == "frac" and w is not None:
-            try:
-                w = frac_to_weight(w, lev)
-            except SizingUnavailable as e:
-                raise SizingUnavailable(f"{ts_code}: {e}") from e
-        triples.append((ts_code, sig, w))
-        # 🔴 价位只对**当前仍持有**的标的生效：`w` 为空/0 的行不产价位（否则平仓后还挂着旧单）
-        if sp is not None and w is not None:
-            try:
-                _v = float(sp)
-            except (TypeError, ValueError):
-                _v = 0.0
-            if _v > 0.0 and math.isfinite(_v):
-                stops[str(ts_code)] = {"stop_px": _v,
-                                       "time": str(w_time) if w_time is not None else None}
-    targets, absent = map_targets(triples)
-    # 只保留目标非零（= 有仓位意图）的标的的价位 —— 与 `held` 双闸，判据 5 的另一半
-    stops = {k: v for k, v in stops.items() if abs(targets.get(k) or 0.0) > 0.0}
-    # 🔴 DEF-20261031-04 新鲜度闸：来源时刻过老 ⇒ 目标置 0（见 `apply_freshness` docstring）
-    w_times = {str(r[0]): r[3] for r in rows if r[3] is not None}
-    max_age = _max_weight_age_s() if max_age_s is None else float(max_age_s)
-    _pol = _stale_policy(stale_policy)
-    if latest is None:
-        # as_of 之前**一条决策都没有** ⇒ 目标必须为空（fail-closed），且显式标记原因。
-        targets, expired = {}, {}
-    elif sem == SEMANTICS_STATE:
-        # 🔴 2026-12-09（老板令「尽量接近回测」）：**每标的的权重年龄闸在 state 语义下不适用**。
-        #    回测里没有"权重过期"这个概念 —— 只要策略没平仓，那个权重就一直有效
-        #    （`strategy_rs/src/main.rs:3383`「每个标的取最近一次声明」）；而这里的锚点是
-        #    「权重来源 bar」，在 state 语义下它天然就是**开仓那根 bar** ⇒ 持有越久越"陈旧"
-        #    ⇒ 24h 闸会把正常持仓判过期（实测 momo 3 只里 2 只 32h/28h 会被误平）。
-        #    ⚠️ 这不是"把闸关掉"：**喂数停摆闸**（下面 `feed_stale`，按最新决策 vs 最后一根 bar）
-        #       在 `stale_policy=hold` 下原样保留；数据面真停摆时仍会整批不动。
-        #    同一形态的既有先例见 `frac_stale` 那段注释（DEF-20261116-03：frac 口径只在开仓行给值）。
-        expired = {}
-    else:
-        targets, expired = apply_freshness(targets, w_times, as_of=latest,
-                                           max_age_s=max_age, policy=_pol)
-    # 两类陈旧处置**必须分开**（2026-12-03 Leader 判据 ③）：
-    #   expire = 引擎把目标置 0（会产生平仓单）｜hold = 引擎不动（等策略自己表态）
-    stale = {k: v for k, v in expired.items()
-             if isinstance(v, dict) and v.get("action") == STALE_POLICY_HOLD}
-    if stale:
-        expired = {k: v for k, v in expired.items() if k not in stale}
-        # 不动 = 执行层按"策略未表态"处理（plan_orders(absent="skip") ⇒ 不开不平）
-        absent = sorted(set(absent) | set(stale))
-
-    # 🔴 2026-12-03（补一个**真洞**）：上面那道闸比的是"权重 vs 最新决策"，
-    #    数据面**整条停摆**时 `latest` 跟着冻住 ⇒ age 恒 0 ⇒ 永远不报警（假绿）。
-    #    所以 hold 口径再加一道**墙钟闸**：最新决策比"最后一根可用 bar"落后超过 `max_age`
-    #    ⇒ 整批一律不动（不新开、不平仓），只告警 —— 即「数据陈旧 ⇒ fail-closed 停止
-    #    新开仓 + 显式告警，但不得把持仓置 0 平仓」。
-    #    `expire` 口径**不加**这道闸（缺省行为逐字不变，r5e 不受影响）。
-    feed_lag_s = None
-    feed_stale = False
-    if asof_ts is not None and latest is not None:
-        feed_lag_s = _secs_between(asof_ts, latest)
-    if (_pol == STALE_POLICY_HOLD and feed_lag_s is not None
-            and feed_lag_s > float(max_age)):
-        feed_stale = True
-        _why = {"reason": (f"数据面停摆：最新决策 {latest} 落后最后一根 bar {asof_ts}"
-                           f"（{feed_lag_s / 3600:.1f}h > 上限 {float(max_age) / 3600:.1f}h）"
-                           "⇒ 不新开、不平仓"),
-                "action": STALE_POLICY_HOLD, "feed_lag_s": round(feed_lag_s, 1)}
-        for _sym in list(targets):
-            stale.setdefault(_sym, dict(_why))
-        targets = {}
-        absent = sorted(set(absent) | set(stale))
-    # 🔴 DEF-20261116-03 边界：frac 口径若**只在开仓行给 frac**，持仓期会撞 24h 新鲜度闸
-    #    ⇒ 目标被置 0。闸本身不放宽（fail-closed 不变），但必须在 reason 显式标
-    #    `frac_stale` —— 否则下游只看到「权重过期」，分不清是策略没给新目标，
-    #    还是 frac 口径「只在开仓行给值」的固有形态（不许静默平仓）。
-    if (expired or stale) and size_col == "frac":
-        for _d in (expired, stale):
-            for _sym, _info in _d.items():
-                if isinstance(_info, dict):
-                    _info["sizing"] = SIZING_FRAC_X_LEV
-                    _reason = str(_info.get("reason") or "")
-                    if "frac_stale" not in _reason:
-                        _info["reason"] = "frac_stale：" + _reason
-    return {"targets": targets, "stops": stops, "absent": absent, "as_of": str(latest),
-            "expired": expired, "stale": stale, "stale_policy": _pol,
-            "feed_lag_s": feed_lag_s, "feed_stale": feed_stale,
+            ex = _build(sem)
+            out = {
+                "targets": ex["targets"], "stops": ex["stops"], "absent": ex["absent"],
+                "expired": ex["expired"], "stale": ex["stale"],
+                "feed_lag_s": ex["feed_lag_s"], "feed_stale": ex["feed_stale"],
+                "legs": ex["legs"], "leverage": ex["leverage"],
+            }
+        out.update({
+            "as_of": str(latest), "stale_policy": _pol,
             "max_weight_age_s": max_age,
-            # 🔴 2026-12-09：本轮用的是哪种目标提取语义（`state` = 回测口径 / `edge` = 只认本 bar 边沿）
             "semantics": sem,
             "sizing": SIZING_WEIGHT if size_col == "weight" else SIZING_FRAC_X_LEV,
             "size_basis": basis,
-            "gross": round(sum(abs(v) for v in targets.values()), 6),
-            # 🔴 DEF-20261117-02：as_of 口径留痕（未来行数 + 是否 as_of 之前一无所有）
+            "gross": round(sum(abs(v) for v in out["targets"].values()), 6),
             "as_of_ms": (int(as_of_ms) if as_of_ms is not None else None),
             "ignored_future_rows": int(n_future),
             "no_decision_as_of": bool(latest is None),
-            "rows": n_rows}
+            "rows": n_rows,
+        })
+        if sem == SEMANTICS_BAR:
+            out["state_gross"] = round(sum(abs(v) for v in out["state_targets"].values()), 6)
+        return out
+    finally:
+        con.close()
 
 
 def stops_from_decisions(dec_pq: str) -> dict:
@@ -2932,7 +2944,6 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     t0 = time.time()
     st = _state()
     prof = (os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip()
-    limits = risk_mod.load_limits_for_trading(env)   # 与 tick/intraday 同款（含 testnet-only 守卫）
     exec_on = (os.environ.get("ADATA_CRYPTO_EXEC") or "").strip().lower() == "on"
     out: dict[str, Any] = {"schema": 1, "ok": True, "env": env, "engine": "magic",
                            "dry_run": bool(dry_run), "exec_on": exec_on,
@@ -2952,6 +2963,10 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         raise
     out["strategy"] = spec["name"]
     out["interval"] = spec["interval"]   # 2026-10-28：日志/台账要能回答"跑的是哪个周期"
+    # 🔴 W71 C4：`g1` 风控档（max_leverage=3.0）**只对 G1 策略生效** —— 限额在 `load_spec`
+    #    之后加载（需要策略名做白名单守卫；非白名单 ⇒ RuntimeError fail-closed，与
+    #    `intraday` 档 + live 的守卫同一语义）。其它档/策略行为逐字不变。
+    limits = risk_mod.load_limits_for_trading(env, prof, strategy_name=spec.get("name"))
     # `budget_s=300` + `bucket=make_bucket()`：与 `intraday.py` 同款。
     # 缺省 120s 预算撑不住 40 只 klines（2026-10-27 实测：`limit=1000` 时
     # 报 `weight 令牌桶等待 117.1s 超出本轮预算（剩 33.8s）`）；
@@ -3351,6 +3366,14 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         "policy": _pol,
         "note": "signal=策略显式平仓；stale_halt=引擎因数据陈旧置 0 平仓（hold 口径下必为空）",
     }
+    # W71（2026-12-28）：有效 stale_policy / leg / 每决策杠杆 / bar 语义的状态视图
+    out["stale_policy"] = _pol
+    out["legs"] = dict(res.get("legs") or {})
+    out["leverage"] = dict(res.get("leverage") or {})
+    if res.get("semantics") == SEMANTICS_BAR:
+        out["state_targets"] = dict(res.get("state_targets") or {})
+        out["state_absent"] = list(res.get("state_absent") or [])
+        out["state_gross"] = res.get("state_gross")
 
     # `led` 已在上面（台账句柄段，2026-11-15 上移）创建 —— 这里**不再重建**：
     # 两个句柄指向同一个 duckdb 文件时，DuckDB 会为同一进程开两条连接，
@@ -3423,6 +3446,49 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                              # DEF-20261031-10: dry_run rounds must not write fact rows
                              dry=bool(dry_run))
 
+    # ── W71 C9（2026-12-28 老板拍板 Q1-B）：虚拟子账户口径 ──
+    #    V = capital_cap_usdt + (real_equity − baseline_equity)；baseline 首次锚定实际权益并
+    #    持久化到 <state>/capital_baseline.json；单槽 sizing / 日亏 5% / 保证金分母全用 V。
+    #    未配置 `ADATA_CAPITAL_CAP_USDT`（或 spec.live.capital_cap_usdt）⇒ None = 旧口径。
+    from . import subaccount as _submod                          # noqa: PLC0415
+    _sub_info: dict | None = None
+    _plan_equity: float | None = equity
+    _sub_limits = limits
+    try:
+        _sub_info = _submod.resolve(
+            st, real_equity=(float(acct["equity"]) if acct is not None else None),
+            spec=spec, dry=bool(dry_run),
+            now_s=int((now_ms if now_ms is not None else time.time() * 1000) // 1000))
+    except _submod.SubaccountError as _sbe:
+        out.update(ok=False, code="SUBACCOUNT_ERROR", reason=str(_sbe)[:300])
+        out["seconds"] = round(time.time() - t0, 2)
+        _append_round_log(st, out, cur_bar_ms=cur_bar_ms, exec_on=exec_on, dry_run=dry_run)
+        return out
+    out["subaccount"] = _sub_info
+    if _sub_info and _sub_info.get("virtual_equity") is not None:
+        _v = float(_sub_info["virtual_equity"])
+        if not math.isfinite(_v) or _v <= 0:
+            out.update(ok=False, code="SUBACCOUNT_EQUITY_INVALID",
+                       reason=f"虚拟子账户权益 V={_v} 非正 ⇒ 拒绝交易")
+            out["seconds"] = round(time.time() - t0, 2)
+            _append_round_log(st, out, cur_bar_ms=cur_bar_ms, exec_on=exec_on, dry_run=dry_run)
+            return out
+        _plan_equity = _v
+        _sub_limits = replace(limits, equity_cap=0.0)   # 虚拟模式：equity_cap 不截断 V（复利）
+    elif _sub_info:
+        # 配置了虚拟子账户但拿不到真实权益（无账户分支）⇒ 无法算 V ⇒ 不交易（exec_on 已因无账户置 False）
+        _plan_equity = equity
+
+    # ── W71 C1/C2/C3：台账 fills → 段时刻 / 段 leg / trades 视图（一次读回，全链同一份）──
+    from . import manage_live as _manage_live                     # noqa: PLC0415
+    _all_fills: list = []
+    try:
+        _all_fills = led.fills_since()
+    except Exception as _fe:                                     # noqa: BLE001
+        out.setdefault("warnings", []).append(f"fills_since 失败：{type(_fe).__name__}: {str(_fe)[:120]}")
+    _pos_legs = _manage_live.entry_legs_from_fills(_all_fills)
+    _mg_trades = _manage_live.trades_from_fills(_all_fills)
+
     tgts = res["targets"]
     # ── W55（2026-12-27）：4h 决策处跑 strategy.manage(ctx)（回测有、live 原先没有）──
     #    与回测 managed_crypto.run_manage_crypto 同一份策略 manage() / ctx 契约；
@@ -3442,7 +3508,6 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     else:
         try:
             from strategy.loader import load as _load_strategy     # noqa: PLC0415
-            from . import manage_live as _manage_live              # noqa: PLC0415
 
             _strat_mg = _load_strategy(str(spec["path"]))
             if getattr(_strat_mg, "manage", None) is None:
@@ -3452,14 +3517,15 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                 _sub = (win[win["time"] == _pd_mg.Timestamp(cur_bar_ms, unit="ms").to_pydatetime()]
                         if cur_bar_ms else win.iloc[0:0])
                 _marks = {str(k): float(v) for k, v in zip(_sub["ts_code"], _sub["close"])}
-                _mg_entries = _manage_live.entry_times_from_fills(led.fills_since())
+                _mg_entries = _manage_live.entry_times_from_fills(_all_fills)
                 _mg_out = _manage_live.run_live_manage(
                     strategy=_strat_mg, positions=positions, marks=_marks,
                     entry_times=_mg_entries,
                     state_path=st / _manage_live.MANAGE_STATE_FILE,
                     today=(_iso(cur_bar_ms + int(_bar_ms)) if cur_bar_ms else _iso(now_ms)),
                     commit=_mg_commit, defer_commit=True,     # W57：先算，execute 成功后再提交
-                    strategy_name=spec.get("name"))
+                    strategy_name=spec.get("name"),
+                    trades=_mg_trades)                        # W71 C1：带 leg 的 trades 视图
                 _mg_out["enabled"] = True
                 _mg_new_trims = list(_mg_out.get("new_trims") or [])
                 for _s, _sf in (_mg_out.get("scaled") or {}).items():
@@ -3485,7 +3551,12 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     #    `plan_orders(absent="skip")` 会**静默不动**它，而轮明细里一个字都没有 ⇒
     #    "这只仓为什么一直不动"只能靠人去翻决策表（真坑：策略改了 universe 之后残仓永存）。
     #    **只做留痕**：不改任何执行行为（旁证 = `test_exec_parity` P2/P3 钉住"缺席不下单"）。
-    _stated = set(tgts) | set((out.get("targets_absent") or {}).get("symbols") or [])
+    if res.get("semantics") == SEMANTICS_BAR and isinstance(out.get("state_targets"), dict):
+        # bar 语义：执行集合只含当根决策行；"策略表态过"按状态视图判（否则误报持仓没表态）
+        _stated = (set(out.get("state_targets") or {})
+                   | set(out.get("state_absent") or []))
+    else:
+        _stated = set(tgts) | set((out.get("targets_absent") or {}).get("symbols") or [])
     _held = sorted({str(p.get("symbol")) for p in (positions or [])
                     if p.get("symbol") and abs(_amt(p)) > 0})
     _unstated = [s for s in _held if s not in _stated]
@@ -3508,8 +3579,11 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         #    `tick.py` / `strategy_bridge.py` 同一个显式口径（三引擎同一张语义表，见 tick 模块头）。
         #    🔴 **任何路径都不许改成 `absent="close"`**：那会把"数据抖一下就全平"放回来
         #    （2026-10-27 实测事故），`test_exec_parity` 的 P2 就是钉这条的。
-        plans = ex.plan_orders(_exec_tgts, equity=equity, positions=positions,
-                               price_of=px, limits=limits, absent="skip")
+        plans = ex.plan_orders(_exec_tgts, equity=(_plan_equity if _plan_equity is not None else equity),
+                               positions=positions,
+                               price_of=px, limits=_sub_limits, absent="skip",
+                               legs=res.get("legs"), leverage=res.get("leverage"),
+                               pos_legs=_pos_legs)
         # W55：manage 的减档决策 → 本轮 reduce-only 单（已有同向且更大的 plan_orders 单则沿用）
         if _mg_new_trims:
             plans, _mg_trim_info = _manage_live.merge_trim_plans(
@@ -3521,11 +3595,12 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         out["allowed_symbols"] = {"n": len(allowed), "top": sorted(allowed)[:5]}
         # `round_tag` = 本根 bar 的时刻（HHMMSS）：同一根 bar 内确定性、跨 bar 唯一
         # ⇒ 不再出现"同日两轮同标的撞 cid"（DEF-20261027-23）。
-        r = ex.execute(plans, client=client, ledger=led, limits=limits,
+        r = ex.execute(plans, client=client, ledger=led, limits=_sub_limits,
                        utc_date=_utc_date(now_ms), dry_run=dry_run,
                        allowed_symbols=allowed,
                        round_tag=time.strftime("%H%M%S", time.gmtime(cur_bar_ms / 1000))
-                       if cur_bar_ms else None)
+                       if cur_bar_ms else None,
+                       pos_legs=_pos_legs, subaccount=_sub_info)
         # 🔴 `planned`（2026-10-31 加）：**本轮计划层想下几单**。
         #    没有它就分不清两种 `placed=0`：① 想下单但被拒（真故障）；
         #    ② 持仓已在目标附近、本轮无事可做（稳态，`skipped=N`）。
@@ -3764,7 +3839,7 @@ def _manage_summary(mg: Any) -> "dict | None":
     out["new_trims_n"] = len(nts)
     out["new_trims"] = [{"symbol": t.get("symbol"), "entry_time": t.get("entry_time"),
                          "close_frac": t.get("close_frac"), "scale": t.get("scale"),
-                         "note": t.get("note")} for t in nts[:10]]
+                         "note": t.get("note"), "leg": t.get("leg")} for t in nts[:10]]
     return out
 
 
@@ -3802,6 +3877,19 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
     （2026-11-13 起 `ROUND_LOG_MAX` 已提到 2000 轮 ≈125 个 4h 点 ≥ 73，窗口本身可达红档；
     水位仍然保留 —— 它是**改名/清文件/换容器**都抹不掉的那一半证据。）
     """
+    # W71 C7：`bar` 语义下 `out["targets"]` 是**本轮可执行集合**（只含当前 bar 的
+    # 决策行）；轮明细里的 `targets_full`/`targets_zero`/`targets_absent_symbols`
+    # 仍写**状态视图**（每标的最近一次声明）—— C4/C17/G5/preflight P7 都按「持仓该有
+    # 什么目标」读它；执行集合单独进 `targets_exec_full`（仅 bar 语义落，控制体量）。
+    _sem_log = out.get("semantics") or SEMANTICS_STATE
+    if _sem_log == SEMANTICS_BAR and isinstance(out.get("state_targets"), dict):
+        _view = out.get("state_targets") or {}
+        _view_absent = list(out.get("state_absent") or [])
+    else:
+        _view = out.get("targets") or {}
+        _view_absent = list((out.get("targets_absent") or {}).get("symbols") or [])
+    _levs = out.get("leverage") or {}
+    _dec_lev_max = max(_levs.values()) if isinstance(_levs, dict) and _levs else None
     rec = {
         "ts": _iso(int(time.time() * 1000)),
         "bar": _iso(cur_bar_ms) if cur_bar_ms else None,
@@ -3812,6 +3900,12 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         #    没有它就无法事后判断"这一轮的目标是按名义还是按保证金算的"——
         #    magicr5 那次"全空但全绿"正是缺这一格。
         "sizing": out.get("sizing"),
+        # W71（2026-12-28）：目标提取语义 / 有效 stale_policy / 虚拟子账户 / 决策杠杆摘要
+        "semantics": _sem_log,
+        "stale_policy": out.get("stale_policy"),
+        "subaccount": out.get("subaccount"),
+        "decision_leverage_max": _dec_lev_max,
+        "decision_leverage_n": (len(_levs) if isinstance(_levs, dict) else 0),
         "placed": len((out.get("exec") or {}).get("placed") or []),
         "rejected": len((out.get("exec") or {}).get("rejected") or []),
         "failed": len((out.get("exec") or {}).get("failed") or []),
@@ -3847,9 +3941,9 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         #      `targets_zero`   = 显式 0.0 的标的数（"策略说要平" vs "策略没表态"靠它区分）
         #      `targets_absent_symbols` = 策略没表态的标的（数据缺失/异常，本轮不动它们）
         "targets_full": {str(k): round(float(v), 8)
-                         for k, v in (out.get("targets") or {}).items()
+                         for k, v in _view.items()
                          if abs(float(v)) > 1e-9},
-        "targets_zero": sum(1 for v in (out.get("targets") or {}).values()
+        "targets_zero": sum(1 for v in _view.values()
                             if abs(float(v)) <= 1e-9),
         # 🔴 DEF-20261104-06（2026-12-01）：**显式 0 的符号清单**必须落盘。
         #    病灶：上面那行只有**计数**，于是"某只持仓到底是策略显式说了平（0.0）还是压根没表态"
@@ -3858,12 +3952,12 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         #    口径：**additive 字段**，既有键（`targets_zero` 计数）一个不动；上限 200 只
         #    （轮明细滚动 500 条，别把文件撑大；超限时 `targets_zero` 计数仍然准确）。
         "targets_zero_symbols": sorted(
-            str(k) for k, v in (out.get("targets") or {}).items()
+            str(k) for k, v in _view.items()
             if abs(float(v)) <= 1e-9)[:200],
         # W55（2026-12-27）：[:20] → [:200]（与 targets_zero_symbols 同量级）——
         # C4 要拿持仓标的是否在 absent 里判断「未表态」；feed_stale 会把整批目标置 absent，
         # 只留前 20 会把 HYPEUSDT 等挤出明细 ⇒ 误判成「该平没平」。
-        "targets_absent_symbols": ((out.get("targets_absent") or {}).get("symbols") or [])[:200],
+        "targets_absent_symbols": _view_absent[:200],
         # 🔴 C1-b（2026-12-02）：**持仓但策略完全没表态**的标的（既非显式 0、也不在 absent）。
         #    只留痕、不改行为；没有它，这类残仓在"该平没平"判据里两头都看不见
         #    （`targets_zero_symbols` 只收显式 0，`targets_absent_symbols` 只收数据异常）。
@@ -3887,6 +3981,14 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         # W55（2026-12-27）：manage(ctx) 的触发与持久化摘要（含 new_trims：symbol/entry/close_frac）
         "manage": _manage_summary(out.get("manage")),
     }
+    if _sem_log == SEMANTICS_BAR:
+        rec["targets_exec_full"] = {
+            str(k): round(float(v), 8)
+            for k, v in (out.get("targets") or {}).items()
+            if abs(float(v)) > 1e-9}
+        rec["targets_exec_zero"] = sum(
+            1 for v in (out.get("targets") or {}).values() if abs(float(v)) <= 1e-9)
+        rec["legs"] = dict(out.get("legs") or {})
     path = st / "magic_rounds.jsonl"
     prev_gross: float | None = None
     try:
@@ -3918,6 +4020,87 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
                                    src="magic", writer="live_crypto.magic")
 
 
+def prewarm_funding(*, strategy_path: str | None = None,
+                    state_dir: str | Path | None = None,
+                    symbols: list[str] | None = None,
+                    now_ms: int | None = None,
+                    batch_size: int = 20, workers: int = 4,
+                    sleep_s: float = 60.0,
+                    fetch=None) -> dict:
+    """**部署前 `funding_3d` 预热**（W71 P1-5；防 500/5min/IP 与 300s 轮预算）。
+
+    G1 是首个声明 `funding_3d` 的 live 策略；冷启动需 116 只 × 约 4 页 ≈ 464 个
+    `fundingRate` 请求，单轮跑会撞限频。本函数按 `batch_size` 分批调用
+    `funding_series`（每批落盘缓存），批间 `sleep_s`（默认 60s）⇒ 默认 20 只/批
+    ≈80 请求/批、6 批 ≈ 400 请求/5min < 500 上限。**只写 `<state>/funding_cache.parquet`
+    + `funding_meta.json`**，不碰台账/交易/容器。`fetch` 可注入（离线测试用）。
+    """
+    from .intraday import load_spec                            # noqa: PLC0415
+
+    spec = load_spec(strategy_path)
+    cols, _metrics = derived_cols_of(spec)
+    st = Path(state_dir) if state_dir is not None else _state()
+    nms = int(now_ms if now_ms is not None else time.time() * 1000)
+    now_s = int(nms // 1000)
+    out: dict[str, Any] = {"ok": True, "strategy": spec.get("name"),
+                           "state_dir": str(st), "funding_cols": cols,
+                           "need_lo_s": None, "need_hi_s": None,
+                           "batches": [], "requests": 0, "cache_rows": None,
+                           "cache": str(funding_cache_paths(st)[0])}
+    if not cols:
+        out["skipped"] = "策略没有声明 funding_<N>d 派生列 ⇒ 无需预热"
+        return out
+    span_min = int(int(spec.get("bar_ms") or 300_000) / 60_000)
+    max_days = max(int(v) for v in cols.values())
+    _days, floor_ms = _history_floor(nms)
+    if floor_ms is not None:
+        # 窗口最早 bar ≈ floor；`funding_need_seconds` 还往前要 max_days + margin
+        need_lo_s = int(floor_ms // 1000) - max_days * 86_400 - 86_400
+    else:
+        _need = live_need(spec)
+        need_lo_s = (now_s - int(_need["min_bars"]) * int((spec.get("bar_ms") or 300_000) // 1000)
+                     - max_days * 86_400 - 86_400)
+    need_hi_s = now_s + span_min * 60
+    out["need_lo_s"], out["need_hi_s"] = int(need_lo_s), int(need_hi_s)
+    syms = [str(s) for s in (symbols if symbols is not None else spec.get("symbols") or []) if s]
+    if not syms:
+        out.update(ok=False, error="没有可预热的标的（spec.symbols 为空）")
+        return out
+    st.mkdir(parents=True, exist_ok=True)
+    bs = max(1, int(batch_size))
+    batches = [syms[i:i + bs] for i in range(0, len(syms), bs)]
+    for bi, batch in enumerate(batches):
+        t0 = time.time()
+        try:
+            r = funding_series(symbols=batch, need_lo_s=int(need_lo_s),
+                               need_hi_s=int(need_hi_s), state_dir=st, now_s=now_s,
+                               fetch=fetch, env=funding_env(), workers=int(workers))
+            meta = r.get("meta") or {}
+            req = int(meta.get("fetched_requests") or 0)
+            out["requests"] += req
+            out["batches"].append({"batch": bi + 1, "symbols": len(batch),
+                                   "requests": req, "seconds": round(time.time() - t0, 1),
+                                   "seeded": len(meta.get("seeded") or []),
+                                   "skipped_covered": len(meta.get("skipped_covered") or [])})
+        except Exception as e:                                 # noqa: BLE001
+            out.update(ok=False, error=f"batch {bi + 1} 失败：{type(e).__name__}: {str(e)[:240]}")
+            out["batches"].append({"batch": bi + 1, "symbols": len(batch),
+                                   "error": str(e)[:240], "seconds": round(time.time() - t0, 1)})
+            break
+        if bi < len(batches) - 1 and float(sleep_s) > 0:
+            time.sleep(float(sleep_s))
+    try:
+        cp = funding_cache_paths(st)[0]
+        if cp.exists():
+            import pandas as _pd_pw                               # noqa: PLC0415
+            out["cache_rows"] = int(len(_pd_pw.read_parquet(cp, columns=["symbol"])))
+    except Exception as e:                                       # noqa: BLE001
+        out["cache_rows_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+    if out.get("ok") and out.get("cache_rows") is None:
+        out.update(ok=False, error="预热结束但 funding_cache.parquet 不存在/不可读（缓存未落盘）")
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="live_crypto.magic",
@@ -3941,9 +4124,30 @@ def main(argv: list[str] | None = None) -> int:
     #    `state`（缺省）= 每只标的取最近一次声明（回测口径）；`edge` = 只认本 bar 的边沿。
     ap.add_argument("--signal-semantics", default=None, choices=list(SEMANTICS),
                     help="目标提取语义：state=每只取最近一次声明（缺省，回测口径）｜"
-                         "edge=只取本 bar 边沿（信号扫描）；缺省读 ADATA_MAGIC_SIGNAL_SEMANTICS")
+                         "edge=只取本 bar 边沿（信号扫描）｜bar=只取当前 bar 决策行（严格边沿执行，"
+                         "W71 C7）；缺省读 ADATA_MAGIC_SIGNAL_SEMANTICS")
     ap.add_argument("--json", action="store_true")
+    # W71 P1-5：部署前 `funding_3d` 预热（分批 + 批间 sleep 防 500/5min/IP）
+    ap.add_argument("--prewarm-funding", action="store_true",
+                    help="只预热 funding_<N>d 缓存（<state>/funding_cache.parquet + funding_meta.json），"
+                         "不跑一轮、不下单；EXEC 无关")
+    ap.add_argument("--prewarm-batch", type=int, default=20, help="每批标的数（默认 20）")
+    ap.add_argument("--prewarm-workers", type=int, default=4, help="批内并发（默认 4）")
+    ap.add_argument("--prewarm-sleep", type=float, default=60.0, help="批间 sleep 秒（默认 60）")
     a = ap.parse_args(argv)
+
+    if a.prewarm_funding:
+        res = prewarm_funding(strategy_path=a.strategy, batch_size=a.prewarm_batch,
+                              workers=a.prewarm_workers, sleep_s=a.prewarm_sleep)
+        if a.json:
+            print(json.dumps(res, ensure_ascii=False, default=str))
+        else:
+            print(f"prewarm-funding ok={res.get('ok')} batches={len(res.get('batches') or [])} "
+                  f"requests={res.get('requests')} cache_rows={res.get('cache_rows')} "
+                  f"state={res.get('state_dir')}")
+            if res.get("error"):
+                print(f"[fail] {res['error']}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
 
     _raw = a.params if a.params is not None else os.environ.get("ADATA_CRYPTO_STRATEGY_PARAMS")
     _params: dict | None = None

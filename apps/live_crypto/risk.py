@@ -87,6 +87,12 @@ R_MARGIN = "MARGIN_EXCEEDED"
 #: 读数不是有限非负数、或账户净值不可用。它必须与"没超限"**分开**：读不到占用时
 #: 最危险的事是继续下单，所以这里是拒而不是放行。
 R_MARGIN_UNKNOWN = "MARGIN_UNKNOWN"
+#: **并发持仓标的数超上限**（W71 C6，2026-12-28 老板拍板）：`executor.execute` 在开仓前
+#: 计「当前持仓标数 + 本轮新开」；超 `max_positions` 拒开仓，减仓免检。
+R_MAX_POSITIONS = "MAX_POSITIONS"
+#: **同币多腿冲突**（W71 C1/C8，2026-12-28）：同一 symbol 现有持仓的 leg 与目标 leg 不同
+#: ⇒ fail-closed 拒单（只允许先平旧腿，不允许把新腿叠到旧仓上）。
+R_LEG_CONFLICT = "LEG_CONFLICT"
 
 #: 🔴 **离强平太近**（2026-11-04，强平观测）：`距强平距离 < 阈值`。
 #: ⚠️ 这条**只报警、不拒单** —— 强平观测是"看得见"，不是"下一道闸"（老板 2026-11-03
@@ -149,6 +155,37 @@ class RiskLimits:
     #: ⚠️ 语义提醒：**目标为 0 的平仓不吃死区**（见 `executor.plan_orders`），
     #: 否则 20U 量级的残仓永远平不掉 —— 那是"永远清不干净"，不是"省手续费"。
     deadband_ratio: float = 0.005
+    #: **并发持仓标的数上限**（W71 C6，2026-12-28 老板拍板）。`None` = 不设（旧行为）。
+    #: G1 专属档 `g1()` 缺省 4（= G1 `s2_slots=4`）；其它档只能由 `ADATA_MAX_POSITIONS`
+    #: **显式收紧**（env 只能更严；不设 = 旧行为，逐字不变）。
+    max_positions: int | None = None
+
+    @classmethod
+    def g1(cls) -> "RiskLimits":
+        """**G1 专属风控档**（W71 C4，2026-12-28 老板签字 Q2：「每决策杠杆透传，并批准
+        为 G1 设立专属风控档位 `max_leverage = 3.0`，严格限定仅对 G1 生效，不修改生产 v1
+        的默认 `max_leverage = 2.0`」）。
+
+        与保守档的**唯一差异** = `max_leverage = 3.0`（G1 的 R5 腿回测 3x）+
+        `max_positions = 4`（G1 `s2_slots=4` 的引擎侧守门）；其余限额逐项沿用保守档
+        （`equity_cap` / `max_notional` / `max_gross_ratio` / `max_margin_ratio` /
+        日亏 5% / 笔数 / 死区）。
+        **仅当活跃策略名 ∈ 白名单（缺省 `crypto_magic_w69_g1`）时才允许加载**：
+        `guard_profile("g1", env, strategy_name=...)` 对其它策略 fail-closed 抛错
+        ⇒ v1 / r5 拿不到 3x（不会因为改档位静默放宽）。
+        回滚：删掉本方法 + `from_env` 的 g1 分支（`git revert` 本行）。
+        """
+        d = cls()
+        return cls(
+            equity_cap=d.equity_cap, max_notional=d.max_notional,
+            max_gross_ratio=d.max_gross_ratio, gross_cap_enforced=d.gross_cap_enforced,
+            max_margin_ratio=d.max_margin_ratio,
+            max_leverage=3.0,
+            top_n=d.top_n, daily_loss_halt=d.daily_loss_halt,
+            max_orders_per_day=d.max_orders_per_day,
+            deadband_ratio=d.deadband_ratio,
+            max_positions=4,
+        )
 
     @classmethod
     def intraday_testnet(cls) -> "RiskLimits":
@@ -232,6 +269,8 @@ class RiskLimits:
                 f"{self.equity_cap * self.max_gross_ratio:.2f} ⇒ 单笔上限不可达")
         if self.equity_cap <= 0:
             bad.append(f"equity_cap={self.equity_cap} 必须 > 0（它是下单基数）")
+        if self.max_positions is not None and int(self.max_positions) < 1:
+            bad.append(f"max_positions={self.max_positions!r} 必须 ≥ 1（None = 不设上限）")
         # ── 保证金占用闸（老板 2026-11-03 令）──
         if not _finite(self.max_margin_ratio) or self.max_margin_ratio <= 0:
             bad.append(f"max_margin_ratio={self.max_margin_ratio!r} 必须 > 0 且有限"
@@ -257,7 +296,12 @@ class RiskLimits:
         """
         e = os.environ if env is None else env
         prof = (profile or e.get("ADATA_RISK_PROFILE") or "conservative").strip().lower()
-        d = cls.intraday_testnet() if prof == "intraday" else cls()
+        if prof == "intraday":
+            d = cls.intraday_testnet()
+        elif prof == "g1":
+            d = cls.g1()
+        else:
+            d = cls()
 
         def num(key: str, cur: float, lo: float | None = None) -> float:
             raw = e.get(key)
@@ -284,6 +328,21 @@ class RiskLimits:
         # 🔴 保证金占用闸（老板 2026-11-03 令）：env **只能把它调更严**（min 语义）。
         #    想把 1.00 放宽 → 必须改本模块缺省并走"生产约束红线"流程，改 `.env` 无效（刻意）。
         margin = num("ADATA_RISK_MAX_MARGIN_RATIO", d.max_margin_ratio, 0.0)
+        # W71 C6：`ADATA_MAX_POSITIONS`（正整数）⇒ 并发持仓标的数上限。**只许更严**：
+        # 档位已有限额（g1=4）⇒ 取 min；档位 None ⇒ 用 env 值（None = 不设，旧行为）。
+        mp_env = None
+        raw_mp = e.get("ADATA_MAX_POSITIONS")
+        if raw_mp is not None and str(raw_mp).strip() != "":
+            try:
+                mp_v = int(str(raw_mp).strip())
+            except (TypeError, ValueError):
+                mp_v = 0
+            if mp_v >= 1:
+                mp_env = mp_v
+        if d.max_positions is not None:
+            mp = min(int(d.max_positions), mp_env) if mp_env is not None else int(d.max_positions)
+        else:
+            mp = mp_env
         return cls(
             equity_cap=cap,
             max_notional=notional,
@@ -298,14 +357,37 @@ class RiskLimits:
             daily_loss_halt=num("ADATA_RISK_DAILY_LOSS_HALT", d.daily_loss_halt, 0.001),
             max_orders_per_day=int(num("ADATA_RISK_MAX_ORDERS_PER_DAY",
                                        float(d.max_orders_per_day), 1.0)),
+            max_positions=mp,
         )
 
 
-def guard_profile(profile: str, binance_env: str) -> None:
-    """`intraday` 档的 **testnet-only** 守卫（fail-closed，raise 不返回 False）。
+#: G1 专属档（`g1`）允许的活跃策略名（**写死白名单**，W71 C4，2026-12-28 老板拍板
+#: 「严格限定仅对 G1 生效，不修改生产 v1 的默认 max_leverage=2.0」）。
+#: 可用 `ADATA_RISK_G1_STRATEGY_NAMES` 追加（逗号分隔）—— 只能是 G1 后续注册件的名字，
+#: **不能**用它给别的策略开 3x（预检 P7 也会把非白名单档位判红）。
+G1_ALLOWED_STRATEGIES = ("crypto_magic_w69_g1",)
 
-    🔴 这是"放宽护栏"这件事的安全边界：5x/3.80 的额度**只存在于模拟交易**。
-    实盘（live）要跑同一策略 ⇒ 必须老板重新签字改保守档，而不是让这条路径顺手代理。
+
+def g1_allowed_strategies(env=None) -> tuple[str, ...]:
+    """`g1` 档允许的策略名（缺省 `G1_ALLOWED_STRATEGIES`；env 只能追加）。"""
+    e = os.environ if env is None else env
+    names = list(G1_ALLOWED_STRATEGIES)
+    raw = str(e.get("ADATA_RISK_G1_STRATEGY_NAMES") or "").strip()
+    if raw:
+        for x in raw.split(","):
+            x = x.strip()
+            if x and x not in names:
+                names.append(x)
+    return tuple(names)
+
+
+def guard_profile(profile: str, binance_env: str, *, strategy_name: str | None = None) -> None:
+    """风控档守卫（fail-closed，raise 不返回 False）。
+
+    * `intraday`：**testnet-only**（5x/3.80 只存在于模拟交易；实盘要跑须老板重新签字）。
+    * `g1`：**仅限 G1 策略**（W71 Q2 老板签字：为 G1 设专属档 `max_leverage=3.0`，
+      不修改 v1 默认 2.0）。`strategy_name` 不在 `g1_allowed_strategies()` ⇒ raise；
+      不给 `strategy_name`（例如非 magic 引擎/预检）⇒ 同样 raise（fail-closed）。
     """
     p = (profile or "conservative").strip().lower()
     env = (binance_env or "").strip().lower()
@@ -314,9 +396,18 @@ def guard_profile(profile: str, binance_env: str) -> None:
             f"风控档 intraday 仅限 testnet（当前 BINANCE_ENV={binance_env!r}）—— "
             "实盘要跑 5x/3.80 必须先由老板签字改保守档（ADATA_RISK_*），"
             "本函数不会静默降级到 conservative。")
+    if p == "g1":
+        allowed = g1_allowed_strategies()
+        name = str(strategy_name or "").strip()
+        if not name or name not in allowed:
+            raise RuntimeError(
+                f"风控档 g1 仅限白名单策略 {list(allowed)}（当前 strategy_name={strategy_name!r}）"
+                f" ⇒ 拒绝加载（老板 2026-12-28 签字：max_leverage=3.0 仅对 G1 生效，"
+                f"v1/r5 仍走 conservative 的 2.0；回滚：把 ADATA_RISK_PROFILE 改回 conservative）")
+        return
     if p not in ("conservative", "intraday"):
         raise RuntimeError(f"未知风控档 ADATA_RISK_PROFILE={profile!r}"
-                           "（只许 conservative | intraday）")
+                           "（只许 conservative | intraday | g1）")
 
 
 def sizing_equity(equity: float, limits: RiskLimits) -> float:
@@ -335,7 +426,8 @@ def sizing_equity(equity: float, limits: RiskLimits) -> float:
 
 
 def load_limits_for_trading(binance_env: str | None = None,
-                            profile: str | None = None) -> "RiskLimits":
+                            profile: str | None = None, *,
+                            strategy_name: str | None = None) -> "RiskLimits":
     """构造**可下单**的限额：`from_env()` + `guard_profile()` —— 三条引擎入口的**唯一落点**。
 
     🔴 为什么要有它（DEF-20261027-20）：`guard_profile()` 原先只在 `intraday.py` 一处被调用，
@@ -351,7 +443,7 @@ def load_limits_for_trading(binance_env: str | None = None,
            else os.environ.get("BINANCE_ENV") or "").strip()
     prof = (profile if profile is not None
             else os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip()
-    guard_profile(prof, env)
+    guard_profile(prof, env, strategy_name=strategy_name)
     lim = RiskLimits.from_env(profile=prof)
     # 🔴 DEF-20261031-14（2026-11-01）：**限额自洽性**是下单前的最后一道自检 ——
     #    不可达的限额（如 max_gross=3.8 配 max_leverage=2.0）等于没有这道闸，
@@ -423,10 +515,18 @@ class AccountState:
     #: 🔴 **强平观测**（2026-11-04，`account.liq_observations()` 的产物，逐标的）。
     #: **只是观测**：`evaluate()` 一个字节都不读它 ⇒ 读不到不会拒单（老板 2026-11-03 批准的范围）。
     liq: tuple[dict, ...] = ()
+    #: 🔴 **虚拟子账户口径**（W71 C9 / Q1-B，2026-12-28 老板拍板）：启用时
+    #: `equity` 与 `real_equity` 都填**虚拟权益 V**（`V = capital_cap(300) + (真实权益 − baseline)`），
+    #: 日亏 5% 与保证金闸分母随之用 V（与 300 实盘同轴）；真实账户权益照旧在
+    #: `ledger.equity` 快照与 `out["account"]` 里，不混。`None` = 旧口径（逐字不变）。
+    subaccount: dict | None = None
 
     @property
     def risk_equity(self) -> float:
-        """账户级风险（日亏）用的权益：**真实权益**优先，缺省回落 `equity`。"""
+        """账户级风险（日亏）用的权益：**真实权益**优先，缺省回落 `equity`。
+
+        ⚠️ 虚拟子账户模式下 `real_equity` 字段放的是**虚拟权益 V**（见 `subaccount` 注释）。
+        """
         return float(self.equity if self.real_equity is None else self.real_equity)
 
 
@@ -671,8 +771,11 @@ def evaluate(intent: OrderIntent, acct: AccountState, lim: RiskLimits | None = N
             "max_margin_ratio": lim.max_margin_ratio,
             "max_leverage": lim.max_leverage, "daily_loss_halt": lim.daily_loss_halt,
             "max_orders_per_day": lim.max_orders_per_day,
+            "max_positions": lim.max_positions,
         },
     }
+    if acct.subaccount is not None:
+        snap["subaccount"] = dict(acct.subaccount)
     # 只读派生：现有占用 ÷ 净值（不可算时为 None，**不补 0**）
     _den = float(acct.risk_equity or 0.0)
     snap["margin_ratio"] = (

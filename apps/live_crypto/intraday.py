@@ -419,6 +419,12 @@ def load_spec(strategy_path: str | None = None, *,
             "risk": dict(live.get("risk") or {}),
             "hold_bars": live.get("hold_bars"),
             "warmup_bars": warmup_bars,
+            # W71（2026-12-28）：可选声明（加法字段，缺省 None = 旧行为）。
+            #   capital_cap_usdt 也可由 env `ADATA_CAPITAL_CAP_USDT` 给（G1 锁定件不改，走 env）
+            "capital_cap_usdt": (live.get("capital_cap_usdt") if live.get("capital_cap_usdt") is not None else None),
+            "baseline_equity": (live.get("baseline_equity") if live.get("baseline_equity") is not None else None),
+            # 目标执行语义（C7）：`bar` = 仅当前 bar 决策行可执行；缺省走 env/state
+            "signal_semantics": (str(live.get("signal_semantics") or "").strip().lower() or None),
         }
     majors = [s.strip() for s in str(prm.get("majors", "")).split(",") if s.strip()]
     if not majors:

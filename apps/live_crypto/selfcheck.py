@@ -735,8 +735,17 @@ def _magic_entry_ms(rounds: list) -> dict:
 def _magic_target_gap(round_rec, positions, *, now_ms: int | None = None,
                       entry_ms: dict | None = None,
                       leg_life_ms: int = MAGIC_LEG_LIFE_MS,
-                      grace_ms: int = 0) -> tuple[bool, str]:
-    """纯函数（`magic_position_gap` 同源）：一轮明细 + 持仓快照 → `(ok, 叙述)`。"""
+                      grace_ms: int = 0,
+                      stale_policy: str | None = None) -> tuple[bool, str]:
+    """纯函数（`magic_position_gap` 同源）：一轮明细 + 持仓快照 → `(ok, 叙述)`。
+
+    ## W71 Q4（2026-12-28 老板批准，可回滚）
+    原判据：持仓时长 > 24h（`MAGIC_LEG_LIFE_MS`）⇒ 「超寿命仍持」判红。
+    新判据：`stale_policy=hold` 的策略（持仓型；G1 实测 47.3% 持仓段 >24h、最长 44 天）
+    **不判 24h 腿寿命红**，只保留「目标=0/缺失却仍有仓（该平没平）」等检查；
+    非 hold 策略（缺省 expire）逐位不变。回滚：把 `stale_policy` 传 None/expire，
+    或 `ADATA_SELFCHECK_C4_HOLD_LEGACY=1`（见 `_check_magic_positions`）。
+    """
     if not isinstance(round_rec, dict):
         return False, ("无法判定 magic 卡仓：**读不到轮明细**（magic_rounds.jsonl 缺失/读不懂）"
                        "—— 判据缺失 ≠ 通过")
@@ -755,6 +764,8 @@ def _magic_target_gap(round_rec, positions, *, now_ms: int | None = None,
         return True, f"无持仓快照（近 30 分钟）｜本轮目标非零 {len(nz)} 只 ⇒ 未开仓/未成交"
     no_target = [s for s in held if s not in nz and s not in absent]
     absent_held = [s for s in held if s in absent and s not in nz]
+    _pol = str(stale_policy or round_rec.get("stale_policy") or "expire").strip().lower()
+    hold_mode = (_pol == "hold")
     life = int(leg_life_ms) + max(0, int(grace_ms))
     over, unknown = [], []
     for s in held:
@@ -767,7 +778,7 @@ def _magic_target_gap(round_rec, positions, *, now_ms: int | None = None,
     parts = []
     if no_target:
         parts.append(f"**{len(no_target)} 只目标=0/缺失却仍有仓（该平没平）**：{no_target[:6]}")
-    if over:
+    if over and not hold_mode:
         parts.append("**超寿命仍持**：" + "、".join(
             f"{s} 已持 ≥{a / 3_600_000:.1f}h > 寿命 {life / 3_600_000:.1f}h" for s, a in over[:4]))
     if absent_held:
@@ -775,9 +786,13 @@ def _magic_target_gap(round_rec, positions, *, now_ms: int | None = None,
                      f"需人工确认，不算「该平没平」）：{absent_held[:6]}")
     if unknown:
         parts.append(f"{len(unknown)} 只入口时刻不可知（明细留存不够 ⇒ 不判超寿命）：{unknown[:6]}")
-    tail = (f"｜持仓 {len(held)} 只｜目标非零 {len(nz)} 只｜腿寿命 {life / 3_600_000:.1f}h"
-            f"（24h + 宽限 {max(0, int(grace_ms)) / 60_000:.0f} 分钟）")
-    if no_target or over:
+    tail = (f"｜持仓 {len(held)} 只｜目标非零 {len(nz)} 只｜"
+            + (f"stale_policy=hold ⇒ 不判 24h 腿寿命（W71 Q4）"
+               if hold_mode else
+               f"腿寿命 {life / 3_600_000:.1f}h（24h + 宽限 {max(0, int(grace_ms)) / 60_000:.0f} 分钟）"))
+    if hold_mode and over:
+        tail += f"（⚠️ {len(over)} 只 >24h：hold 口径正常，仅记录：{[s for s, _ in over[:4]]}）"
+    if no_target or (over and not hold_mode):
         return False, "；".join(parts) + tail
     if absent_held:
         return True, "；".join(parts) + tail + "（⚠️ 有未表态持仓，建议人工确认）"
@@ -824,9 +839,18 @@ def _check_magic_positions(state_dir: Path, con, *, now_ms: int | None = None) -
     bars = sorted({_ms_of(r.get("bar")) for r in rounds if _ms_of(r.get("bar"))})
     diffs = [b - a for a, b in zip(bars, bars[1:]) if b > a]
     bar_ms = int(min(diffs)) if diffs else 0
+    # W71 Q4：hold 策略不判 24h 腿寿命（回滚：ADATA_SELFCHECK_C4_HOLD_LEGACY=1 ⇒ 按 expire 判）
+    _pol = ""
+    for _r in reversed(rounds):
+        if isinstance(_r, dict) and _r.get("stale_policy"):
+            _pol = str(_r.get("stale_policy")).strip().lower()
+            break
+    if (os.environ.get("ADATA_SELFCHECK_C4_HOLD_LEGACY") or "").strip() == "1":
+        _pol = "expire"
     ok, det = _magic_target_gap(rounds[-1] if rounds else None, pos, now_ms=now_ms,
                                entry_ms=_magic_entry_ms(rounds),
-                               grace_ms=MAGIC_LEG_GRACE_BARS * bar_ms)
+                               grace_ms=MAGIC_LEG_GRACE_BARS * bar_ms,
+                               stale_policy=(_pol or None))
     return ok, (f"magic {det}（轮明细 {len(rounds)} 条｜"
                 f"快照 {locals().get('latest') or since}{locals().get('stale_note') or ''}｜"
                 f"bar {bar_ms / 60_000:.0f} 分钟 ⇒ 宽限 {MAGIC_LEG_GRACE_BARS} 根）")
@@ -1032,6 +1056,21 @@ def _idle_check(state_dir: Path, *, now_ms: int, spec: dict | None = None,
         return {"ok": False, "level": "fail", "points": None,
                 "detail": "magic 引擎在跑但 magic_rounds.jsonl 读不懂 ⇒ 无法判定空转（不许静默放过）"}
 
+    # 🔴 W71 Q4（2026-12-28 老板批准，可回滚）：`stale_policy=hold` + 4h 低频策略
+    #    （G1：回测最长交易间隔 13.0 天 = 78 个 4h 点 > 红线 73）⇒ **空窗只告警不判红**；
+    #    独立硬判据（planned>0 但 placed==0）与数据面检查（C7/C9/data_plane）原样保留。
+    #    回滚：`ADATA_SELFCHECK_HOLD_IDLE_STRICT=1`（恢复严格 35/73 判红）。
+    _pol_eff = ""
+    for _r in reversed(recs or []):
+        if isinstance(_r, dict) and _r.get("stale_policy"):
+            _pol_eff = str(_r.get("stale_policy")).strip().lower()
+            break
+    if not _pol_eff:
+        _pol_eff = str(spec.get("stale_policy") or "expire").strip().lower()
+    _hold_lowfreq = (bool(recs) and _pol_eff == "hold"
+                     and int(point_ms) >= 4 * 3_600_000
+                     and (os.environ.get("ADATA_SELFCHECK_HOLD_IDLE_STRICT") or "").strip() != "1")
+
     from datetime import datetime as _dt                            # noqa: PLC0415
 
     def _ts_ms(r: dict) -> int | None:
@@ -1080,6 +1119,12 @@ def _idle_check(state_dir: Path, *, now_ms: int, spec: dict | None = None,
                    f"改按 {ext['src']} 算 **{int(pts)}** 点（点宽 {point_min:g} 分钟/点，"
                    f"来源 {point_src}｜黄 {warn_points:g} / 红 {red_points:g}）{tail_note}")
             if pts >= red_points:
+                if _hold_lowfreq:
+                    return {"ok": True, "level": "warn", "points": pts, "point_ms": point_ms,
+                            "detail": ("⚠ **黄** " + det + " ⇒ 超过 35/73 红线，但 "
+                                       "stale_policy=hold 且 4h 低频 ⇒ **不判红**"
+                                       "（W71 Q4，老板 2026-12-28 批准；"
+                                       "回滚 ADATA_SELFCHECK_HOLD_IDLE_STRICT=1）")}
                 return {"ok": False, "level": "fail", "points": pts, "point_ms": point_ms,
                         "detail": det + " ⇒ **超过过去一年最长空窗**（11-08 基线最长 72 点）⇒ "
                                          "查 ADATA_CRYPTO_EXEC 是否被关 / 目标解析是否死住"}
@@ -1165,6 +1210,12 @@ def _idle_check(state_dir: Path, *, now_ms: int, spec: dict | None = None,
                     "⇒ 更长的空窗只能由水位/台账补齐"
                     + (f"（{ext['note']}）" if ext["note"] else "")))
     if points >= red_points:
+        if _hold_lowfreq:
+            return {"ok": True, "level": "warn", "points": points, "point_ms": point_ms,
+                    "detail": ("⚠ **黄** " + body + " ⇒ 超过 73 红线，但 stale_policy=hold 且 4h 低频"
+                               " ⇒ **空窗不判红**（W71 Q4，老板 2026-12-28 批准；独立硬判据"
+                               "「planned>0 但 placed==0」与数据面检查照旧；"
+                               "回滚 ADATA_SELFCHECK_HOLD_IDLE_STRICT=1）")}
         return {"ok": False, "level": "fail", "points": points, "point_ms": point_ms,
                 "detail": (body + f" ⇒ **超过过去一年最长空窗**（11-08 基线最长 72 点）⇒ "
                                    f"查 ADATA_CRYPTO_EXEC 是否被关 / 目标解析是否死住 / "
