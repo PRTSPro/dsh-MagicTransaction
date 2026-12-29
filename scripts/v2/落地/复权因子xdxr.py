@@ -38,6 +38,23 @@ T3b · 落地_复权因子xdxr(免费源自算)
 
 判据侧（同批交付）：`落地前门禁.py --xdxr-reconcile` 改成**因子跳变 × 事件表逐日对账**，
 阈值 5% → **0.05%**（噪声底实测：0.05% 与 1e-5 同为 72 起 ⇒ 再降不再增），窗口内零容忍、rc 可红。
+
+## 🔴 2026-12-29：源侧会改口 + 重整转增的专用参考价
+
+`000610.SZ` 2026-12-28（法院裁定重整，资本公积转增 10转14.6，转增股票全部给重整投资人/债权人、
+不向原出资人分配）：
+- 12-24/25 的通达信快照里有 `category=1`（除权除息，songzhuangu=14.6）；**除权日 12-28 17:27 的
+  响应里该记录消失**，只剩 `category=9`（转配股上市）与 `15`（tdxpy 未映射）⇒ 当轮 ev_new 少这一条，
+  因子不跳，而事件表是**并集**仍留在册 ⇒ `--xdxr-reconcile` 反向红（`因子×1.0（有事件却不跳变）`）。
+  ⇒ `mode_extend` 现在用 `union_events_for_days()` 把**事件并集表**里 work_days 内当轮没返回的事件补齐。
+- 这类事件的除权参考价按**交易所专用公式**（公告 2026-97 号 / 华泰联合专项意见）：官方 = **5.20 元**，
+  常规送转公式算成 6.51/2.46 = 2.65（错）⇒ 因子会跳到 7.41（错）。
+  ⇒ 官方公布过参考价的事件登记 `_state\xdxr\特殊除权参考价.json`（带公告出处），
+  因子跳变比 = 前收 / 官方参考价（`load_ex_ref_overrides()`；坏表 fail-closed，不静默退回常规公式）。
+  本次 000610.SZ@20261228：3.017 × 6.51/5.20 = **3.7770519…**（后复权 12-28 = 21.604737，较前收 +10.0%，
+  与 12-28 一字涨停 5.72 / 参考价 5.20 = +10% 一致）。
+  ⚠️ 会计层（`ca.rs`）仍按事件表 send_per_share=1.46 当送转消费 —— 本条本次只修**因子**，
+  回测会计层对这个特殊事件的送转处理未改（见交付报告"未验证"）。
 """
 # ── stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）─────────────────────────
 # Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，打印 ✓/✗/⚠ 会
@@ -86,6 +103,69 @@ STATE_DIR = ROOT / "_state" / "xdxr"
 LEDGER_PATH = STATE_DIR / "取数台账.json"
 LEDGER_KEEP_RUNS = 30       # 只留最近 N 轮（台账不许无界膨胀）
 LEDGER_KEEP_NAMES = 200     # 每轮失败点名上限（只截断点名长度，不截断计数）
+
+# ── 特殊除权参考价（2026-12-29 加）───────────────────────────────────────────
+# 常规除权公式对「重整资本公积转增」这类交易所按**专用公式**调整开盘参考价的情形算不对。
+# 实例 000610.SZ 2026-12-28：重整计划 10转14.6，转增股票全部用于引入重整投资人和清偿债务
+# （不向原出资人分配）⇒ 官方开盘参考价 5.20 元（公司公告 2026-97 号、华泰联合专项意见
+# 2026-12-28）。常规公式得 6.51/2.46 = 2.65 ⇒ 因子会跳到 7.41（错）。正确跳变比 = 前收/官方参考价。
+# 官方公布过除权（息）参考价的事件登记于此（**人工登记、须带出处**；查不到就不登记，别猜）。
+EX_REF_OVERRIDE_PATH = STATE_DIR / "特殊除权参考价.json"
+
+
+def load_ex_ref_overrides(path=None) -> dict:
+    """{(ts_code, ex_date): ex_ref_price} = 官方公布的除权（息）参考价。
+
+    文件缺失 ⇒ {}；文件存在但坏 ⇒ 抛 ValueError（fail-closed：坏掉的覆盖表若静默退回
+    常规公式，就是**悄悄算错**——宁可不跑）。
+    """
+    p = Path(path) if path else EX_REF_OVERRIDE_PATH
+    if not p.exists():
+        return {}
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"特殊除权参考价登记表读不了：{p} —— {e}") from e
+    out = {}
+    for it in doc.get("items") or []:
+        code, ed, px = it.get("ts_code"), it.get("ex_date"), it.get("ex_ref_price")
+        if not code or not ed or not px or float(px) <= 0:
+            raise ValueError(f"特殊除权参考价条目缺字段/非正：{it}")
+        out[(str(code), str(ed))] = float(px)
+    return out
+
+
+def union_events_for_days(work_days, *, xdxr_dir=None) -> dict:
+    """从事件表并集（fact/xdxr）取 work_days 内的事件：{ts_code: {ex_date: ev-dict}}。
+
+    为什么必须（2026-12-29，000610.SZ@20261228）：源侧会在**除权日当天**撤回已公告的
+    除权除息记录（12-24/25 快照有 cat=1 songzhuangu=14.6；12-28 17:27 的响应只剩 cat=9/15）
+    ⇒ 只信当轮取数，因子会出现「事件在、却不跳」。事件表是**并集语义**（只多不错，见
+    `_write_events`），故并集可作当轮事件的补漏来源。
+    """
+    d = Path(xdxr_dir) if xdxr_dir else XDXR_DIR
+    out: dict = {}
+    if not work_days:
+        return out
+    wd = set(work_days)
+    for y in sorted({w[:4] for w in work_days}):
+        f = d / f"{y}.parquet"
+        if not f.exists():
+            continue
+        try:
+            df = pd.read_parquet(f)
+        except Exception as e:  # noqa: BLE001
+            raise ValueError(f"事件并集表读不了：{f} —— {e}") from e
+        df = df[df["ex_date"].astype(str).isin(wd)]
+        for r in df.itertuples(index=False):
+            out.setdefault(r.ts_code, {})[str(r.ex_date)] = {
+                "category": int(r.category),
+                "fenhong": float(r.div_per_share) * 10.0,
+                "songzhuangu": float(r.send_per_share) * 10.0,
+                "peigu": float(r.pei_per_share) * 10.0,
+                "peigujia": float(r.pei_price),
+            }
+    return out
 
 
 # ── 统一日志（2026-10-12 接入）：人读输出照旧走下面那个 print，同一条同时落盘 logs\
@@ -614,6 +694,32 @@ def mode_extend(重算自: str | None = None):
     log(f"基线后有除权事件的标的 {len(ev_new)} 只；取数 ok={st['ok']} 空={st['empty']} "
         f"失败={st['failed']}（重取 {st['retried']}）")
 
+    # ── 特殊除权参考价覆盖（2026-12-29）：官方公布除权参考价的事件优先（普通公式不适用）
+    try:
+        ex_ref_override = load_ex_ref_overrides()
+    except ValueError as e:
+        log(f"rejected: {e}")
+        _ledger_write(st, rc=1, extra={"phase": "override_bad"})
+        return 1
+
+    # ── 事件并集补漏（2026-12-29）：源侧会在除权日当天撤回已公告的除权记录
+    #    （000610.SZ@20261228 实测）⇒ 只信当轮取数会让因子不跳、而事件并集仍在 ⇒ 对账红。
+    #    事件表是并集语义（只多不错），故用它补上 work_days 内当轮没返回的事件。
+    try:
+        union_ev = union_events_for_days(work_days)
+    except ValueError as e:
+        log(f"rejected: {e}")
+        _ledger_write(st, rc=1, extra={"phase": "union_events_bad"})
+        return 1
+    n_union_added = 0
+    for c, byday in union_ev.items():
+        for ed, ev in byday.items():
+            if ed not in ev_new.get(c, {}):
+                ev_new.setdefault(c, {})[ed] = ev
+                n_union_added += 1
+    if n_union_added:
+        log(f"  事件并集补漏：+{n_union_added} 条（源侧当轮未返回、事件表在册）")
+
     # 受影响标的的前收:腾讯日线
     prev_close = {}
     # 🔴 2026-10-05 review ASHARE-PIPE-02：已知有除权事件却拿不到前收 ⇒ 该日 factor 常量携带、
@@ -679,7 +785,9 @@ def mode_extend(重算自: str | None = None):
             if c in ev_new and d in ev_new[c]:
                 pc = prev_close.get((c, d))
                 if pc:
-                    ratio = event_ratio(ev_new[c][d], pc)
+                    # 有官方参考价登记 ⇒ 用它（重整转增等专用公式，常规公式算不对）
+                    _ov = ex_ref_override.get((c, d))
+                    ratio = (pc / _ov) if _ov else event_ratio(ev_new[c][d], pc)
                     if ratio:
                         factor = factor * ratio
                         n_jump += 1
@@ -742,6 +850,8 @@ def mode_extend(重算自: str | None = None):
     _ledger_write(st, rc=1 if missing_pc else 0,
                   extra={"phase": "extend", "work_days": [work_days[0], work_days[-1]],
                          "jumps": n_jump, "missing_pc": len(missing_pc),
+                         "union_added": n_union_added,
+                         "ex_ref_override": len(ex_ref_override),
                          "events_written": events_info})
     if missing_pc:
         log(f"rejected: {len(missing_pc)} 个除权事件拿不到前一交易日收盘价（factor 会常量携带、"
@@ -954,6 +1064,27 @@ def _self_test() -> int:
             abs(event_ratio({"category": 1, "fenhong": 10.0}, 10.0) - 10.0 / 9.0) < 1e-12)
         chk("⑦b 非除权类 ⇒ None", event_ratio({"category": 9}, 10.0) is None)
 
+        # ⑦c~⑦e 特殊除权参考价（2026-12-29，000610.SZ@20261228：重整转增专用公式给 5.20）
+        tmpf = Path(tempfile.mkdtemp(prefix="xdxr_exref_"))
+        try:
+            op = tmpf / "特殊除权参考价.json"
+            chk("⑦c 登记表不存在 ⇒ 空表（不报错）", load_ex_ref_overrides(op) == {})
+            op.write_text(json.dumps({"items": [
+                {"ts_code": "000610.SZ", "ex_date": "20261228", "ex_ref_price": 5.20}]},
+                ensure_ascii=False), encoding="utf-8")
+            ov = load_ex_ref_overrides(op)
+            chk("⑦d 覆盖价 = 6.51/5.20 = 1.2519…（≠ 常规公式 6.51/2.65 = 2.4566）",
+                ov.get(("000610.SZ", "20261228")) == 5.20
+                and abs(6.51 / ov[("000610.SZ", "20261228")] - 1.2519230769230768) < 1e-9)
+            op.write_text("{bad json", encoding="utf-8")
+            try:
+                load_ex_ref_overrides(op)
+                chk("⑦e 坏登记表 ⇒ 抛错（fail-closed）", False)
+            except ValueError:
+                chk("⑦e 坏登记表 ⇒ 抛错（fail-closed）", True)
+        finally:
+            shutil.rmtree(tmpf, ignore_errors=True)
+
         # ⑧ 事件表写入：并集 + **keep=last**（重取必须能改正已写下的行）+ 幂等
         # ⚠️ **每一处调用都必须带 out_dir**（临时目录）：自检绝不许碰生产事实层 ——
         #    2026-10-18 首版漏传一次，把 2 行假夹具写进了 `fact/xdxr/2025|2026.parquet`
@@ -974,6 +1105,15 @@ def _self_test() -> int:
             r3 = _write_events([("600002.SH", "20261016", 1, 0.5, 0.0, 0.0, 0.0)], out_dir=tmp)
             chk("⑧c 幂等（同一批重写不增行）", r3["rows"] == 1, r3)
             chk("⑧d 空列表不写盘", _write_events([], out_dir=tmp)["rows"] == 0)
+
+            # ⑦f~⑦g 事件并集补漏（源侧撤回事件时用；复用上面同一临时事件表，绝不碰生产目录）
+            _write_events([("000610.SZ", "20261228", 1, 0.0, 1.46, 0.0, 0.0)], out_dir=tmp)
+            u = union_events_for_days(["20261228"], xdxr_dir=tmp)
+            chk("⑦f 并集补漏：send 归一回每10股=14.6 / cat=1",
+                abs(u["000610.SZ"]["20261228"]["songzhuangu"] - 14.6) < 1e-9
+                and u["000610.SZ"]["20261228"]["category"] == 1, u)
+            chk("⑦g 窗口外的日子不取（无该日事件）",
+                "000610.SZ" not in union_events_for_days(["20261229"], xdxr_dir=tmp))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
