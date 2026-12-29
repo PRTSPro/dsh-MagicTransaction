@@ -365,7 +365,10 @@ class RiskLimits:
 #: 「严格限定仅对 G1 生效，不修改生产 v1 的默认 max_leverage=2.0」）。
 #: 可用 `ADATA_RISK_G1_STRATEGY_NAMES` 追加（逗号分隔）—— 只能是 G1 后续注册件的名字，
 #: **不能**用它给别的策略开 3x（预检 P7 也会把非白名单档位判红）。
-G1_ALLOWED_STRATEGIES = ("crypto_magic_w69_g1",)
+#: W78（2026-12-29，老板 10:37 CST 裁决）：A2 正式登记为 v2 4h 上线候选件（sha 4862f991…，
+#: 与 G1 同族同口径的 trim_at=4.0% / 4h-only 版本）⇒ 追加其名；G1 原件保留在册（影子/历史用）。
+#: 回滚：删掉 `"crypto_magic_w77_a2"` 这一项（`git revert` 本行）。
+G1_ALLOWED_STRATEGIES = ("crypto_magic_w69_g1", "crypto_magic_w77_a2")
 
 
 def g1_allowed_strategies(env=None) -> tuple[str, ...]:

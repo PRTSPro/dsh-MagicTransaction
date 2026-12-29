@@ -189,6 +189,8 @@ def test_r1_profile() -> None:
     ck("R1h g1 档 + v1 策略名 ⇒ 抛错（fail-closed）", ok_raised)
     R.guard_profile("g1", "testnet", strategy_name="crypto_magic_w69_g1")
     ck("R1i g1 档 + G1 策略名 ⇒ 放行", True)
+    R.guard_profile("g1", "testnet", strategy_name="crypto_magic_w77_a2")
+    ck("R1k g1 档 + W78 A2 正式候选件策略名 ⇒ 放行", True)
     ck("R1j v1 走 conservative 仍 2.0",
        R.load_limits_for_trading("testnet", "conservative",
                                  strategy_name="crypto_magic_isoI_momo_v1").max_leverage == 2.0)

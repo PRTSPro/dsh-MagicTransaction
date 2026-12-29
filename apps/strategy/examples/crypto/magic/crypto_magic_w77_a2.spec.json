@@ -1,0 +1,753 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_magic_w77_a2",
+    "status": "registered",
+    "date": "2026-12-29",
+    "code_sha256": "4862f99169d96143047e195d548a2895155bd606e3dc1c052b478f6dd346ea8e",
+    "note": "老板 2026-12-29 10:37 CST 裁决：正式采用 A2（4h-only 离散确认 + trim_at=4.0%，剔除 23:59:59 日结钩子）作为最终上线候选件，淘汰 B1/B2 触价方案，取消 live 的 23:59:59 补丁；登记为正式 v2 4h 上线候选件并锁定 sha256。文件字节 = 工作区\\w77_g1_trim_calib_20261229\\crypto_magic_w77_a2.py（未改任何字节）；G1 原件（f0dda7c7…）保持不动；v1/r5 未动。"
+  },
+  "logic": "单账户多腿 4h 目标权重策略（W69 G1 的锁定件 + W77 A2 改动）：① ISOI 腿 = W63 v1 的 4h 拥挤度反向/绝对动量状态机（`_machine`，参数 long_enter / long_exit / short_enter_lsr / new_exit_lsr …；标的池固定 5 + 浮动 5，浮动槽按 qv20 名次轮换、季度 PIT 候选池，weight_base 0.15/0.18 × 波动率缩放 K（vt_lo 0.5 / vt_hi 1.35））；② R5 腿 = 模板 SQL 的四腿（sh/lb/panic/ub）按 frac×leverage 折算成目标权重（`_render`）；③ 两源共用 s2 4 槽调度（同币互斥、ISOI 优先、新仓只能从目标 0→非零/翻向边沿进入、满槽边沿作废），每个开仓边沿都要过 300USDT 保守精度闸 `_feasible(sym, close4h, h2_slot_usdt=45)` （3×min_open_qty(px)×px ≤ 45）；④ 决策带显式 leg（iso / r5），manage() 只在 4h 整数事件（ctx.today 为完整时间戳）对 iso 腿做浮盈 ≥ trim_at(4.0%) 的一次性 1/3 减档（trim_frac=0.3333333333）；ctx.today 为纯日期（equity.date 日结事件）时 manage 直接 return ⇒ 23:59:59 钩子剔除（W77 A2）。资本口径：capital=300 USDT、单账户最多 4 持仓、杠杆 2x/3x（逐决策 leverage 列）。",
+  "entry": [
+    "ISOI 腿（多头）：`lsr_pct <= long_enter(0.15)` 且观测 ≥ min_obs(600) 且在交易池/活跃池内 （pool_mode=1 → 池轮动 `_pool_rot_qv` 用 qv_enter_rank=5 / qv_exit_rank=10）；目标权重 = weight(0.15) 或 weight_bear(0.18) / weight_float(0.18) × K（vt_on=1，60 日波动缩放 0.5~1.35）× iso_scale",
+    "ISOI 腿（空头）：`lsr_pct >= new_enter_lsr(0.85)` 且观测 ≥ min_obs；short_mode=1 时叠加 short_atr_max(0.0592)/short_btc_ret24_max(0.05)/short_btc_ma_max(0.10) 等闸；上行市要求连续 short_dwell(3) 根确认、短均线跌破时第一根即可（short_dwell_regime）",
+    "R5 腿（模板 SQL）：sh 腿 `ret5 >= sh_rally_th(0.15)` 且 close < MA(sh_ma_win=300) 且 qv20 ≥ sh_qv_min(1e8) 且 rn ≥ sh_min_rn(2400)；lb 腿 `(MA20−2.0×SD20)/close ≥ lb_ratio_min(1.05)` 且 funding_3d ≤ lb_funding_max(0.0008)；panic 腿 单根 ≤ pn_r1_th(−0.08) 或 3 根 ≤ pn_r3_th(−0.12)；ub 腿 `(MA20+2.0×SD20)/close ≤ ub_ratio_max(0.95)` 且成交额 ≥ 3.0×60 均额且市场宽度 ≥ ub_breadth_min(0.2)；按 leg 开关与 prio 取每 (标的,bar) 一条；目标 = frac×leverage（乘 fusion_r5_scale）",
+    "共享 s2 4 槽调度（s2_slots=4）：仅当目标从 0→非零或方向翻转的边沿才接受新仓；同币互斥；同 bar 多候选按 ISOI 优先 → 目标权重绝对值降序 → 代码字典序；满槽边沿作废；s2_gate=1 时遇 BTC 日收益 ≤ s2_gate_ret(−0.03) 或 60 根波动 ≥ s2_gate_vol(0.5) 的风险日不接受新开仓",
+    "300USDT 精度闸：每个开仓边沿按决策时刻 4h close 调 `_feasible(sym, px, h2_slot_usdt=45)`（3×min_open_qty(px)×px ≤ 45，min_open_qty 取 minQty 与 MIN_NOTIONAL/px 的较大者，常数 FILT 来自 300usdt_filter_rules.json）；不过闸边沿丢弃并计数（gated_iso / gated_r5）"
+  ],
+  "exit": [
+    "ISOI 腿（多头）：`lsr_pct >= long_exit(0.55)` 或价格逆向 ≥ long_atr_mult(2.5)×ATR14 / 掉出交易池；信号目标 0 ⇒ 决策 weight≈1e-6 的 `sig:close` 行（reduce_only）",
+    "ISOI 腿（空头）：`lsr_pct <= new_exit_lsr(0.65)` 或逆向 ≥ new_atr_mult(2.5)×ATR14；short_bounce_k/short_ma_gate 等默认关；同样以 sig:close 行表达",
+    "R5 腿（sh 腿）：9% 价格目标（sh_target 0.09）、20% 止损（sh_stop 0.20）或持有 ≥ sh_hold_bars(40) 根；lb 腿：收盘回到 MA20 上方（游程状态机）或 20% 止损（lb_stop 0.20）；panic 腿：≤ pn_hold_bars(3) 根或 pn_stop(0.20) 止损（扫描 3 根）；ub 腿：回 MA20 下方 / ≥ ub_hold_bars(4) 根 / ub_stop(0.20) 止损",
+    "manage() 浮盈减档（仅 iso 腿）：ctx.today 为完整时间戳（4h 事件）时，持仓浮盈 ≥ trim_at(0.04) 且该（标的, entry_time）未减过 ⇒ ctx.reduce(trim_frac=1/3, reason='trim 0.3333')，只减一次；ctx.today 为纯日期（日结事件）直接 return ⇒ **23:59:59 不入档**（W77 A2 与 G1 的唯一逻辑差）"
+  ],
+  "params": {
+    "weight": {
+      "type": "float",
+      "default": 0.15,
+      "desc": "固定 5 的标准开仓目标权重（MA 非空头排列时）。2 倍名义，单笔保证金 7.5%"
+    },
+    "weight_bear": {
+      "type": "float",
+      "default": 0.18,
+      "desc": "MA7<MA21<MA60（空头排列）时的目标权重，2.4 倍名义。与上一代 trimw 一致"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "保证金效率档，不改名义额（名义由 weight 决定）"
+    },
+    "trim_at": {
+      "type": "float",
+      "default": 0.04,
+      "desc": "浮盈减档触发线（浮动收益率）：4.0%（W77 A2；G1 原为 2.17%）。只需 4h 整数事件（manage 在 ctx.today 为纯日期（日结事件）时直接 return）。"
+    },
+    "trim_frac": {
+      "type": "float",
+      "default": 0.3333333333,
+      "desc": "减档一次性平掉的份额 = 1/3；每笔只减一次（manage 的 trimmed 集合跨事件持久）。"
+    },
+    "momo_on": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "1 = 开启动量腿（第三腿）；0 = 关（等价于 Magic ISOI v1）"
+    },
+    "momo_enter": {
+      "type": "float",
+      "default": 0.5,
+      "desc": "动量腿入场门槛：过去 momo_lb 根涨幅 > 该值才做多"
+    },
+    "momo_hold": {
+      "type": "int",
+      "default": 18,
+      "desc": "动量腿持有根数上限（18 根 = 3 天），到期无条件平仓"
+    },
+    "momo_pos": {
+      "type": "int",
+      "default": 5,
+      "desc": "动量腿同时持仓槽位上限"
+    },
+    "momo_weight": {
+      "type": "float",
+      "default": 0.0225,
+      "desc": "动量腿单槽目标名义权重（0.0225 = iso 单笔 0.15 的 15%）"
+    },
+    "momo_lb": {
+      "type": "int",
+      "default": 30,
+      "desc": "动量涨幅回看根数（30 根 = 5 天）"
+    },
+    "iso_scale": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "原有两腿的权重缩放（1.0 = 不动；<1 = 给动量腿让出资金）"
+    },
+    "lookback": {
+      "type": "int",
+      "default": 720,
+      "desc": "季度排除评分的回看根数（4h 根）。720 根 = 120 天"
+    },
+    "exclude_n": {
+      "type": "int",
+      "default": 1,
+      "desc": "每季度从 score<0 的标的里排除几只（只禁新开仓，不强制平仓）"
+    },
+    "short_enter_lsr": {
+      "type": "float",
+      "default": 0.8,
+      "desc": "旧空腿（short_mode=0/2 时才用）的 LSR 分位下限"
+    },
+    "short_enter_oi": {
+      "type": "float",
+      "default": 0.85,
+      "desc": "旧空腿的 OI 分位下限"
+    },
+    "short_require_oi_chg": {
+      "type": "bool",
+      "default": true,
+      "desc": "旧空腿是否要求 OI 24h 变化为正"
+    },
+    "short_atr_max": {
+      "type": "float",
+      "default": 0.0592,
+      "desc": "旧空腿闸：ATR 占比上限（波动过高不做）"
+    },
+    "short_btc_ret24_max": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "旧空腿闸：BTC 24h 涨幅上限"
+    },
+    "short_btc_ma_max": {
+      "type": "float",
+      "default": 0.1,
+      "desc": "旧空腿闸：BTC 距 300 根均线偏离上限"
+    },
+    "vt_on": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "波动率目标化开关（1 = 开）。k(t)=clip(ref/vol60, vt_lo, vt_hi) 乘到 weight 上"
+    },
+    "vt_win": {
+      "type": "float",
+      "default": 60.0,
+      "desc": "波动率目标化的波动窗口（UTC 日）"
+    },
+    "vt_lo": {
+      "type": "float",
+      "default": 0.5,
+      "desc": "k(t) 下界"
+    },
+    "vt_hi": {
+      "type": "float",
+      "default": 1.35,
+      "desc": "k(t) 上界。超过 1.35 会让 manage 两遍管线不收敛（实测）"
+    },
+    "short_mode": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "空腿形态：0=旧空腿、1=新空腿（拥挤度做空，本版）、2=两条取并集"
+    },
+    "new_enter_lsr": {
+      "type": "float",
+      "default": 0.85,
+      "desc": "新空腿（拥挤度做空）的 LSR 分位入场线"
+    },
+    "new_exit_lsr": {
+      "type": "float",
+      "default": 0.65,
+      "desc": "新空腿的 LSR 分位出场线。0.65 = 拥挤度一散就撤（上一代 0.60）"
+    },
+    "new_atr_mult": {
+      "type": "float",
+      "default": 2.5,
+      "desc": "新空腿硬止损 = 入场价 + k*ATR14"
+    },
+    "er_win": {
+      "type": "float",
+      "default": 120.0,
+      "desc": "（研究遗留）ER 状态池的窗口；pool_mode=1 时不参与"
+    },
+    "er_enter": {
+      "type": "float",
+      "default": 0.2,
+      "desc": "（研究遗留）ER 状态池入场阈值"
+    },
+    "er_exit": {
+      "type": "float",
+      "default": 0.12,
+      "desc": "（研究遗留）ER 状态池出场阈值"
+    },
+    "qv_min": {
+      "type": "float",
+      "default": 10000000.0,
+      "desc": "浮动槽候选的流动性地板（qv20 绝对值，USD/4h 根）"
+    },
+    "n_active": {
+      "type": "float",
+      "default": 10.0,
+      "desc": "交易池目标标的数（固定 5 + 浮动 5）"
+    },
+    "pool_check": {
+      "type": "float",
+      "default": 0.5,
+      "desc": "活跃池自检档位：0=关、0.5=报分布+三条硬闸、1=严格要求恒等于 n_active"
+    },
+    "pool_fill": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "（研究遗留）浮池是否恒补满；本版为 0"
+    },
+    "pool_mode": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "浮动池选币口径：0=ER 状态、1=qv20 名次（本版）、3=edge 评分"
+    },
+    "qv_enter_rank": {
+      "type": "float",
+      "default": 5.0,
+      "desc": "浮动槽入场名次（在当季备选池内排，越小越严）"
+    },
+    "qv_exit_rank": {
+      "type": "float",
+      "default": 10.0,
+      "desc": "浮动槽在位保留名次（跌出即换）"
+    },
+    "qv_margin": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "替换保证金：新人 qv20 需达到最差在位者的倍数才顶替"
+    },
+    "vt_core": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "波动率目标化的参考篮子：0=全部标的、1=核心 10 币"
+    },
+    "pool_exit": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "掉出池是否强制平仓：1=是（状态机复位）、0=只闸新开仓"
+    },
+    "weight_float": {
+      "type": "float",
+      "default": 0.18,
+      "desc": "浮动槽单笔权重（独立于固定 5）。本版 0.18"
+    },
+    "cand_roll": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "备选池是否按季度滚动刷新（1=开）"
+    },
+    "cand_n": {
+      "type": "float",
+      "default": 30.0,
+      "desc": "备选池规模"
+    },
+    "cand_win_bars": {
+      "type": "float",
+      "default": 1080.0,
+      "desc": "备选池排序窗口（4h 根）：1080 = 6 个月"
+    },
+    "cand_min_bars": {
+      "type": "float",
+      "default": 500.0,
+      "desc": "备选池入选要求窗口内最少 4h 根数（防新币数据不足）"
+    },
+    "cand_every_m": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "备选池刷新间隔（月）：3=季度"
+    },
+    "edge_min": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "（研究遗留）pool_mode=3 时的 edge 评分门槛"
+    },
+    "long_enter": {
+      "type": "float",
+      "default": 0.15,
+      "desc": "多头入场：LSR 分位 <= 该值（拥挤度反向做多）"
+    },
+    "long_exit": {
+      "type": "float",
+      "default": 0.55,
+      "desc": "多头出场：LSR 分位 >= 该值"
+    },
+    "long_atr_mult": {
+      "type": "float",
+      "default": 2.5,
+      "desc": "多头硬止损 = 入场价 - k*ATR14"
+    },
+    "new_require_oi": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "新空腿是否额外要求 OI 分位门槛（0=关，实测与出场线不叠加）"
+    },
+    "new_oi_min": {
+      "type": "float",
+      "default": 0.9,
+      "desc": "新空腿 OI 分位门槛"
+    },
+    "new_require_oi_chg": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "新空腿是否要求 OI 24h 变化为正"
+    },
+    "long_btc_gate": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "多头 BTC 趋势闸（1=开）：只在 BTC 站上 300 根均线时做多"
+    },
+    "long_trail": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "（研究遗留）多头是否用跟踪止损；实测更差，默认关"
+    },
+    "long_trail_k": {
+      "type": "float",
+      "default": 2.5,
+      "desc": "跟踪止损的 ATR 倍数（long_trail=1 时生效）"
+    },
+    "long_tbr_max": {
+      "type": "float",
+      "default": 1.01,
+      "desc": "（研究遗留）多头主动买入占比分位上限；实测无效，默认关"
+    },
+    "short_tbr_min": {
+      "type": "float",
+      "default": -0.01,
+      "desc": "（研究遗留）空头主动买入占比分位下限；实测无效，默认关"
+    },
+    "long_btc_min": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "多头 BTC 闸的门槛（btc_ma 需大于该值）"
+    },
+    "short_btc_gate": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "（研究遗留）空头只在 BTC 跌破均线时开；实测大幅变差，默认关"
+    },
+    "btc_ma_win": {
+      "type": "float",
+      "default": 300.0,
+      "desc": "BTC 趋势闸用的均线根数（4h 根，300 = 50 天）"
+    },
+    "long_btc_soft": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "多头 BTC 闸改线性分档的满权阈值（0=关，用一刀切）"
+    },
+    "min_obs": {
+      "type": "float",
+      "default": 600.0,
+      "desc": "数据成熟度闸：标的 lsr 观测不足该根数不开仓（600 根 ≈ 100 天）"
+    },
+    "short_bounce_k": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "（研究遗留）空头出场要价格反弹 k*ATR 才平；实测无效，默认关"
+    },
+    "short_ma_gate": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "（研究遗留）空头要求收盘 < MA21；实测升回撤，默认关"
+    },
+    "short_top_max": {
+      "type": "float",
+      "default": 1.01,
+      "desc": "（研究遗留）大户多空比分位上限；实测降夏普，默认关"
+    },
+    "short_dwell": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "空头入场持久确认：lsr 连续 >= 入场线的根数（3 = 12 小时）"
+    },
+    "short_dwell_regime": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "持久确认按市场状态切换（1=开）：BTC 上行时要求 dwell，跌破均线时立即做空"
+    },
+    "trade_start": {
+      "type": "str",
+      "default": "2024-02-01",
+      "desc": "信号生效起点（`YYYY-MM-DD`）。早于此日期不出信号（`lb`/`panic` 腿的 SQL 直接引用本参数）；调晚会缩短样本、减少交易次数。"
+    },
+    "leg_sh_on": {
+      "type": "bool",
+      "default": true,
+      "desc": "做空腿总开关。关掉 = 该腿**整段不进候选集**（在 UNION ALL 分支上过滤），不是「保留行 + 权重 0」——后者会把别的腿的持仓平掉（该 bar 的兜底平仓行正是按候选集全集生成的）。四腿全关 ⇒ `signals()` 抛 ValueError（CLI rc=2），不会被当成空策略静默跑。"
+    },
+    "leg_lb_on": {
+      "type": "bool",
+      "default": true,
+      "desc": "下轨腿总开关（关掉 = 整段不进候选集，语义同 `leg_sh_on`）。"
+    },
+    "leg_pn_on": {
+      "type": "bool",
+      "default": true,
+      "desc": "恐慌腿总开关（关掉 = 整段不进候选集，语义同 `leg_sh_on`）。"
+    },
+    "leg_ub_on": {
+      "type": "bool",
+      "default": true,
+      "desc": "上轨腿总开关（关掉 = 整段不进候选集，语义同 `leg_sh_on`）。"
+    },
+    "sh_frac": {
+      "type": "float",
+      "default": 0.0618485,
+      "desc": "做空腿每笔保证金比例（`frac` 口径：保证金 = 权益 × 本值；名义 = 保证金 × 该腿杠杆）。风险归一后 = (20.41% ÷ 5.5) ÷ (20% × 3)。"
+    },
+    "lb_frac": {
+      "type": "float",
+      "default": 0.0618485,
+      "desc": "下轨腿每笔保证金比例（`frac` 口径）。与 `sh_frac` 同源公式。"
+    },
+    "pn_frac": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "恐慌腿每笔保证金比例（`frac` 口径）。版本B 由 1x 换 3x 时按「名义不变」除 3 得到本值。"
+    },
+    "ub_frac": {
+      "type": "float",
+      "default": 0.0333333333,
+      "desc": "上轨腿每笔保证金比例（`frac` 口径）。同样按「名义不变」除 3。"
+    },
+    "sh_lev": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "做空腿杠杆（写进决策 `leverage` 列，须正整数）。版本B 四腿 3x；L* ≈ 4.55x 是「止损先于强平」成立的硬上限。"
+    },
+    "lb_lev": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "下轨腿杠杆（须正整数）。版本B 为 3x；r5e/r5f 用 5.0 —— 配合拆止损（`lb_stop` = 0.99 无价格止损 + 4h/15m 锚定止损），是实测过的组合，不要单独改一个。"
+    },
+    "pn_lev": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "恐慌腿杠杆（须正整数）。"
+    },
+    "ub_lev": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "上轨腿杠杆（须正整数）。"
+    },
+    "lb_stop": {
+      "type": "float",
+      "default": 0.2,
+      "desc": "下轨腿价格止损幅度（入场价 ×(1−本值)）。⚠️ 0.99 = 拆止损 sentinel：SQL 没有 `lb_stop > 0` 保护 ⇒ 0.99 等价「无价格止损」，止损改由 4h/15m 锚定止损承担（见 `lb_stop_anchor_first`/`lb_stop_15m`）。调到 0.2 一类正常值 = 加回价格止损（改行为）。"
+    },
+    "pn_stop": {
+      "type": "float",
+      "default": 0.2,
+      "desc": "恐慌腿 adverse 止损幅度（4h 收盘判定）；0 = 关闭该腿止损。"
+    },
+    "ub_stop": {
+      "type": "float",
+      "default": 0.2,
+      "desc": "上轨腿 adverse 止损幅度（4h 收盘判定，`ub_stop > 0` 才生效）；0 = 关闭。"
+    },
+    "grid_hours": {
+      "type": "int",
+      "default": 4,
+      "desc": "信号栅格（小时）：15m bars 精确重采样成 4h 桶后再算四腿信号。改它 = 改信号时间轴；窗口一律按「K 线根数」换算，别按日历时间换。"
+    },
+    "sh_phase": {
+      "type": "int",
+      "default": 0,
+      "desc": "做空腿信号落点 = 桶起点 + 本值秒（4h 桶末 = 4×3600 − 900）。实测任何相位错开都会在 2025-10-10 把 panic 腿打成归零 ⇒ 缺省全 0 偏移。"
+    },
+    "lb_phase": {
+      "type": "int",
+      "default": 0,
+      "desc": "下轨腿信号落点偏移（秒），语义同 `sh_phase`。"
+    },
+    "pn_phase": {
+      "type": "int",
+      "default": 0,
+      "desc": "恐慌腿信号落点偏移（秒），语义同 `sh_phase`。"
+    },
+    "ub_phase": {
+      "type": "int",
+      "default": 0,
+      "desc": "上轨腿信号落点偏移（秒），语义同 `sh_phase`。"
+    },
+    "sched_expo_cal": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "全局敞口标定系数，乘在**每笔开仓保证金**上（1.0 = 关闭）。研发期用 0.952727 把变体标定到与基准同敞口 —— 它只改尺寸、不改信号。"
+    },
+    "sh_liq_mult": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "做空腿流动性分档：日均成交额 ≥ `sh_liq_qv_th` 的标的，保证金 frac × 本值（**不是杠杆**——杠杆须正整数，×1.5 ⇒ 4.5x 会被引擎 bad_args 拒，2026-11-07 实测 108,499 行被拒）。缺省 1.0 = 关。"
+    },
+    "sh_liq_qv_th": {
+      "type": "float",
+      "default": 200000000.0,
+      "desc": "上述分档的流动性门槛（日均成交额，USDT）。"
+    },
+    "sh_ma_win": {
+      "type": "int",
+      "default": 300,
+      "desc": "做空腿趋势均线窗口（4h 桶数）：只有收盘仍在 MA 之下才做空。"
+    },
+    "sh_mom_bars": {
+      "type": "int",
+      "default": 30,
+      "desc": "做空腿动量回看（4h 桶数）：`close / lag(close, 本值) − 1`；30 桶 = 5 天。"
+    },
+    "sh_qv_win": {
+      "type": "int",
+      "default": 120,
+      "desc": "做空腿流动性均额窗口（4h 桶数）。"
+    },
+    "sh_qv_bars_per_day": {
+      "type": "float",
+      "default": 6.0,
+      "desc": "流动性折算系数：`avg(amount)` × 本值 = 日均成交额（6 桶/天）。"
+    },
+    "sh_rally_th": {
+      "type": "float",
+      "default": 0.15,
+      "desc": "做空腿触发：过去 `sh_mom_bars` 桶累计涨幅 ≥ 本值，且现价仍在 MA 之下（熊市反弹衰竭）。调大=更少吃单。"
+    },
+    "sh_qv_min": {
+      "type": "float",
+      "default": 100000000.0,
+      "desc": "做空腿流动性门槛（日均成交额，USDT）。调高 = 只做流动性好的标的。"
+    },
+    "sh_min_rn": {
+      "type": "int",
+      "default": 2400,
+      "desc": "做空腿日龄门槛（4h 桶行号，自 `bars_start`=20230920 起算；2400 桶 ≈ 400 天）。调小会让新币进池、改行为。"
+    },
+    "sh_hold_bars": {
+      "type": "int",
+      "default": 40,
+      "desc": "做空腿最长持有（4h 桶数）。"
+    },
+    "sh_target": {
+      "type": "float",
+      "default": 0.09,
+      "desc": "做空腿止盈：收盘 ≤ 入场价×(1−本值) 平仓。"
+    },
+    "sh_stop": {
+      "type": "float",
+      "default": 0.2,
+      "desc": "做空腿止损：收盘 ≥ 入场价×(1+本值) 平仓（做空方向的亏损侧）。"
+    },
+    "sh_signal_from": {
+      "type": "str",
+      "default": "2022-02-01",
+      "desc": "做空腿信号起始日期（`_lit` 只认 8 位数字或 `YYYY-MM-DD`，其它格式 ValueError 拒跑）。早于此日期不出做空信号。"
+    },
+    "lb_win": {
+      "type": "int",
+      "default": 20,
+      "desc": "下轨腿布林窗口（4h 桶数）。"
+    },
+    "lb_sd_mult": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "下轨腿布林标准差倍数。"
+    },
+    "lb_ratio_min": {
+      "type": "float",
+      "default": 1.05,
+      "desc": "下轨腿触发阈值：`(MA − k·SD)/close ≥ 本值`（σ 归一的超卖深度）。"
+    },
+    "lb_funding_max": {
+      "type": "float",
+      "default": 0.0008,
+      "desc": "下轨腿拥挤度闸：触发前 3 日资金费之和 ≤ 本值才接刀（多头拥挤时接刀最危险）。0 = 闸关闭，SQL 不引用资金费列。"
+    },
+    "pn_sig_win": {
+      "type": "int",
+      "default": 60,
+      "desc": "恐慌腿波动基准窗口（4h 桶数），用于算 σ 与量能比。"
+    },
+    "pn_vol_win": {
+      "type": "int",
+      "default": 30,
+      "desc": "恐慌腿量能基准窗口（4h 桶数）。"
+    },
+    "pn_r1_th": {
+      "type": "float",
+      "default": -0.08,
+      "desc": "恐慌腿触发①：单根 4h 跌幅 ≤ 本值（−8%）。"
+    },
+    "pn_r3_th": {
+      "type": "float",
+      "default": -0.12,
+      "desc": "恐慌腿触发②：3 根累计跌幅 ≤ 本值（−12%）。两个条件是「或」关系。"
+    },
+    "pn_severe_mult": {
+      "type": "float",
+      "default": 1.5,
+      "desc": "恐慌腿优先级加权：单根跌幅已破 `pn_r1_th` 的事件，优先级 ×本值（同一 bar 多条腿抢槽时先做最恐慌的）。"
+    },
+    "pn_hold_bars": {
+      "type": "int",
+      "default": 3,
+      "desc": "恐慌腿最长持有（4h 桶数），也是扩展档（pct/atr/low + 止盈）的扫描深度：1 ⇒ 最多持 4 小时、扫描 1 根 4h（= 16 根 15m）。r5 基线为 3；r5c 起固化为 1（STACK3 基线）。"
+    },
+    "pn_rank_cap": {
+      "type": "int",
+      "default": 10,
+      "desc": "恐慌腿每根 bar 最多保留的事件数（按优先级取前 N，其余丢弃）。"
+    },
+    "ub_boll_win": {
+      "type": "int",
+      "default": 20,
+      "desc": "上轨腿布林窗口（4h 桶数）。"
+    },
+    "ub_ma_win": {
+      "type": "int",
+      "default": 50,
+      "desc": "上轨腿市场宽度用的 MA 窗口（4h 桶数）。"
+    },
+    "ub_amt_win": {
+      "type": "int",
+      "default": 60,
+      "desc": "上轨腿成交额基准窗口（4h 桶数）。"
+    },
+    "ub_boll_k": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "上轨腿布林 σ 倍数。"
+    },
+    "ub_ratio_max": {
+      "type": "float",
+      "default": 0.95,
+      "desc": "上轨腿触发：`(MA + k·SD)/close ≤ 本值`（0.95 ≈ 收盘高出上轨 5% σ）。"
+    },
+    "ub_amt_mult": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "上轨腿放量门槛：桶成交额 ≥ 本值 × 前 60 桶均额。"
+    },
+    "ub_breadth_min": {
+      "type": "float",
+      "default": 0.2,
+      "desc": "上轨腿市场宽度门槛：全市场「收盘 > MA50」标的占比 ≥ 本值。"
+    },
+    "ub_hold_bars": {
+      "type": "int",
+      "default": 4,
+      "desc": "上轨腿最长持有（4h 桶数）。"
+    },
+    "exit_semantics": {
+      "type": "str",
+      "default": "per_leg",
+      "desc": "声明类：出场语义标记（`per_leg`）。三个 `exit_semantics*` 键**不是决策列**、引擎不读、不进 SQL ⇒ 不影响回测读数，只是把「多腿合一后如何理解持仓上限」写进代码。"
+    },
+    "exit_semantics_ref": {
+      "type": "str",
+      "default": "DEF-20261103-19",
+      "desc": "声明类：上述语义的裁定依据编号（DEF-20261103-19）。引擎不读。"
+    },
+    "exit_semantics_text": {
+      "type": "str",
+      "default": "多腿合一：每腿各自持有上限（sh 40 根 4h、pn 3 根、ub 4 根 4h、lb 按布林出场）；sh 腿连续触发按 span 并集叠加 ⇒ 合并仓位无单一持仓上限、也无单一平仓触发价",
+      "desc": "声明类：多腿合一后「合并仓位既无单一持仓上限、也无单一平仓触发价」的人话说明（也用于监控话术：只有 `span_union` 才该套单段上限话术）。引擎不读。"
+    },
+    "weight_rebalance": {
+      "type": "bool",
+      "default": true,
+      "desc": "是否每根 bar 按目标权重再平衡（引擎读 `CONFIG.params`）。改动它会让全部历史读数不可比。"
+    },
+    "rebalance_tol": {
+      "type": "float",
+      "default": 0.005,
+      "desc": "目标权重死区：变化小于本值不产生调仓决策。`weight_rebalance=True` 时必须有死区，否则每根 15m bar 都在微调。"
+    },
+    "fusion_v1_scale": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "ISOI 腿目标权重的全局缩放（1.0 = 不改；乘在 weight 上）。"
+    },
+    "fusion_r5_scale": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "R5 腿目标权重的全局缩放（1.0 = 不改；乘在 frac×leverage 换算出的 target weight 上）。"
+    },
+    "fusion_sym_cap": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "历史保留参数（单标的融合上限）；本件代码不读取它（死参数/WARN）。"
+    },
+    "fusion_r5_on": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "历史保留参数（融合开关）；本件代码不读取它（死参数/WARN），实际 R5 腿由模板 SQL 与调度器决定。"
+    },
+    "s2_slots": {
+      "type": "int",
+      "default": 4,
+      "desc": "共享 4 槽调度器（ISOI 两腿 + R5 腿）并发持仓标的上限 = 4；满槽时新边沿作废（不排队、不重试）。"
+    },
+    "s2_trim_emul": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "信号侧复刻 trim 的开关；A2 为 0.0（减档只由 manage() 发出，不在目标权重序列里预演）。"
+    },
+    "s2_manage_trim": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "manage() 的减档总开关（>0.5 生效）：1.0 启用 4h-only 的浮盈 1/3 减档；关掉 = 不减档。"
+    },
+    "s2_pool5": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "只让 FIXED5 五只标的走 ISOI 腿（0 = 全部 SYMS 都走）；本件 0.0。"
+    },
+    "s2_gate": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "共享 4 槽调度器的 BTC 风险闸开关（>0.5 生效）；开启时新开仓要求当日不处于 BTC 下跌/高波动日（`s2_gate_ret` / `s2_gate_vol` / `s2_gate_win`）。"
+    },
+    "s2_gate_ret": {
+      "type": "float",
+      "default": -0.03,
+      "desc": "BTC 闸阈值：BTC 日收益 ≤ 本值（−0.03）视为风险日 ⇒ 当日不开新仓（已持仓的减仓/平仓不受影响）。"
+    },
+    "s2_gate_vol": {
+      "type": "float",
+      "default": 0.5,
+      "desc": "BTC 闸阈值：BTC 日收益 60 根滚动年化波动率 ≥ 本值（0.5）视为高波动日 ⇒ 当日不开新仓。"
+    },
+    "s2_gate_win": {
+      "type": "int",
+      "default": 60,
+      "desc": "BTC 闸计算日收益波动率的滚动窗口（60 根 4h）。"
+    },
+    "h2_slot_usdt": {
+      "type": "float",
+      "default": 45.0,
+      "desc": "300USDT 保守精度闸的固定槽名义 N=45：`_feasible(sym, close4h, 45)` = `3 × min_open_qty(px) × px ≤ 45`（min_open_qty 取 minQty 与 MIN_NOTIONAL/px 的较大者）；用于控实盘低本金下槽位精度（开仓边沿都过）。"
+    }
+  },
+  "data": [
+    "`crypto:4h`（freq=240min）4h 栅格信号；`bars_start=20230820`、`bars_warmup_bars=800`；拆到模板 SQL 里还有 `2023-09-20`（sh 腿 boff 基准）与 `sh_signal_from=2022-02-01` 两个硬编码日期",
+    "crypto_columns=[lsr_last, oi_last, qv20, taker_buy_ratio, top_lsr_last, funding_3d]（4h 装配必需）",
+    "universe = crypto 116 只（SYMS 与 CONFIG.universe 同表）；R5_SYMS 57 只另列（并入调度域，同码合并）",
+    "回测四窗（capital=300，--fill-mode next_open --exit-fill taker --crypto-anchor prev --converge 4）：全窗 20240101–20261225 / IS 20240101–20251231 / OOS 20260101–20261225 / 2022 长窗 20220101–20261225；run 目录 报告\\回测\\crypto_magic_w77_a2\\20261229_095744_...（映射 _runmap_w77.json）",
+    "资金费 funding=live；逐仓；单账户 max_positions=4；杠杆 2x（iso）/ 3x（r5 逐决策列）"
+  ],
+  "risk": {
+    "资金": "capital=300 USDT（回测与上线候选口径）；weight 定名义、leverage 只做保证金效率",
+    "并发": "s2_slots=4（引擎侧无 max_positions 上限，靠调度器；回测四窗峰值并发 4、拒单 0）",
+    "杠杆": "ISOI 腿 2x；R5 腿按信号 leverage 列（3x）；`ADATA_RISK_PROFILE=g1` 的 max_leverage=3.0 覆盖",
+    "精度": "300USDT 保守精度闸：3×min_open_qty(px)×px ≤ h2_slot_usdt=45（开仓边沿）",
+    "减档": "trim_at=0.04（W77 A2/G1 原 0.0217）；trim_frac=1/3；仅 iso 腿、仅 4h 事件、每仓位段一次",
+    "资金费": "funding=live 计入持仓期；funding_3d 为 lb 腿入场闸（≤ lb_funding_max=0.0008）",
+    "强平": "引擎按逐仓/维持保证金档计算（crypto meta 仓库默认）"
+  },
+  "monitor": {
+    "预期持有": "ISOI 腿按状态机退出（可长可短）；R5 sh ≤40 根 4h、panic ≤3 根、ub ≤4 根、lb 按回中轨；上限由 4 槽调度与退出信号自然约束",
+    "预期成交": "4h 事件（每 4h 一次）；trim 只发生在 4h 整数事件（23:59:59 日结零），已由 W77 四窗 decisions_final 的 HH:MM:SS 分布证明（23:59:59 计数 = 0）；引擎按下一根 4h 开盘成交",
+    "关键告警": "① 本件是 W69 G1 的字节级后代（+4/−1 行：落 4h-only 守卫 + trim_at 0.02→0.04）；② 改动 CONFIG.params 的 trim_at / s2_slots / h2_slot_usdt 会改读数（须走新候选件）；③ 文件 sha 锁定 4862f991…（admission 以同版 run.json.strategy_sha256 绑定）；④ fusion_r5_on / fusion_sym_cap 是死参数（WARN，勿当作开关）"
+  },
+  "notes": "来源：W77（2026-12-29）G1 减档去 23:59:59 的四个定点 A1/A2/B1/B2 中，老板 10:37 CST 裁决采用 A2（4h-only + trim_at=4.0%）为最终上线候选件、淘汰 B1/B2 触价方案、取消 live 23:59:59 补丁。四窗读数（capital=300，verdict 全合格）：full +2331.64% / 夏普 3.2620 / MDD 14.44%；IS +701.41% / 3.2326 / 14.44%；OOS +206.13% / 3.3731 / 13.18%；2022 +4520.03% / 2.5867 / 17.31%；16 verdict 全合格（W77 报告与 verdict_*.json）。相对 G1（+2732.62% / 3.3538）：A2 全面弱于 G1，但「去掉日结」是上线的 clean 前提（live 只 4h 整数事件）；G1 原件（f0dda7c7…，工作区）不动。本文件 = 工作区\\w77_g1_trim_calib_20261229\\crypto_magic_w77_a2.py 的字节不变拷贝；admission 同版绑定：报告\\回测\\crypto_magic_w77_a2\\ 四个 run 的 run.json.strategy_sha256 = 4862f991…（见 W78 报告 §a）。W77 报告：工作区\\w77_g1_trim_calib_20261229\\报告.md。"
+}
