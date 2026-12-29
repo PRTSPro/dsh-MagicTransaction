@@ -431,9 +431,35 @@ def evaluate_manage(strategy, *, positions, marks, entry_times, today: str,
             "entry_time_unknown": unknown, "held_n": int(len(held))}
 
 
+def _position_dirs(positions) -> dict[str, int]:
+    """`{symbol: +1/-1}`（当前持仓方向；0/缺 = 无仓位）。W83 F3 缩放方向判据用。"""
+    out: dict[str, int] = {}
+    for p in positions or []:
+        if not isinstance(p, dict):
+            continue
+        sym = str(p.get("symbol") or "")
+        if not sym:
+            continue
+        try:
+            amt = float(p.get("positionAmt", p.get("amt", 0.0)) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if amt > 0:
+            out[sym] = 1
+        elif amt < 0:
+            out[sym] = -1
+    return out
+
+
 def scaled_targets(targets: dict[str, float], *, held_entries: dict[str, str],
-                   state: dict) -> tuple[dict[str, float], dict[str, float]]:
-    """把**已减档仍有持仓**的标的的目标权重乘以 `scale`（后续轮次不再买回那 1/3）。"""
+                   state: dict,
+                   pos_dirs: dict[str, int] | None = None) -> tuple[dict[str, float], dict[str, float]]:
+    """把**已减档仍有持仓**的标的的目标权重乘以 `scale`（后续轮次不再买回那 1/3）。
+
+    W83 F3：`pos_dirs` 给出当前持仓方向时，**只对同方向的续持目标**缩放 ——
+    目标为 0（平仓）或与当前持仓反号（翻向）⇒ 新方向/平仓不是同一仓位段的续持，
+    不缩放（回测里翻向后的新方向是 full weight）。`pos_dirs=None` 保留旧行为（兼容旧调用）。
+    """
     out = dict(targets or {})
     applied: dict[str, float] = {}
     trimmed = state.get("trimmed") or {}
@@ -447,6 +473,14 @@ def scaled_targets(targets: dict[str, float], *, held_entries: dict[str, str],
             continue
         if sf <= 0 or sf == 1.0:
             continue
+        if pos_dirs is not None:
+            pd_ = int(pos_dirs.get(str(sym), 0) or 0)
+            try:
+                tv = float(out.get(sym) or 0.0)
+            except (TypeError, ValueError):
+                tv = 0.0
+            if pd_ == 0 or tv == 0.0 or (tv > 0) != (pd_ > 0):
+                continue
         if sym in out:
             out[sym] = float(out[sym]) * sf
         applied[sym] = sf
@@ -495,10 +529,16 @@ def merge_trim_plans(plans: list[dict], new_trims: list[dict], positions,
         else:
             trim_by_sym[sym] = trs[0]
     blocked_syms = set(trim_by_sym) | set(conflict_syms)
+    # W83 F10：先把被接管标的的原计划按 symbol 收好（按原顺序），下面好按情况原样保留
+    #   —— 旧实现「先全删、covered 只回填一张」会把同标的的 flip:open 吃掉。
+    held_plans: dict[str, list[dict]] = {}
     out: list[dict] = []
     for p in plans or []:
         if (p.get("action") == "order" and str(p.get("symbol")) in blocked_syms):
-            continue  # 该标的的旧计划由下面的 trim 计划/覆盖判断接管
+            _sym = str(p.get("symbol"))
+            if _sym in trim_by_sym:
+                held_plans.setdefault(_sym, []).append(p)
+            continue  # 该标的的旧计划由下面的 trim 计划/覆盖/反手判断接管
         out.append(p)
     info: list[dict] = []
     for sym, legs in conflict_syms.items():
@@ -525,16 +565,44 @@ def merge_trim_plans(plans: list[dict], new_trims: list[dict], positions,
             continue
         side = "SELL" if amt > 0 else "BUY"
         notional = abs(amt) * px * frac
+        sym_plans = list(held_plans.get(sym) or [])
+        # 🔴 W83 F10（老板 2026-12-29 拍板）：同标的本轮计划里有**反向 flip:open**（先平旧 + 开新，
+        #    flip:open 与 trim 同侧但 reduce_only=False / 带 flip_open 标记）⇒ **优先执行反手、不吞单**：
+        #    反手已把旧仓全平，减档无对象；保留原计划（flip:close + flip:open）一张不动，不产 trim 单。
+        #    trims_after_exec 见 status=covered_by_flip ⇒ 不算已提交（下轮新段重算）。
+        flip_open = None
+        for p in sym_plans:
+            try:
+                _exp = float(p.get("exposure_delta") or 0.0)
+            except (TypeError, ValueError):
+                _exp = 0.0
+            if (p.get("flip_open") is True
+                    or ((not bool(p.get("reduce_only")))
+                        and _exp > 0
+                        and str(p.get("side") or "").upper() == side)):
+                flip_open = p
+                break
+        if flip_open is not None:
+            out.extend(sym_plans)          # 原顺序原样保留（先平后开由 plan_orders 保证）
+            info.append({"symbol": sym, "status": "covered_by_flip",
+                         "why": "同标的本轮有反向 flip:open ⇒ 优先执行反手（全平旧仓+开新），"
+                                "不减档、不吞 flip:open",
+                         "side": side, "close_frac": frac, "leg": tr.get("leg"),
+                         "flip_open_side": str(flip_open.get("side") or "")})
+            continue
         # 已被同向且≥减档量的 plan_orders 单覆盖？（这必须在删除原计划前判断）
         covered = None
-        for p in plans or []:
-            if (p.get("action") == "order" and str(p.get("symbol")) == sym
-                    and str(p.get("side")) == side
+        for p in sym_plans:
+            if (str(p.get("side")) == side
                     and float(p.get("notional") or 0.0) >= notional - 1e-9):
                 covered = p
                 break
         if covered is not None:
-            out.append(covered)
+            # 覆盖单 + 原同标的其它「同向 reduce_only」计划按原顺序一并保留（反向加仓仍不发）
+            kept = [p for p in sym_plans
+                    if p is covered or (bool(p.get("reduce_only"))
+                                        and str(p.get("side") or "").upper() == side)]
+            out.extend(kept)
             info.append({"symbol": sym, "status": "covered_by_plan",
                          "side": side, "notional": round(notional, 8),
                          "plan_notional": round(float(covered.get("notional") or 0.0), 8),
@@ -568,6 +636,11 @@ def trims_after_exec(new_trims: list[dict], trim_info: list[dict] | None,
       3. 该记录 `status` 归一化 == FILLED，且不是 dry_run 占位（dry 不发真单）。
 
     返回 `(committed, uncommitted)`；uncommitted 带 `why` 供轮明细留痕。
+
+    W83 F9（2026-12-29）：`PARTIALLY_FILLED` **不提交**（显式 why=`status_PARTIALLY_FILLED`）——
+    沿用 W57 语义「只有 FILLED 才写 trimmed，非 FILLED 下轮重试」；执行层已按 `executedQty`
+    推进了轮内持仓/槽位（`executor.execute`），剩余仓位下轮由 `plan_orders` 按真实持仓重算。
+    `covered_by_flip`（W83 F10：优先反手不吞 flip:open）同样不提交（旧段已平、新段无 trim）。
     """
     info_by_sym: dict[str, dict] = {}
     for it in (trim_info or []):
@@ -602,6 +675,11 @@ def trims_after_exec(new_trims: list[dict], trim_info: list[dict] | None,
             if stt == "FILLED":
                 hit = p
                 break
+            if stt == "PARTIALLY_FILLED":
+                # W83 F9：部分成交 ⇒ 不提交 trimmed（W57：非 FILLED 下轮重试）；
+                #   本轮 `placed` 带 executed_qty/remaining_qty（见 executor.execute）。
+                why = "status_PARTIALLY_FILLED"
+                continue
             why = f"status_{stt or 'UNKNOWN'}"
         if hit is None:
             uncommitted.append({**base, "why": why})
@@ -659,26 +737,71 @@ def commit_manage_trims(state_path: str | os.PathLike, trims: list[dict],
             "state_file": str(path)}
 
 
+def clear_manage_trims(state_path: str | os.PathLike, cleared: list[dict],
+                       *, strategy_name: str | None = None) -> dict:
+    """W83 F3：把「已结束仓位段」的 trimmed 记录从 `manage_state.json` 清掉（平仓/翻向/换段）。
+
+    与 `commit_manage_trims`（只加不删）互补：那边管新减档落盘，这里管旧段清零。
+    只删显式给出的 `(symbol, entry_time)` 键（幂等：盘上没有该键 ⇒ 无操作不写盘）。
+    返回 `{"saved", "removed", "trimmed_n", "state_file"}`。
+    """
+    path = Path(state_path)
+    keys: list[tuple[str, str]] = []
+    for r in (cleared or []):
+        if isinstance(r, dict) and r.get("symbol") and r.get("entry_time"):
+            keys.append((str(r["symbol"]), str(r["entry_time"])))
+    if not keys or not path.exists():
+        return {"saved": False, "removed": 0, "trimmed_n": None, "state_file": str(path)}
+    state = load_state(path, strategy=strategy_name)
+    removed = 0
+    for k in keys:
+        if k in state["trimmed"]:
+            del state["trimmed"][k]
+            removed += 1
+    saved = False
+    if removed:
+        state["strategy"] = strategy_name or state.get("strategy")
+        save_state(path, state, strategy=strategy_name)
+        saved = True
+    return {"saved": saved, "removed": removed,
+            "trimmed_n": len(state["trimmed"]), "state_file": str(path)}
+
+
 def run_live_manage(*, strategy, positions, marks, entry_times,
                     state_path: str | os.PathLike, today: str,
                     commit: bool, strategy_name: str | None = None,
                     defer_commit: bool = False,
-                    trades: "pd.DataFrame | None" = None) -> dict:
+                    trades: "pd.DataFrame | None" = None,
+                    targets: dict | None = None) -> dict:
     """live 一轮：读状态 → 调 manage → （commit 且非 defer 时）原子落盘 → 返回摘要。
 
     `defer_commit=True`（W57 生产 magic 路径）：**不在这里落盘**，只把待提交的减档算出来
     （`state_pending`）；调用方在 `ex.execute()` 之后用 `trims_after_exec` +
     `commit_manage_trims` 收口 —— 被拒 / 失败的减档不写 state，下一轮自动重试。
     `trades`：带 leg 的 trades 视图（W71 C1）；缺省 None = 旧空表行为。
+    `targets`（W83 F3）：本轮目标权重（{symbol: w}）。给了 ⇒ `scaled` **只对同方向续持**
+    生效（平仓 w=0 / 翻向 sign(w)≠sign(当前持仓) ⇒ 不缩放新方向，回测里翻向后是 full weight）。
+    `cleared`（W83 F3）：本轮从 state 里清掉的**已结束段** trimmed 记录（平仓/翻向/换段）。
     """
     path = Path(state_path)
     state = load_state(path, strategy=strategy_name)
+    held_entries = {str(k): str(v) for k, v in (entry_times or {}).items()
+                    if v not in (None, "")}
+    trimmed = state.setdefault("trimmed", {})
+    # W83 F3：平仓 / 翻向 / 换段后旧段的 trimmed 记录立即作废（不再参与 scaled，也不留在 state）
+    active = {(sym, et) for sym, et in held_entries.items()}
+    cleared: list[dict] = []
+    for key in list(trimmed.keys()):
+        if key not in active:
+            rec = trimmed.pop(key)
+            cleared.append({"symbol": str(key[0]), "entry_time": str(key[1]),
+                            "scale": (rec.get("scale") if isinstance(rec, dict) else None)})
     res = evaluate_manage(strategy, positions=positions, marks=marks,
-                          entry_times=entry_times, today=today, state=state,
+                          entry_times=held_entries, today=today, state=state,
                           trades=trades)
     saved = False
     pending = 0
-    if commit and res["new_trims"]:
+    if commit and (res["new_trims"] or cleared):
         if defer_commit:
             pending = len(res["new_trims"])
         else:
@@ -686,11 +809,30 @@ def run_live_manage(*, strategy, positions, marks, entry_times,
             save_state(path, state, strategy=strategy_name)
             saved = True
     # 当前持仓里已被减档（或本轮刚减）的 → 目标权重缩放因子
+    # W83 F3：只对「同一方向、同一仓位段」的持续持仓缩放；平仓/翻向的新目标不乘 scale。
+    pos_dir = _position_dirs(positions)
     scaled: dict[str, float] = {}
-    for sym, et in list(entry_times.items()):
-        rec = state["trimmed"].get((str(sym), str(et)))
-        if rec and float(rec.get("scale", 1.0)) not in (0.0, 1.0):
-            scaled[str(sym)] = float(rec.get("scale", 1.0))
+    for sym, et in held_entries.items():
+        rec = state["trimmed"].get((sym, et))
+        if not rec:
+            continue
+        try:
+            sf = float(rec.get("scale", 1.0))
+        except (TypeError, ValueError):
+            continue
+        if sf <= 0 or sf == 1.0:
+            continue
+        if targets is not None:
+            if str(sym) not in targets:
+                continue
+            try:
+                tv = float(targets.get(sym) or 0.0)
+            except (TypeError, ValueError):
+                tv = 0.0
+            pd_ = pos_dir.get(str(sym), 0)
+            if pd_ == 0 or tv == 0.0 or (tv > 0) != (pd_ > 0):
+                continue                      # 平仓 / 翻向 ⇒ 不是同一仓位段的续持
+        scaled[str(sym)] = sf
     n_total = len(state.get("trimmed") or {})
     base_n = max(n_total - len(res["new_trims"]), 0)       # 盘上已落盘的条数（不含本轮待提交）
     out = {
@@ -704,5 +846,7 @@ def run_live_manage(*, strategy, positions, marks, entry_times,
         "state_file": str(path),
         "trimmed_n": (n_total if saved else base_n),
         "scaled": scaled,
+        "cleared": cleared,
+        "cleared_n": len(cleared),
     }
     return out

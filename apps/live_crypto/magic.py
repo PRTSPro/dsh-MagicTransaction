@@ -3232,8 +3232,13 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
             cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms,
                                      need=need, source=bars_src, keep_days=_keep_days,
                                      exhausted=_exh_set)
+        # W83 F6（2026-12-29）：把喂策略的窗口**精确裁到 `ADATA_BARS_HISTORY_FROM`**（= 回测
+        #   参考窗口起点）。缓存/seed 仍保留 +2 天余量（保证起点行存在、merge/seed 日粒度不丢行），
+        #   但策略输入从这里起不含更早的 bar ⇒ `_vol_scale` 的 expanding median 起点与回测对齐
+        #   （审计 D2/D7：live 曾早 13 根 4h ⇒ K 差 max 4.47%，裁齐后 ≤1%）。
         win = bars_cache.read_window(cache_p, symbols=spec["symbols"], now_ms=now_ms, need=need,
-                                     source=bars_src, skip=_skip, exhausted=_exh_set)
+                                     source=bars_src, skip=_skip, exhausted=_exh_set,
+                                     floor_ms=_hist_floor_ms)
         win_max = int(win["time"].max().replace(tzinfo=timezone.utc).timestamp() * 1000)
         if win_max < cur_bar_ms:
             # 窗口最新 bar **早于**本轮行情 ⇒ 缓存没跟上（写盘/裁剪出问题）⇒ 不拿旧 bar 出目标
@@ -3264,8 +3269,10 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                     "buckets_4h_min": float(cinfo.get("buckets_4h_min") or 0.0),
                     "lag_bars": int(cinfo.get("lag_bars") or 0),
                     "window_bars": int(len(win)),
+                    "window_start": (str(win["time"].min()) if len(win) else None),
                     "history_days": int(_keep_days) if _hist_days else None,
                     "history_floor_ms": _hist_floor_ms,
+                    "window_floor_applied": bool(_hist_floor_ms is not None and len(win)),
                     "detail": str(cinfo.get("detail") or "")[:200]}
 
     # 🔴 **派生列装配**（2026-11-04，magicr5 上实盘的硬前置）：策略声明了
@@ -3525,7 +3532,8 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                     today=(_iso(cur_bar_ms + int(_bar_ms)) if cur_bar_ms else _iso(now_ms)),
                     commit=_mg_commit, defer_commit=True,     # W57：先算，execute 成功后再提交
                     strategy_name=spec.get("name"),
-                    trades=_mg_trades)                        # W71 C1：带 leg 的 trades 视图
+                    trades=_mg_trades,                        # W71 C1：带 leg 的 trades 视图
+                    targets=tgts)                             # W83 F3：scaled 只对同向续持生效
                 _mg_out["enabled"] = True
                 _mg_new_trims = list(_mg_out.get("new_trims") or [])
                 for _s, _sf in (_mg_out.get("scaled") or {}).items():
@@ -3650,6 +3658,18 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                 out.update(ok=False, code="MANAGE_COMMIT_FAILED",
                            reason=f"{type(_mce).__name__}: {str(_mce)[:300]}")
                 _mg_out["commit"] = {"error": f"{type(_mce).__name__}: {str(_mce)[:300]}"}
+        # W83 F3：平仓/翻向/换段后旧仓位段的 trimmed 记录清零（只删列出的旧键；幂等）
+        if _mg_commit and (_mg_out.get("cleared") or []):
+            try:
+                from . import manage_live as _manage_live        # noqa: PLC0415
+                _mg_clear_res = _manage_live.clear_manage_trims(
+                    st / _manage_live.MANAGE_STATE_FILE, _mg_out.get("cleared") or [],
+                    strategy_name=spec.get("name"))
+                _mg_out["state_cleared"] = _mg_clear_res
+            except Exception as _cle:                       # noqa: BLE001 —— fail-closed
+                out.update(ok=False, code="MANAGE_COMMIT_FAILED",
+                           reason=f"{type(_cle).__name__}: {str(_cle)[:300]}")
+                _mg_out["clear_error"] = f"{type(_cle).__name__}: {str(_cle)[:300]}"
     else:
         out["exec"] = {"note": "ADATA_CRYPTO_EXEC != on ⇒ 本轮不下单（只对账）"}
         # 🔴 **不下单也要观测**（2026-11-04）：EXEC=off 是安全态、也是常见的观察态，
@@ -3828,7 +3848,7 @@ def _manage_summary(mg: Any) -> "dict | None":
     if "ok" in mg:
         out["ok"] = bool(mg.get("ok"))
     for k in ("held_n", "entry_time_unknown", "state_saved", "state_pending", "trimmed_n",
-              "why", "error", "exec_plans", "commit"):
+              "why", "error", "exec_plans", "commit", "cleared_n", "cleared", "state_cleared"):
         if k in mg:
             out[k] = mg[k]
     if "scaled_applied" in mg:

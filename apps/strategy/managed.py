@@ -928,7 +928,12 @@ def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
         # 两列、**列顺序**与 `runner.run_to_parquet` 的加密分支一致，且按
         # `ORDER BY time, action, ts_code, step` 落盘 ⇒ 这里整段对齐（列序 + dtype + 行序），
         # sha256 才可能逐字节相等。**缺省关**（sel 与 ORDER BY 一个字都不动）。
-        _order = "ORDER BY time, action, ts_code"
+        # W83 F11（2026-12-29）：缺省落盘排序补 `step`（同刻同标的同 action 的序号：反手 0=平旧/
+        #   1=开新；`NULLS LAST` 显式钉死 NULL 位置）—— 旧 `ORDER BY time, action, ts_code`
+        #   对同键多行顺序只靠 DuckDB 排序稳定性（审计 B-D8：8/8 当前 close 在前但非 SQL 保证）。
+        #   `step` 不新增落盘列（sel 不变，只作为 ORDER BY 键；无 step 列时退回原键，A 股逐位不变）。
+        _order = ("ORDER BY time, action, ts_code, step NULLS LAST"
+                  if "step" in d.columns else "ORDER BY time, action, ts_code")
         if keep_hold:
             # 单遍产物的列序（runner 的 COPY 投影顺序）：
             _canon = ["ts_code", "time", "signal", "qty", "prio", "frac", "weight",

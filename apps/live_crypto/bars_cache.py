@@ -1026,7 +1026,8 @@ def read_window(path: Any = None, *, state_dir: Any = None,
                 warmup_bars: int | None = None, bucket_4h: bool | None = None,
                 source: str | None = None,
                 skip: Sequence[str] | None = None,
-                exhausted: Sequence[str] | None = None) -> Any:
+                exhausted: Sequence[str] | None = None,
+                floor_ms: int | None = None) -> Any:
     """取出喂给 `targets_from_bars()` 的窗口；**覆盖不足 ⇒ `BarsCacheError`**（fail-closed）。
 
     * 只返回**已收盘** bar；
@@ -1037,6 +1038,10 @@ def read_window(path: Any = None, *, state_dir: Any = None,
       状态量（`up_t` / `dn_trig_t`）越长越接近回测长窗口语义。
     * `source` 给了 ⇒ 先断言缓存装的就是这个数据源的 bars（`check_source`），
       不同源/无标记 ⇒ **拒绝出窗**（换源后最危险的是"新数据盖旧数据"的混源窗口）。
+    * `floor_ms` 给了（W83 F6，2026-12-29）⇒ **精确裁窗**：只保留 `time >= floor_ms` 的 bar
+      再判覆盖/出窗（缓存本身可留 `+2 天` 余量保证起点行存在；喂策略的窗口必须从
+      `ADATA_BARS_HISTORY_FROM` 起，否则 `_vol_scale` 的 expanding median 起点比回测早）。
+      裁后覆盖不足照旧 fail-closed（不静默放行）。
     """
     # 🔴 2026-12-07：`skip` = **物理上补不出来**的标的（`classify_short` 的 RANGE_TOO_SHORT）。
     #    它们不进覆盖判据、也不进返回窗口 —— 但**不是**从缓存删行、更不是从 universe 删名字：
@@ -1073,6 +1078,14 @@ def read_window(path: Any = None, *, state_dir: Any = None,
     df = df[t_ms <= closed_max]
     if len(df) == 0:
         raise BarsCacheError(f"缓存的 bar 全部未收盘（最新 {_iso(int(t_ms.max()))}）⇒ 无法出窗")
+    if floor_ms is not None:
+        # W83 F6：喂策略的窗口精确裁到 floor（含）；缓存里的更早行不参与覆盖判据/策略计算
+        _tm = _to_ms(df["time"])
+        df = df[_tm >= int(floor_ms)]
+        if len(df) == 0:
+            raise BarsCacheError(
+                f"裁到 floor_ms={int(floor_ms)} 后窗口为空（缓存最新 {_iso(int(_tm.max()))}）"
+                f"⇒ 无法出窗（fail-closed）")
     cov = verify(df, [str(s) for s in symbols] if symbols is not None else None, need=nd,
                  exhausted=exhausted)
     if cov["missing"]:

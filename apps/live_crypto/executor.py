@@ -24,7 +24,9 @@ r"""executor.py —— 加密实盘的**执行层**：目标权重 → 风控 �
 
 ## 本版**刻意不做**（诚实登记，别当成已实现）
 
-* 部分成交跟踪 / 挂单撤改（只下 MARKET，瞬间成交或立即拒）；
+* 挂单撤改 / 追单（只下 MARKET，瞬间成交或立即拒）；`PARTIALLY_FILLED` 已在**轮内**按
+  `executedQty` 推进持仓/槽位（W83 F9，2026-12-29），剩余量下一轮按真实持仓重算差额 —
+  不做自动重发/追单；
 * 反向开仓（先平后开分两笔，由调用方给两条权重）；
 * HEDGE 双向持仓（只支持单向 `positionSide=BOTH`）。
 """
@@ -931,17 +933,32 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             px_fill, px_src = fill_price(client, sym, order)
             ledger.record_order_result(cid, exch_id, str(status), raw,
                                        price=(px_fill or None), px_source=px_src)
-            res.placed.append({"symbol": sym, "side": side, "qty": str(qty), "cid": cid,
-                               "exch_order_id": exch_id, "status": str(status),
-                               "price": px_fill or None, "price_source": px_src})
-            if str(status).strip().upper() == "FILLED":
+            st_up = str(status).strip().upper()
+            placed_rec = {"symbol": sym, "side": side, "qty": str(qty), "cid": cid,
+                          "exch_order_id": exch_id, "status": str(status),
+                          "price": px_fill or None, "price_source": px_src}
+            # 🔴 W83 F9（2026-12-29）：**部分成交也推进轮内状态** —— 用 `executedQty` 推进
+            #    `pos_amt_live` / `open_syms` / `leg_state`（旧实现只看 FILLED ⇒ 部分成交后
+            #    同轮后续单基于旧持仓：flip:open 按未平仓位算 max_positions/leg/reduce 夹紧）。
+            #    剩余未成交量不吞：`placed` 显式带 executed_qty/remaining_qty/partial=True；
+            #    下一轮 `plan_orders` 按交易所真实持仓重算差额；trim 提交语义见 manage_live。
+            if st_up in ("FILLED", "PARTIALLY_FILLED"):
                 try:
                     fq = float(order.get("executedQty") or 0.0)
                 except (TypeError, ValueError):
                     fq = 0.0
-                if fq <= 0:
+                if fq <= 0 and st_up == "FILLED":
                     fq = float(qty)
-                _track_fill(sym, side, fq, order_leg)
+                if fq > 0:
+                    _track_fill(sym, side, fq, order_leg)
+                if st_up == "PARTIALLY_FILLED":
+                    placed_rec["partial"] = True
+                    placed_rec["executed_qty"] = fq
+                    try:
+                        placed_rec["remaining_qty"] = max(0.0, float(qty) - fq)
+                    except (TypeError, ValueError):
+                        placed_rec["remaining_qty"] = None
+            res.placed.append(placed_rec)
         except Exception as e:                              # noqa: BLE001
             # 🔴 DEF-20261115-03（2026-12-01）：失败也必须带**原因码**，否则轮明细只有
             #    `failed: 2`（1000BONKUSDT 被 -4005 拒了两次都看不出来）。

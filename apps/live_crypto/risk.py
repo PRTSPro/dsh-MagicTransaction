@@ -159,6 +159,10 @@ class RiskLimits:
     #: G1 专属档 `g1()` 缺省 4（= G1 `s2_slots=4`）；其它档只能由 `ADATA_MAX_POSITIONS`
     #: **显式收紧**（env 只能更严；不设 = 旧行为，逐字不变）。
     max_positions: int | None = None
+    #: W83 F4（2026-12-29 老板令）：**g1 专属档**的流动性白名单豁免（`{"symbol": 理由提醒}` 的纯名单）。
+    #: 只由 `g1()` 赋值（其它档恒空）；`tick.liquidity_whitelist()` 把名单并进 allowed 并在
+    #: `liquidity.json` 里留 `exempt` 字段。回滚：把 `G1_LIQUIDITY_EXEMPT` 清空即可。
+    liquidity_exempt: tuple[str, ...] = ()
 
     @classmethod
     def g1(cls) -> "RiskLimits":
@@ -185,6 +189,7 @@ class RiskLimits:
             max_orders_per_day=d.max_orders_per_day,
             deadband_ratio=d.deadband_ratio,
             max_positions=4,
+            liquidity_exempt=G1_LIQUIDITY_EXEMPT,
         )
 
     @classmethod
@@ -358,7 +363,18 @@ class RiskLimits:
             max_orders_per_day=int(num("ADATA_RISK_MAX_ORDERS_PER_DAY",
                                        float(d.max_orders_per_day), 1.0)),
             max_positions=mp,
+            liquidity_exempt=d.liquidity_exempt,
         )
+
+
+#: G1 专属档的**流动性白名单豁免**（W83 F4，2026-12-29 老板令：「若有被拦标的请在 g1 专属档中放行」）。
+#: 事实（2026-12-29 实测主网 `/fapi/v1/exchangeInfo` + `/fapi/v1/ticker/24hr`）：
+#:   · A2 的 116 只 = SYMS(97) ∪ R5_SYMS(58) 共 116 只；**115 只**在 live 24h 成交额
+#:     白名单（floor=20×2250=45,000 USDT/day）内，最低 COAIUSDT ≈ 445,781 USDT；
+#:   · **PNUTUSDT** 被拦：主网 exchangeInfo `status=SETTLING`、无 24h ticker ⇒ quoteVolume=0；
+#:     而执行场所 testnet 仍 `TRADING`（ticker quoteVolume ≈ 2.398e8）。⇒ g1 档放行 PNUTUSDT。
+#: 只对 `g1()` 生效（`RiskLimits.g1` 赋值；conservative/intraday 不受影响）。回滚：清空本元组。
+G1_LIQUIDITY_EXEMPT: tuple[str, ...] = ("PNUTUSDT",)
 
 
 #: G1 专属档（`g1`）允许的活跃策略名（**写死白名单**，W71 C4，2026-12-28 老板拍板

@@ -500,12 +500,18 @@ def liquidity_whitelist(client: UmClient | None, limits, *, state: Path | None =
                 fail = "live 取量失败且无可用缓存 ⇒ 空集（fail-closed）"
         allowed = filter_by_floor(volumes, cfg["floor"])
 
+    # W83 F4（2026-12-29 老板令）：g1 专属档的流动性白名单豁免（其它档为空）—— 并进 allowed
+    #   并在 liquidity.json 显式留 exempt，避免"为什么这只不在量排名里却能下单"不可见。
+    _exempt = tuple(str(s) for s in (getattr(limits, "liquidity_exempt", ()) or ()))
+    if _exempt:
+        allowed = frozenset(set(allowed) | {s for s in _exempt if s})
+
     _write_json_atomic(st / LIQ_STATE_FILE, {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "ts_epoch": now_ts,
         "rule": cfg["rule"], "source": source_used, "floor": cfg["floor"],
         "floor_mult": cfg["floor_mult"], "max_notional": float(limits.max_notional),
         "n_volumes": len(volumes), "n_allowed": len(allowed),
-        "allowed": sorted(allowed), "fail": fail,
+        "allowed": sorted(allowed), "exempt": sorted(_exempt), "fail": fail,
     })
     if fail:
         print(f"[warn] 流动性白名单：{fail}", file=sys.stderr)
