@@ -1365,6 +1365,7 @@ impl ExposureStats {
 ///   归"减"类不影响结果，只是不占增仓的槽位）；
 /// * 带 `weight` 且 `目标名义 < 当前同向市值` ⇒ 减（Δ≤0 在本模式下走减仓，见 [`open_by_weight`]）；
 /// * 其余（空仓开仓 / 同向加仓）⇒ 归"增"。
+#[allow(clippy::too_many_arguments)]
 fn reorder_target_portfolio(
     list: Vec<usize>,
     decisions: &[Decision],
@@ -1372,13 +1373,21 @@ fn reorder_target_portfolio(
     bars_mem: &HashMap<String, Vec<Bar>>,
     pf: &PfCrypto,
     marks: &BTreeMap<String, f64>,
+    eq_by_time: &HashMap<String, f64>,
+    next_open: bool,
 ) -> Vec<usize> {
-    // 权益口径与 `open_by_weight` 同源（`marks` 已含本根 close；不是前视）
-    let eq = pf.equity(marks);
+    // 权益口径与 `open_by_weight` 同源（W81 F1）：`next_open` 用**决策时刻**权益
+    // （`eq_by_time`，上一时刻末）；其它 fill_mode 用当刻 `marks`（与改前一致）。
+    let eq_now = pf.equity(marks);
     let mut reduces: Vec<usize> = Vec::with_capacity(list.len());
     let mut others: Vec<usize> = Vec::with_capacity(list.len());
     for pi in list {
         let d = &decisions[plans[pi].di];
+        let eq = if next_open {
+            eq_by_time.get(&d.time).copied().unwrap_or(eq_now)
+        } else {
+            eq_now
+        };
         let bar = plans[pi]
             .fill
             .and_then(|bi| bars_mem.get(&d.ts_code).and_then(|v| v.get(bi)));
@@ -2505,6 +2514,17 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     let mut snap_t = String::new();
     let mut snap_date = String::new();
     let mut marks: BTreeMap<String, f64> = BTreeMap::new();
+    // 🔴 W81 F1（2026-12-29 老板拍板 / W80 审计 D1）：**每个时刻结束时**的权益，
+    //    key = 该时刻的 `time` 字符串（= 下一批决策的「决策时刻」）。
+    //    为什么需要：`fill_mode=next_open` 时，决策在 T 出、在 T+1 的**开盘**成交；
+    //    旧口径的定仓权益 = 成交 bar **收盘**的 `marks`（领先成交价 1 根 bar）。
+    //    这里在「时刻推进」时（首根新时刻 bar 更新 `marks` **之前**）给上一时刻补一条：
+    //    此刻 `marks` 仍全是上一时刻的收盘价 ⇒ `pf.equity(&marks)` 就是「上一时刻末」的权益。
+    //    只在 `NextOpen` 下被消费（`Close`/`NextClose` 的成交价与当刻权益同刻，无此偏）。
+    let mut eq_by_time: HashMap<String, f64> = HashMap::new();
+    // 最近一个时刻结束时的权益 —— 决策时间**不在** `eq_by_time` 里时的兜底
+    // （如 `manage` 用纯日期字符串出的决策：`d.time` = `YYYY-MM-DD`，不是任何 bar 时刻）。
+    let mut prev_time_eq: Option<f64> = None;
     let mut funding_done: std::collections::HashSet<(String, String, u32)> =
         std::collections::HashSet::new();
     // 资金费推进用的**全局时钟**（上一根 bar 的时刻）—— 资金费按"时间流逝"结，
@@ -2808,6 +2828,16 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         let Some(bar) = bars.get(*bi) else { continue };
         let date = date_of(bar);
 
+        // 🔴 W81 F1：**时刻推进**（本根 bar 属于新时刻）时，给「上一时刻」记下它的**收盘权益**。
+        //    位置必须在下面 `marks.insert(code, price_close)` **之前**：那时 `marks` 还全是
+        //    上一时刻的收盘价（本轮循环不会再动它）⇒ 记到的就是「上一时刻末」的权益。
+        //    这笔权益是**下一批（本时刻的 due）决策的决策时刻权益**：`next_open` 的定仓用它。
+        if t.as_str() != last_t.as_str() && !last_t.is_empty() {
+            let eq_end = pf.equity(&marks);
+            eq_by_time.insert(last_t.clone(), eq_end);
+            prev_time_eq = Some(eq_end);
+        }
+
         // 状态收集：**每个时刻只落一次**持仓行（2026-10-02 全项目审查修的真 bug）。
         //
         // 🔴 原先放在循环**末尾**逐 bar 落 → 同一时刻 N 个标的各落一次
@@ -2938,6 +2968,8 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                     pf: &mut pf,
                     marks: &mut marks,
                     rules: &mut rules,
+                    eq_by_time: &eq_by_time,
+                    prev_eq: prev_time_eq,
                     trades: &mut trades,
                     rejects: &mut rejects,
                     blocked: &mut blocked,
@@ -3018,7 +3050,16 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
             //    `max_positions` 临时挤爆，实测单轮 1640 条「仓位已满」拒单）。
             //    缺省（`target_portfolio=false`）**不进这一支** ⇒ 次序与引入前逐位相同。
             let list = if cfg.target_portfolio {
-                reorder_target_portfolio(list, &decisions, &plans, &bars_mem, &pf, &marks)
+                reorder_target_portfolio(
+                    list,
+                    &decisions,
+                    &plans,
+                    &bars_mem,
+                    &pf,
+                    &marks,
+                    &eq_by_time,
+                    matches!(cfg.fill_mode, FillMode::NextOpen),
+                )
             } else {
                 list
             };
@@ -3034,6 +3075,8 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                     pf: &mut pf,
                     marks: &mut marks,
                     rules: &mut rules,
+                    eq_by_time: &eq_by_time,
+                    prev_eq: prev_time_eq,
                     trades: &mut trades,
                     rejects: &mut rejects,
                     blocked: &mut blocked,
@@ -3109,6 +3152,8 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                 pf: &mut pf,
                 marks: &mut marks,
                 rules: &mut rules,
+                eq_by_time: &eq_by_time,
+                prev_eq: prev_time_eq,
                 trades: &mut trades,
                 rejects: &mut rejects,
                 blocked: &mut blocked,
@@ -3607,6 +3652,10 @@ struct BarExec<'a> {
     cfg: &'a CryptoCfg,
     pf: &'a mut PfCrypto,
     marks: &'a mut BTreeMap<String, f64>,
+    /// 🔴 W81 F1：**每个时刻结束时**的权益（key = 时刻字符串）—— `NextOpen` 的"决策时刻权益"。
+    eq_by_time: &'a HashMap<String, f64>,
+    /// 最近一个时刻结束时的权益（`d.time` 不是 bar 时刻时的兜底，如纯日期 `manage` 决策）。
+    prev_eq: Option<f64>,
     rules: &'a mut RulesCtx,
     trades: &'a mut Vec<CryptoTrade>,
     rejects: &'a mut Vec<CryptoReject>,
@@ -3631,6 +3680,23 @@ struct BarExec<'a> {
 }
 
 impl BarExec<'_> {
+    /// 🔴 W81 F1：**这条决策的「决策时刻」权益**（`fill_mode=next_open` 专用；其它模式 ⇒ None）。
+    ///
+    /// 口径 = 决策所在时刻**结束**时的权益（`eq_by_time`，上一时刻末的 `marks` 记出来；
+    /// 不是成交 bar 的收盘权益——那是领先成交价 1 根 bar 的旧口径）。
+    /// 找不到该时刻（决策时间不在时间轴上，如被裁到窗外）⇒ None ⇒ 调用方回落当刻权益
+    /// （与改前行为一致；不猜一个数）。
+    fn decision_equity(&self, d: &Decision) -> Option<f64> {
+        if matches!(self.cfg.fill_mode, FillMode::NextOpen) {
+            self.eq_by_time
+                .get(d.time.as_str())
+                .copied()
+                .or(self.prev_eq)
+        } else {
+            None
+        }
+    }
+
     /// 执行一条计划（决策下标经 `pi` 间接定位）。
     ///
     /// `t` = 该时刻（成交时刻）；`recheck` = 成交后是否立即复查强平（既有 ③b）。
@@ -3704,10 +3770,13 @@ impl BarExec<'_> {
                 //    ⇒ 目标记 0。详见 [`ExposureObs::note_close_marker`]。
                 self.ctr.exposure.note_close_marker(&d.ts_code);
             } else {
-                // 目标名义用的是**决策时刻的权益**（与 `open_by_weight` 同一口径：`marks` 已含本根 close）；
+                // 目标名义用的是**决策时刻的权益**（W81 F1：`next_open` 用 `eq_by_time`
+                // 的「上一时刻末」权益，与 `open_by_weight` 同一口径；其它模式用当刻 `marks`）。
                 // `cur` = 当前**同向**持仓市值（反向仓走"平旧"分支，不算目标增量）——
                 // `delta = 目标 − cur` 就是"这一笔**真要下单**多少名义"，只有它进分母。
-                let eq = self.pf.equity(self.marks);
+                let eq = self
+                    .decision_equity(d)
+                    .unwrap_or_else(|| self.pf.equity(self.marks));
                 let want_long = d.action == "buy";
                 let cur = self
                     .pf
@@ -3801,6 +3870,9 @@ impl BarExec<'_> {
         recheck: bool,
         fill: Option<FillPx>,
     ) -> Result<(), String> {
+        // 先算好再进 `match execute(..)`：`&mut *self.pf` 等会把 `self` 可变借用住，
+        // 不能在同一条调用里再读 `self.eq_by_time`（E0502）。
+        let sizing_eq = self.decision_equity(d);
         match execute(
             &mut *self.pf,
             d,
@@ -3809,6 +3881,7 @@ impl BarExec<'_> {
             &mut *self.marks,
             &mut *self.rules,
             &mut *self.legs,
+            sizing_eq,
             fill,
         ) {
             // `Ok(None)`（DEF-20261022-18）：目标权重双向模式下"死区/已满足"的
@@ -4198,6 +4271,32 @@ fn tick_size_of(rules: &RulesCtx, code: &str) -> Option<f64> {
         .and_then(|f| f.by_symbol.get(code))
         .map(|r| r.tick_size)
         .filter(|t| t.is_finite() && *t > 0.0)
+}
+
+/// 逐标的 `stepSize`（`--symbol-filters` 给了才有）；缺失/非正 ⇒ None。
+fn step_size_of(rules: &RulesCtx, code: &str) -> Option<f64> {
+    rules
+        .filters
+        .as_ref()
+        .and_then(|f| f.by_symbol.get(code))
+        .map(|r| r.step_size)
+        .filter(|s| s.is_finite() && *s > 0.0)
+}
+
+/// 🔴 W81 F2（2026-12-29 老板拍板 / W80 审计 D2）：**平/减仓数量按 `stepSize` 向下取整**，
+/// 与实盘 `apps/live_crypto/executor.py::quantize_qty` 同式（`ROUND_DOWN`）：
+/// `floor(size / step) * step`，末尾 `round_n(..., 6)` 只为消浮点尾数（同 `apply_order_rules`）。
+///
+/// * **没有该标的 step**（没给 `--symbol-filters`）⇒ **原样返回**（恒等映射 ⇒ 不给表的 run
+///   逐位不变）；
+/// * 向下取整 = 少平（不会多卖）⇒ 永远不会越过持仓；
+/// * 不做 `minQty` / `minNotional` 判定：实盘 reduceOnly 的这两条边界口径还没实测
+///   （W80 D2 注③）；本函数只补「数量格点」这一条（与老板 12-29 令的措辞一致）。
+fn floor_size_to_step(code: &str, size: f64, rules: &RulesCtx) -> f64 {
+    match step_size_of(rules, code) {
+        Some(step) => sim_core::fmt::round_n((size / step).floor() * step, 6),
+        None => size,
+    }
 }
 
 /// **强平判定的一次观测**：同一根 bar 的价格三件 + 该符号的价格最小变动单位。
@@ -4759,6 +4858,8 @@ fn execute(
     marks: &mut BTreeMap<String, f64>,
     rules: &mut RulesCtx,
     legs: &mut LegBook,
+    // 🔴 W81 F1：**决策时刻权益**（`next_open` 时由调用方给；None ⇒ 用当刻 `pf.equity(marks)`）。
+    sizing_eq: Option<f64>,
     fill: Option<FillPx>,
 ) -> Result<Option<CryptoTrade>, String> {
     let code = d.ts_code.as_str();
@@ -4885,6 +4986,11 @@ fn execute(
                 if qty >= p.size { None } else { Some(qty) }
             }
         };
+        // 🔴 W81 F2：平/减仓数量按该标的 `stepSize` **向下取整**（与实盘 `executor.quantize_qty`
+        //    同式）。只作用于**部分平仓**（`Some(q)`，`close_frac<1`）——`None` = 全平
+        //    （`pf.close` 用整仓 `p.size`，它本身已在格点上）。没有过滤器表 ⇒ 恒等（行为不变）。
+        //    旧口径（W81 前）只 `round_size`(6 位) ⇒ 持仓会变成非 step 格点（实测 251/257 笔 trim）。
+        let part = part.map(|q| floor_size_to_step(code, q, rules));
         // 契约 v10：订单模型给了显式成交（限价/条件单/挂单）⇒ 按**那一笔的费率类**平仓
         //（`Taker` = 吃滑点 + taker 费率；`Maker` = 不吃滑点 + maker 费率）；
         // 市价单（`fill=None`）仍走账本全局 `exit_fill` ⇒ 旧行为逐位不变。
@@ -4990,7 +5096,7 @@ fn execute(
             //     越过 MMR 档位表上限 200 万 ⇒ 引擎 fail-closed 拒算）。
             //    等价写法：`w_eff = frac × 杠杆`（目标名义 = 权益 × w_eff），
             //    于是它和 `weight` 共用同一条目标组合路径（减/平/再平衡/deadband 全部复用）。
-            let eq = pf.equity(marks);
+            let eq = sizing_eq.unwrap_or_else(|| pf.equity(marks));
             if !(eq.is_finite() && eq > 0.0) {
                 return Err(format!("净值非正（{eq}）⇒ 无法按「权益 × frac」定仓"));
             }
@@ -5005,6 +5111,7 @@ fn execute(
                 lev,
                 cfg,
                 marks,
+                sizing_eq,
                 rules,
                 &d.time,
                 true,
@@ -5015,7 +5122,7 @@ fn execute(
         }
         (None, None, None) => {
             // 没给定仓列 ⇒ 按默认系数（同样是**目标保证金**口径，与 frac 同一条语义）
-            let eq = pf.equity(marks);
+            let eq = sizing_eq.unwrap_or_else(|| pf.equity(marks));
             if !(eq.is_finite() && eq > 0.0) {
                 return Err(format!("净值非正（{eq}）⇒ 无法按「权益 × 默认系数」定仓"));
             }
@@ -5030,6 +5137,7 @@ fn execute(
                 lev,
                 cfg,
                 marks,
+                sizing_eq,
                 rules,
                 &d.time,
                 true,
@@ -5058,7 +5166,7 @@ fn execute(
         let (n2, px2) = apply_order_rules(code, direction, lev, n, price, rules)?;
         // 账户级闸（P3）：单笔路径也要过（否则直接给数量的单绕过总敞口/保证金上限）
         let notional2 = n2 * px2;
-        check_book_caps(pf, marks, cfg, notional2, notional2 / lev)?;
+        check_book_caps(pf, marks, sizing_eq, cfg, notional2, notional2 / lev)?;
         let tr = pf.open_at(code, direction, px2, n2, &bar.time, Some(lev), class)?;
         // 契约 v8：开/加仓也要落腿账本（否则"这条腿现在有多少"永远算不出来）
         apply_leg_trade(pf, legs, &tr, d.leg.as_deref())?;
@@ -5083,6 +5191,7 @@ fn execute(
             lev,
             cfg,
             marks,
+            sizing_eq,
             rules,
             &d.time,
             false,
@@ -5124,7 +5233,7 @@ fn execute(
     let tr = {
         let (size2, px2) = apply_order_rules(code, direction, lev, size, price, rules)?;
         let notional2 = size2 * px2;
-        check_book_caps(pf, marks, cfg, notional2, notional2 / lev)?;
+        check_book_caps(pf, marks, sizing_eq, cfg, notional2, notional2 / lev)?;
         pf.open_at(code, direction, px2, size2, &bar.time, Some(lev), class)?
     };
     apply_leg_trade(pf, legs, &tr, d.leg.as_deref())?;
@@ -5191,6 +5300,8 @@ fn execute(
 fn check_book_caps(
     pf: &PfCrypto,
     marks: &BTreeMap<String, f64>,
+    // 🔴 W81 F1：决策时刻权益（`next_open` 时由调用方给；None ⇒ 用当刻 `pf.equity(marks)`）。
+    sizing_eq: Option<f64>,
     cfg: &CryptoCfg,
     add_notional: f64,
     add_margin: f64,
@@ -5198,7 +5309,8 @@ fn check_book_caps(
     if cfg.max_gross_ratio.is_none() && cfg.max_margin_ratio.is_none() {
         return Ok(());
     }
-    let eq = pf.equity(marks);
+    // 与定仓同一条权益口径（W81 F1）：`next_open` 用「上一时刻末」的权益，不再是本 bar 收盘。
+    let eq = sizing_eq.unwrap_or_else(|| pf.equity(marks));
     if !(eq.is_finite() && eq > 0.0) {
         // 权益不可解释时**不在这里拦**（各定仓路径自己有校验，避免把"算不出"误报成"超限"）
         return Ok(());
@@ -5246,6 +5358,8 @@ fn open_by_weight(
     lev: f64,
     cfg: &CryptoCfg,
     marks: &BTreeMap<String, f64>,
+    // 🔴 W81 F1：**决策时刻权益**（`next_open` 时由调用方给；None ⇒ 用当刻 `pf.equity(marks)`）。
+    sizing_eq: Option<f64>,
     rules: &mut RulesCtx,
     decision_time: &str,
     force_target: bool,
@@ -5258,9 +5372,12 @@ fn open_by_weight(
     if !w.is_finite() || w < 0.0 || (!force_target && w > 1.0) {
         return Err(format!("weight 非法（须在 [0,1]，实际 {w}）"));
     }
-    // 权益口径 = `marks`（本轮已处理 bar 的收盘价；与日级权益曲线 `pf.equity(&marks)` 同源）。
-    // **不是前视**：决策就产生在这根 bar 的收盘上（`marks` 在 `execute` 开头已写入本根 close）。
-    let eq = pf.equity(marks);
+    // 权益口径（W81 F1，2026-12-29 老板拍板）：**决策时刻权益**。
+    //   · `next_open`（默认）：`sizing_eq` = 决策所在时刻**结束**时记下的权益（`eq_by_time`）——
+    //     成交价是下一根 bar 的开盘，旧口径却拿**成交 bar 收盘**的 marks 定仓（领先 1 根 bar）。
+    //   · 其余 fill_mode（`close`/`next_close`）：`sizing_eq` 为 None ⇒ 用当刻 `pf.equity(marks)`
+    //     （成交价与当刻权益同刻，无此偏；行为与改前逐位一致）。
+    let eq = sizing_eq.unwrap_or_else(|| pf.equity(marks));
     if !(eq.is_finite() && eq > 0.0) {
         return Err(format!("权益非正（{eq}），无法按 weight 定仓"));
     }
@@ -5326,7 +5443,7 @@ fn open_by_weight(
         let (size2, px2) = apply_order_rules(code, direction, lev, size, price, rules)?;
         // 账户级闸（P3）：组合总敞口 / 保证金占用（与实盘 `max_gross_ratio` 同轴）
         let notional2 = size2 * fill_ref;
-        check_book_caps(pf, marks, cfg, notional2, notional2 / lev)?;
+        check_book_caps(pf, marks, sizing_eq, cfg, notional2, notional2 / lev)?;
         let tr = pf.open_at(code, direction, px2, size2, &bar.time, Some(lev), class)?;
         // P0-3 回显：**实际**名义 / 保证金 / 等效杠杆（口径 = 账本同款：滑点后价 × 量）
         let notional = size2 * fill_ref;
@@ -5363,7 +5480,8 @@ fn open_by_weight(
         return Ok(None);
     }
     let qty = if price > 0.0 {
-        rules::round_size((-delta) / price)
+        // 🔴 W81 F2：净减仓数量也按该标的 `stepSize` 向下取整（与实盘 `executor.quantize_qty` 同式）。
+        floor_size_to_step(code, rules::round_size((-delta) / price), rules)
     } else {
         0.0
     };
@@ -5951,8 +6069,10 @@ mod tests {
 
     /// 🔴 **死区吞掉的增仓意图不进「兑现率」分母**（2026-11-26，`DEF-20261125-01` 的配套口径）。
     ///
-    /// 1 只标的、`rebalance_tol=0.05`：bar0 按 `weight=0.5` 建仓（成交），此后每根 bar 价格跌 1%
-    /// 并重新声明 `weight=0.5` ⇒ `Δ > 0` 但 `Δ/权益 ≈ 0.25% ≤ 5%` ⇒ **全是 no-op**（引擎不下单）。
+    /// 1 只标的、`rebalance_tol=0.05`：bar0 按 `weight=0.5` 建仓（成交），此后每根 bar 价格跌 0.5%
+    /// 并重新声明 `weight=0.5` ⇒ `Δ > 0` 但 `Δ/权益 ≤ 5%` ⇒ **全是 no-op**（引擎不下单）。
+    /// （W81 F1 注：定仓权益改成**决策时刻**权益后，1% 的日跌幅在末段会顶破 5% 死区；
+    ///   跌幅改成 0.5% 才维持"全都是 no-op"的前提 —— 断言的本意与数字不变。）
     ///
     /// 判据：分母只留 bar0 那一次真意图 ⇒ `realization > 0.99`；被吞的记在 `n_deadband_intents`。
     /// 不修的话这 20 条不可能兑现的意图会稀释兑现率（≈0.5/(0.5+0.05)）——
@@ -5966,7 +6086,7 @@ mod tests {
         let mut bars: Vec<String> = Vec::new();
         let mut dec: Vec<String> = Vec::new();
         for i in 0..n {
-            let px = 100.0 * 0.99_f64.powi(i as i32);
+            let px = 100.0 * 0.995_f64.powi(i as i32);
             bars.push(format!(
                 "'DBSYMUSDT','2026-10-01 00:{i:02}:00',{px},{px},{px},{px},0,0"
             ));
@@ -11108,5 +11228,138 @@ mod tests {
         let store = Store::open_ex(&p, &q, None).expect("open");
         let err = run(&store, &cfg()).expect_err("必须拒跑");
         assert!(err.contains("limit_px"), "要点名缺哪一列：{err}");
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // W81 F1/F2（2026-12-29 老板拍板；W80 审计 D1/D2）：回测对齐实盘的两处修
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// 🔴 **W81 F1**：`next_open` 的 weight 定仓权益 = **决策时刻**（上一时刻末）权益，
+    /// 不是成交 bar 收盘权益（旧口径领先成交价 1 根 bar，W80 D1）。
+    ///
+    /// 夹具：A 先买 50%（t0 决策 → t1 开盘 100 成交）→ t1 决策 B 买 30% → t2 开盘 100 成交；
+    /// t2 收盘 A 涨到 200 ⇒ 权益 10 万 → 15 万。
+    /// · 旧口径（成交 bar 收盘权益 15 万）⇒ B 目标 4.5 万 ÷ 100 = **450** 张；
+    /// · 新口径（t1 末权益 10 万）⇒ B 目标 3 万 ÷ 100 = **300** 张。
+    /// **能变红**：把 `decision_equity` 换回 `pf.equity(marks)` ⇒ B 的 size 变 450。
+    #[test]
+    fn weight_sizing_uses_decision_time_equity_not_fill_bar_close() {
+        let bars = [
+            "'AUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'AUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'AUSDT','2026-10-01 00:02:00',100.0,200.0,100.0,200.0,0,0",
+            "'BUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'BUSDT','2026-10-01 00:02:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = [
+            "'AUSDT','2026-10-01 00:00:00','buy',0.5",
+            "'BUSDT','2026-10-01 00:01:00','buy',0.3",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.slippage = 0.0;
+        let s = run(&store, &c).expect("run");
+        assert!(s.rejects.is_empty(), "不该拒单：{:?}", s.rejects);
+        let bt = s
+            .trades
+            .iter()
+            .find(|t| t.symbol == "BUSDT")
+            .expect("B 该成交");
+        assert!(
+            (bt.size - 300.0).abs() < 1e-6,
+            "B 的定仓权益应是**决策时刻**（t1 末 10 万）⇒ 0.3×10万/100 = 300；实得 {}（旧口径=450）",
+            bt.size
+        );
+    }
+
+    /// 🔴 **W81 F2（close_frac 半边）**：`close_frac` 部分平仓按 `stepSize` **向下取整**
+    /// （与实盘 `executor.quantize_qty` 同式 ROUND_DOWN）。
+    ///
+    /// 夹具：`--symbol-filters` 给 `BTCUSDT.step_size=0.25`；capital 10 万、价 100：
+    /// weight 0.4 ⇒ 400 张；再发 `close_frac=0.3333333333`（= A2 的 `trim_frac`）⇒
+    /// 400×0.3333333333 = 133.3333… → floor 0.25 ⇒ **133.25**（余 266.75）。
+    /// **能变红**：去掉 `floor_size_to_step`（回到 round_n 6 位）⇒ 平仓量 133.333333 ⇒ 红。
+    #[test]
+    fn close_frac_reduce_is_floored_to_step_size_like_live() {
+        let path = tmp_json(
+            "flt_w81_closefrac",
+            r#"{"symbols":{"BTCUSDT":{"step_size":0.25,"min_qty":0.25,
+                 "tick_size":0.1,"min_notional":0.0}}}"#,
+        );
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:03:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.4,NULL",
+            "'BTCUSDT','2026-10-01 00:01:00','sell',NULL,0.3333333333",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight, close_frac", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.slippage = 0.0;
+        c.symbol_filters = Some(path.clone());
+        let s = run(&store, &c).expect("run");
+        assert!(s.rejects.is_empty(), "不该拒单：{:?}", s.rejects);
+        assert_eq!(s.trades.len(), 2, "开 + 部分平：{:?}", s.trades);
+        assert_eq!(s.trades[0].size, 400.0, "开仓应为 400 张");
+        assert_eq!(s.trades[1].action, "reduce", "close_frac<1 走部分平仓");
+        assert!(
+            (s.trades[1].size - 133.25).abs() < 1e-9,
+            "减仓量应 = floor(400×0.3333333333 / 0.25)×0.25 = 133.25；实得 {}",
+            s.trades[1].size
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 🔴 **W81 F2（weight-rebalance 净减仓半边）**：`weight_rebalance` 的净减仓也按 `stepSize`
+    /// 向下取整（不是只修 `close_frac`）。
+    ///
+    /// 夹具：step 0.25；weight 0.4 ⇒ 400 张；再发 weight 0.3001 ⇒ 目标 30010、现市值 40000 ⇒
+    /// Δ = −9990 ⇒ 数量 99.9 → floor 0.25 ⇒ **99.75**。
+    /// **能变红**：`open_by_weight` 的净减仓不加 `floor_size_to_step` ⇒ 99.9 ⇒ 红。
+    #[test]
+    fn weight_rebalance_reduce_is_floored_to_step_size_like_live() {
+        let path = tmp_json(
+            "flt_w81_wrebal",
+            r#"{"symbols":{"BTCUSDT":{"step_size":0.25,"min_qty":0.25,
+                 "tick_size":0.1,"min_notional":0.0}}}"#,
+        );
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:02:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:03:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.4",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',0.3001",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.slippage = 0.0;
+        c.weight_rebalance = true;
+        c.symbol_filters = Some(path.clone());
+        let s = run(&store, &c).expect("run");
+        assert!(s.rejects.is_empty(), "不该拒单：{:?}", s.rejects);
+        assert_eq!(s.trades.len(), 2, "开 + 净减仓：{:?}", s.trades);
+        assert_eq!(s.trades[1].action, "reduce", "目标下移走减仓");
+        assert!(
+            (s.trades[1].size - 99.75).abs() < 1e-9,
+            "净减仓量应 = floor(99.9 / 0.25)×0.25 = 99.75；实得 {}",
+            s.trades[1].size
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
