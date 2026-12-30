@@ -49,6 +49,19 @@ def _check(name: str, cond, detail: str = "") -> None:
         print(f"  FAIL {name}" + (f"：{detail}" if detail else ""))
 
 
+def _read_decisions(path) -> pd.DataFrame:
+    """读回 decisions 小夹具（DuckDB 带 ts_code 谓词的有界读；保持落盘行序）。"""
+    import duckdb                                                    # noqa: PLC0415
+
+    con = duckdb.connect()
+    try:
+        return con.execute(
+            "SELECT * FROM read_parquet(?) WHERE ts_code = '1000BONKUSDT'",
+            [str(path)]).fetchdf()
+    finally:
+        con.close()
+
+
 class _NoTrim:
     """最小策略：manage 什么都不做（只测 scaled/cleared 状态机）。"""
 
@@ -371,7 +384,7 @@ def test_w5_f11_order_by_step() -> None:
     with tempfile.TemporaryDirectory() as td:
         out1 = Path(td) / "d1.parquet"
         write_decisions(df, "unused", out1, t_ty="TIMESTAMP")
-        r1 = pd.read_parquet(out1)
+        r1 = _read_decisions(out1)
         _check("W5a 落盘行序 = step 升序（sig:close 在前，与输入顺序无关）",
                len(r1) == 2 and str(r1.iloc[0]["note"]) == "sig:close"
                and str(r1.iloc[1]["note"]) == "wgt:rebalance", str(r1[["note"]]))
@@ -380,7 +393,7 @@ def test_w5_f11_order_by_step() -> None:
         df2 = df.iloc[::-1].reset_index(drop=True)
         out2 = Path(td) / "d2.parquet"
         write_decisions(df2, "unused", out2, t_ty="TIMESTAMP")
-        r2 = pd.read_parquet(out2)
+        r2 = _read_decisions(out2)
         _check("W5c 输入反序 ⇒ 输出行序一致（确定性）",
                list(r2["note"]) == list(r1["note"]), str(r2[["note"]]))
         # 没有 step 列 ⇒ 退回旧排序键、不报错
@@ -388,7 +401,7 @@ def test_w5_f11_order_by_step() -> None:
         out3 = Path(td) / "d3.parquet"
         write_decisions(df3, "unused", out3, t_ty="TIMESTAMP")
         _check("W5d 无 step 列 ⇒ 仍可落盘（旧键兜底）",
-               len(pd.read_parquet(out3)) == 2)
+               len(_read_decisions(out3)) == 2)
 
 
 # ─────────────────────────────── W6：F4 g1 白名单豁免 ───────────────────────────────

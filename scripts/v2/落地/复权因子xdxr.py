@@ -153,10 +153,12 @@ def union_events_for_days(work_days, *, xdxr_dir=None) -> dict:
         if not f.exists():
             continue
         try:
-            df = pd.read_parquet(f)
+            # H13 有界读：ex_date 谓词下推给 DuckDB，只取 work_days 的行（不整表进 pandas）
+            df = _con().execute(
+                "SELECT * FROM read_parquet(?) WHERE ex_date IN (SELECT unnest(?))",
+                [f.as_posix(), sorted(wd)]).df()
         except Exception as e:  # noqa: BLE001
             raise ValueError(f"事件并集表读不了：{f} —— {e}") from e
-        df = df[df["ex_date"].astype(str).isin(wd)]
         for r in df.itertuples(index=False):
             out.setdefault(r.ts_code, {})[str(r.ex_date)] = {
                 "category": int(r.category),

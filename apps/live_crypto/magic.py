@@ -4112,8 +4112,9 @@ def prewarm_funding(*, strategy_path: str | None = None,
     try:
         cp = funding_cache_paths(st)[0]
         if cp.exists():
-            import pandas as _pd_pw                               # noqa: PLC0415
-            out["cache_rows"] = int(len(_pd_pw.read_parquet(cp, columns=["symbol"])))
+            import pyarrow.parquet as _pq_pw                       # noqa: PLC0415
+            # H13：只读 footer 元数据取行数（不把整张缓存读进 pandas）
+            out["cache_rows"] = int(_pq_pw.ParquetFile(cp).metadata.num_rows)
     except Exception as e:                                       # noqa: BLE001
         out["cache_rows_error"] = f"{type(e).__name__}: {str(e)[:120]}"
     if out.get("ok") and out.get("cache_rows") is None:
