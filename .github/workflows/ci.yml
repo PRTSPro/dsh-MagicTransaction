@@ -26,7 +26,12 @@ jobs:
         run: python -m compileall -q apps scripts
 
       - name: Research-lab model picker self-test (pure, offline)
-        run: python apps/research_lab/model_picker.py --self-test
+        # runner 上没有 ~/.dsh 的 LLM 密钥文件时 load_key() 会 SystemExit(1) ⇒ 给一个假文件让它走到"跳过真端点"分支
+        env:
+          ADATA_LLM_ENV: ${{ runner.temp }}/ci_llm.env
+        run: |
+          echo "OPENAI_API_KEY=dummy" > "$ADATA_LLM_ENV"
+          python apps/research_lab/model_picker.py --self-test
 
       - name: Live risk gates unit tests (pure, offline)
         run: python apps/live_crypto/tests/test_risk.py
@@ -34,6 +39,9 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # 仓库 .cargo/config.toml 的 target-dir 是 Windows 路径（本机约定）⇒ Linux runner 用环境变量覆盖
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
 
