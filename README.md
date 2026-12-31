@@ -258,3 +258,7 @@ Rust 引擎源码改动后：`%PY% scripts\md_tools\build.py build --release`（
 - **指标口径**：ewm 严格对齐 pandas 默认（adjust=False + ignore_na=False）；增量以 900 根预热接力，
   与全量重算差 ≤1e-9（oracle 互验见 `工作区\指标库_20260919\01_指标互验.py`）
 - 建设过程存档：`G:\CHESHI\工作区\分钟库建设\`（历史，只读；`D:\CHESHI\` 同名目录 2026-10-30 实测已不存在）；v1 退役备份 `E:\A-data_backup\v1_退役_20260922\`（**2026-10-30 实测已整棵删除**）
+
+## License
+
+MIT — see [LICENSE](LICENSE).
