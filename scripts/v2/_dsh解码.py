@@ -158,7 +158,7 @@ def ws_dir_name(ws: str) -> str:
 
     ⚠️ 是**连续分隔符折叠成一个 -**，不是逐个替换（2026-10-12 实测踩过：
     逐个替换算出 --E--A-data-- ⇒ 源目录找不到、静默 0 条）。
-    实测样例：C:\Users/<user> -> --C-Users-17151--。
+    实测样例：C:\Users\<user> -> --C-Users-<user>--。
     """
     import re
     body = re.sub(r"[:\\/]+", "-", str(ws)).strip("-")
@@ -328,7 +328,11 @@ def conv_md(meta: dict, conv: list) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="DSH 会话 -> 归档 + 操作台账 NDJSON（隔离 python）")
-    ap.add_argument("--root", default=r"C:/Users/<user>/.dsh/sessions", help="DSH 会话根（只读）")
+    ap.add_argument("--root",
+                    default=os.path.join(os.environ.get("DSH_HOME")
+                                         or os.path.join(os.path.expanduser("~"), ".dsh"),
+                                         "sessions").replace("\\", "/"),
+                    help="DSH 会话根（只读）")
     ap.add_argument("--workspace", default=WS_DEFAULT, help=r"只收该工作区（默认 E:\A-data）")
     ap.add_argument("--archive", default=ARCHIVE_DEFAULT, help="会话归档目录（资产）")
     ap.add_argument("--no-archive", action="store_true", help="只出操作 NDJSON，不写归档")

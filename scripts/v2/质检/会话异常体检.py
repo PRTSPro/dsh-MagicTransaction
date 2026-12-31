@@ -123,7 +123,8 @@ _SRC = re.compile(r"来源：\s*([^｜|\s]+)")
 FIRST_MSG_CHARS = 60
 
 #: 隔离解释器（解 zstd 用；与 `回看.py::ISO_PY_DEFAULT` 同一台，可 ADATA_ISO_PY 覆盖）
-ISO_PY_DEFAULT = Path(r"C:\Users/<user>\.workbuddy\binaries\python\envs\default\Scripts\python.exe")
+ISO_PY_DEFAULT = (Path.home() / ".workbuddy" / "binaries" / "python" / "envs" / "default"
+                  / "Scripts" / "python.exe")
 
 _DEEP_CODE = r"""
 import zstandard, sys, json, collections

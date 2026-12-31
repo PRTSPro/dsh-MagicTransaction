@@ -1,3 +1,21 @@
+# A-data · 一屏入口
+
+> **作品集导览（AI-agent 工程方向）**：先看 [docs/PORTFOLIO.md](docs/PORTFOLIO.md) —— 一屏 pitch、架构图、复核过的关键数字、必读 5 条路径、3 分钟演示与 AI-agent case study。
+
+- **是什么**：由 AI agent 团队长期运营的量化研究与交易系统 —— 三层数据湖（原始 → 事实 → 10 个 DuckLake）+ Rust 回测引擎 + 实盘容器 + AI-agent 治理层（`AGENTS.md` / 25 skills / 3 模式 `staff·dev·prod` / 子代理协作 / 88 域门禁 / 每日复盘）。
+- **架构（一图）**：数据层 → 策略/回测 → 实盘容器 → AI-agent 层（Mermaid 架构图见 [docs/PORTFOLIO.md §2](docs/PORTFOLIO.md#2-架构)）。
+- **3 分钟演示**：`python apps/research_lab/model_picker.py --self-test` → `python apps/live_crypto/tests/test_w83_live_fixes.py` → `python scripts/v2/质检/门禁.py --dry-run --full`（详见 PORTFOLIO §5；全部离线、无数据无 key）。
+- **数字**（2026-12-31 本树重算）：1,703 commits · 1,635 tracked files · Python 674 文件/373,202 行 · Rust 67 文件/85,672 行 · 25 skills · 47 篇 agent docs · 88 门禁域 · 740 个 Rust `#[test]` · 183 个 Python 测试文件（复算口径见 PORTFOLIO §3）。
+- **AI-agent 层入口**：[`AGENTS.md`](AGENTS.md)（必驻层）· [`.agents/skills/`](.agents/skills/)（25 技能）· [`.agents/docs/投资系统总纲.md`](.agents/docs/投资系统总纲.md)（§6 三模式）· [`.agents/skills/team-collab/SKILL.md`](.agents/skills/team-collab/SKILL.md)（协作协议）· [`.agents/docs/实盘容器化.md`](.agents/docs/实盘容器化.md)（实盘/事故档案）。
+
+---
+
+## 内部运维手册
+
+> 以下为项目原始 README 正文（内部运维细节，内容未改动）。
+
+---
+
 # A-data 分钟库
 
 A 股分钟级行情数据库（事实层 Parquet + **十个在役 DuckLake**：业务层 / 财务 / 指数 / 股票池 / 指标 / 加密 / 公告 / 研报 / 期货 / TradFi 永续）。**现行系统 = v2 单层**：

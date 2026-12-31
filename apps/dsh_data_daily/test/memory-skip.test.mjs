@@ -24,7 +24,7 @@
  *   · 把 `classifyOutcome` 的兜底文案分支删掉 ⇒ ② 红；
  *   · 把 `attempt()` 里的 `record.reason = verdict.reason` 删掉 ⇒ ①③ 红（reason 缺失）。
  *
- * ⚠️ 全部跑在临时 DSH_HOME（mkdtemp）里，**不读写真实** `C:\Users/<user>\.dsh` 状态、不 spawn 真进程。
+ * ⚠️ 全部跑在临时 DSH_HOME（mkdtemp）里，**不读写真实** `%USERPROFILE%\.dsh` 状态、不 spawn 真进程。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

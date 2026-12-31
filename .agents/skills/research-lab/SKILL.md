@@ -23,7 +23,7 @@ description: 'A-data 研究工场（假说产能流水线）驱动手册(E:\A-da
 
 | 命令 | 做什么 | 判据 / 说明 |
 |:--|:--|:--|
-| `%PY% apps\research_lab\cli.py doctor` | 查镜像 `adata-rdagent:1.0.0` + 密钥文件 + 面板 | 缺镜像 ⇒ 提示 `docker build`；缺密钥 ⇒ 指 `C:\Users/<user>\.dsh\storages\research-lab\opencode.env` |
+| `%PY% apps\research_lab\cli.py doctor` | 查镜像 `adata-rdagent:1.0.0` + 密钥文件 + 面板 | 缺镜像 ⇒ 提示 `docker build`；缺密钥 ⇒ 指 `%USERPROFILE%\.dsh\storages\research-lab\opencode.env` |
 | `… cli.py panel [--start --end --top]` | 从 `ducklake_crypto_v2` 造面板（parquet） | 三条断言：每日 ≤ top / close 非空 / close>0；默认 `2020-01-01..2026-10-31`、top 60 |
 | `… cli.py h5` | parquet → 容器内 `daily_pv.h5` | 断言 MultiIndex 层级 `[instrument, datetime]`、写后读回行数/列名一致 |
 | `… cli.py selftest` | 评价器自检（四条可红判据） | 方向 / 随机 / 5 键+`name="0"` / **对齐不变性 ≤1e-9** |

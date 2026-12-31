@@ -55,7 +55,7 @@ except ImportError:                                       # pragma: no cover
     requests = None
 
 SERVE_ARGS = ["serve", "--port", "0", "--hostname", "127.0.0.1"]
-DEFAULT_EXE = r"C:\Users/<user>\AppData\Roaming\npm\opencode.cmd"
+DEFAULT_EXE = str(Path.home() / "AppData" / "Roaming" / "npm" / "opencode.cmd")
 DONE_TYPES = ("session.execution.succeeded", "session.execution.failed",
               "session.execution.interrupted")
 _SRV = None                                                # 模块级常驻单例

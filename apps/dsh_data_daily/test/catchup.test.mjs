@@ -16,7 +16,7 @@
  *   ② 槽位距 now > maxCatchUpMinutes ⇒ 仍然不补（反向断言，防止改成"永远补"）；
  *   ③ 窗口内多个槽位 ⇒ 只补最近一次（catchUp=once）。
  *
- * ⚠️ 全部跑在临时 DSH_HOME 里（mkdtemp），**不读写真实** `C:\Users/<user>\.dsh` 状态。
+ * ⚠️ 全部跑在临时 DSH_HOME 里（mkdtemp），**不读写真实** `%USERPROFILE%\.dsh` 状态。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

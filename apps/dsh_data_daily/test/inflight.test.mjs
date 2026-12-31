@@ -11,7 +11,7 @@
  *   · 已经有终态的 start 不许再判中断（重启竞态：终态写完后进程才退）。
  *   · 超出 `maxCatchUpMinutes` 只记 interrupted、不补跑（窗口是策略，不许静默绕过）。
  *
- * ⚠️ 全部跑在临时 DSH_HOME 里（mkdtemp），**不读写真实** `C:\Users/<user>\.dsh` 状态。
+ * ⚠️ 全部跑在临时 DSH_HOME 里（mkdtemp），**不读写真实** `%USERPROFILE%\.dsh` 状态。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

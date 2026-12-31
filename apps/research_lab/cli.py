@@ -320,7 +320,8 @@ def cmd_native_doctor(_: argparse.Namespace) -> int:
     print(f"  新栈资产 : {'✅ 齐备' if not miss else '❌ 缺 ' + ', '.join(miss)}")
     ok &= not miss
     # opencode 入口（本机登录态，无需密钥文件）
-    oc = os.environ.get("ADATA_OPENCODE_CMD", r"C:\Users/<user>\AppData\Roaming\npm\opencode.cmd")
+    oc = os.environ.get("ADATA_OPENCODE_CMD",
+                        str(Path.home() / "AppData" / "Roaming" / "npm" / "opencode.cmd"))
     exists = Path(oc).exists()
     print(f"  opencode  : {'✅' if exists else '❌'} {oc}")
     ok &= exists

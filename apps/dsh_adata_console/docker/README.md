@@ -8,7 +8,7 @@ DSH 侧另有「仪表台·独立」tab 用 iframe 打开同一个端口（原�
 ```powershell
 cd apps\dsh_adata_console\docker
 docker compose -f compose.yml up -d --build
-# 本机打开 http://127.0.0.1:8787 ；tailnet 设备打开 http://192.0.2.11:8787
+# 本机打开 http://127.0.0.1:8787 ；tailnet 设备打开 http://<TAILNET_IP>:8787
 docker compose -f compose.yml ps          # 等 healthy
 ```
 
@@ -29,7 +29,7 @@ ports:
 ```
 
 - `docker port` = `8787/tcp -> 0.0.0.0:8787` + `[::]:8787`；监听在 `::`（双栈，IPv4 一样进得来）。
-- 本机 `127.0.0.1:8787`、局域网 `192.168.1.100:8787`、tailnet `192.0.2.11:8787` 三条实测都 **200**。
+- 本机 `127.0.0.1:8787`、局域网 `192.168.1.100:8787`、tailnet `<TAILNET_IP>:8787` 三条实测都 **200**。
 - **为什么不用具体 IP 发布**：Docker Desktop 发布到具体 IP 时会在内部回环端口 bind 失败
   （`failed to bind host port 127.0.0.1:32xxx/tcp: address already in use`，32778/32788/32798/32819 连续复现，
   容器卡在 `Created`）；改成默认发布后一次成功。⇒ **访问控制交给 Windows 防火墙，不靠 IP 绑定**。
@@ -40,7 +40,7 @@ ports:
 |:--|:--|:--|
 | 本机 / DSH iframe | `http://127.0.0.1:8787/` | 无 |
 | 局域网另一台电脑 | `http://192.168.1.100:8787/` | 同一 WiFi 网段（192.168.1.x）+ 防火墙 Private 放行 |
-| tailnet 设备（IP） | `http://192.0.2.11:8787/` | 防火墙 Private 放行（该规则不限网卡，覆盖 Tailscale） |
+| tailnet 设备（IP） | `http://<TAILNET_IP>:8787/` | 防火墙 Private 放行（该规则不限网卡，覆盖 Tailscale） |
 | tailnet 设备（MagicDNS） | `http://console.tailnet.example:8788/` | `tailscale serve --http=8788` 代理（无需防火墙） |
 
 ### 防火墙（关键：IP 绑了不等于能进）
@@ -88,7 +88,7 @@ tailscale serve status
 tailscale serve --http=8788 off     # 关闭
 ```
 
-- 端口用 **8788**：serve 只按 MagicDNS 主机名匹配，`http://192.0.2.11:8788/` 会 404。
+- 端口用 **8788**：serve 只按 MagicDNS 主机名匹配，`http://<TAILNET_IP>:8788/` 会 404。
 - 好处：流量在 tailscaled 内终止后本地转发，**不依赖防火墙**；跨网络也能用。
 
 ### 备用方案（如果 0.0.0.0 发布也起不来）

@@ -140,7 +140,7 @@ docker compose -f compose.yml up -d --build
 - **端口/鉴权**：默认只绑 `127.0.0.1:8787`；设 `ADATA_CONSOLE_TOKEN` 后所有请求要带令牌
   （`x-adata-console-token` 头 / `adata_console_token` cookie / 首次 `?token=` 进门，`/healthz` 永远免鉴权）。
 - **访问入口**：compose 单一发布 `0.0.0.0:8787`（访问控制靠 Windows 防火墙 Private 放行，不靠 IP 绑定）——
-  本机 `http://127.0.0.1:8787/`、局域网 `http://192.168.1.100:8787/`、tailnet `http://192.0.2.11:8787/`；
+  本机 `http://127.0.0.1:8787/`、局域网 `http://192.168.1.100:8787/`、tailnet `http://<TAILNET_IP>:8787/`；
   MagicDNS 备用 `http://console.tailnet.example:8788/`（`tailscale serve`，不依赖防火墙）。
   细节与排障见 `docker/README.md` §局域网 / tailnet 访问。
 - **DSH 侧（2026-12-03 定稿）**：`ui/client.js` 用 `sidebar.panellist` 注册左侧栏入口（id `adata-console`），

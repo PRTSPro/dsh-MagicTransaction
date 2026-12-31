@@ -137,7 +137,7 @@ MAX_PAGES = 400                      # 硬上限：再多说明区间/周期配�
 # 🔴 为什么内置节流（2026-10-20 事故，实测证据在
 #    `工作区\加密历史回补_20261019\事故_8路并行被封IP_20261020.md`）：
 #    并发全靠调用方自觉 ⇒ 编排器把 `--workers` 开到 8，8 个 worker **60~150 秒内全部 rc=1**，
-#    服务端原文 `HTTP 418 code=-1003 "Way too many requests; IP(192.0.2.13) banned until ..."`。
+#    服务端原文 `HTTP 418 code=-1003 "Way too many requests; IP(<CLIENT_IP>) banned until ..."`。
 #    实测矩阵（`klines limit=1500` ⇒ weight 10）：1 路 2.5 req/s ≈ 1500 weight/min 安全；
 #    4 路 10 req/s = 6000 weight/min ⇒ **418**。而 2400 weight/min ÷ 10 ≈ 理论 4 req/s
 #    ⇒ **余量必须留给"突发"，不能按理论值跑满。**

@@ -14,7 +14,7 @@
  *   · 正常起停 ⇒ 不留锁；
  *   · 被接管后原持有者 dispose ⇒ **不删新主的锁**（换手不误删）。
  *
- * ⚠️ 全部跑在临时 `DSH_HOME`（mkdtemp），**不读写真实** `C:\Users/<user>\.dsh` 状态。
+ * ⚠️ 全部跑在临时 `DSH_HOME`（mkdtemp），**不读写真实** `%USERPROFILE%\.dsh` 状态。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

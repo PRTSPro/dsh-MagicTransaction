@@ -66,7 +66,8 @@ import time                                                  # noqa: E402
 from datetime import datetime                                # noqa: E402
 from pathlib import Path                                     # noqa: E402
 
-DEFAULT_SRC = Path(r"C:\Users/<user>\Desktop\择时研报合集")
+DEFAULT_SRC = Path(os.environ.get("ADATA_KB_SRC")
+                   or (Path.home() / "Desktop" / "择时研报合集"))
 DEFAULT_DST = Path(r"E:\投资知识库\40-投研")
 LEDGER_NAME = ".入库台账.json"
 LOCK_NAME = ".入库.lock"

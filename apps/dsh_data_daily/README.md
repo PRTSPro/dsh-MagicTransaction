@@ -74,7 +74,7 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
   ⚠️ 它**故意不受** `maxCatchUpMinutes` 限制（否则补不了历史槽位）——所以调用它要
   写明**为什么这个槽位该补**（丢在哪、为什么自动补跑够不到），别拿它当"改绿"按钮。
 
-- **落盘证据**（都在 `$DSH_HOME\storages\data-daily\`，Windows 上 = `C:\Users/<user>\.dsh\storages\data-daily\`）：
+- **落盘证据**（都在 `$DSH_HOME\storages\data-daily\`，Windows 上 = `%USERPROFILE%\.dsh\storages\data-daily\`）：
 
   | 文件 | 内容 |
   |:--|:--|
@@ -218,7 +218,7 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
 
 ## 7. 已知限制（PoC 明确没做）
 
-1. **DSH 没起就没人跑**（架构事实）。兜底链**已存在**：计划任务 `dsh-lan-proxy-watchdog`（每分钟，脚本 `C:/Users/<user>/.dsh/lan-proxy/watchdog.ps1`）负责「proxy 死了拉起 / 8090 `/__health` 连续 3 次不响应就重启 / proxy 活但 dsh 连续 10 分钟未就绪就重启整套 / 升级中跳过」。
+1. **DSH 没起就没人跑**（架构事实）。兜底链**已存在**：计划任务 `dsh-lan-proxy-watchdog`（每分钟，脚本 `%USERPROFILE%/.dsh/lan-proxy/watchdog.ps1`）负责「proxy 死了拉起 / 8090 `/__health` 连续 3 次不响应就重启 / proxy 活但 dsh 连续 10 分钟未就绪就重启整套 / 升级中跳过」。
    🔴 **已知限制（老板 2026-11-03 已接受）**：这条兜底链是 **Interactive（需用户登录）**，而原 10 条 A-data 计划任务是 **S4U（不需登录）** ⇒ **机器重启但没人登录时，插件化的日更不会自己跑**。要改这条得动系统级任务，需老板单独点头。
 2. ~~单实例假设：没有跨进程文件锁（两个 DSH 实例会抢 `state.json`）。~~ → **已实现**
    **DEF-20261201-08（2026-12-01，Lead 批）**：`stateDir/engine.lock`（`{engineId,pid,startedAt,codeVersion}`，tmp+rename 原子写）。

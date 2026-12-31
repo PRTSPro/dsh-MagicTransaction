@@ -554,7 +554,7 @@ def tmp_stats(root: Path, days: float = 7.0) -> dict:
 
     🔴 **核心口径：读不到也计数**。实测（2026-11-04）`_state\\tmp` 一层 **6554** 项，其中
     **306** 个目录 `os.scandir` 抛 `PermissionError`（ACL `Everyone:(I)(CI)(DENY)(DC)`，
-    当前用户 `WORKSTATION\17151` 不在 ACL 里）⇒ `Get-ChildItem -Recurse` / `du` / `os.walk`
+    当前用户 `WORKSTATION\\<用户名>` 不在 ACL 里）⇒ `Get-ChildItem -Recurse` / `du` / `os.walk`
     对它们**全部静默跳过**，所以任何"洁净度"判据都报不出这块空间。
     本函数逐目录 `try/except`：**能读的进体积、读不到的进 `unreadable` 并点名** ——
     `bytes_gb` 因此是**下界**（显式标注 `bytes_lower_bound=True`），不许当真实体量。

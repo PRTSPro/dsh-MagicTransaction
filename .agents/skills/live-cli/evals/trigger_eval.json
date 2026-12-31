@@ -8,7 +8,7 @@
   {"query": "我给你的这个币安 key 是 testnet 还是实盘环境的？", "should_trigger": true},
   {"query": "盘中看一眼，现在持仓浮动盈亏多少", "should_trigger": true},
   {"query": "A 股那套也发到服务器上吧，以后每天自动出单，我不在这台机器上也能看", "should_trigger": true},
-  {"query": "ssh 连 192.0.2.12 超时了，是不是服务器挂了", "should_trigger": true},
+  {"query": "ssh 连 <SERVER_IP> 超时了，是不是服务器挂了", "should_trigger": true},
 
   {"query": "帮我写一个 5m 反转策略，单根跌 2% 就抄底，持有 12 根", "should_trigger": false},
   {"query": "跑一下 crypto_panic_rev_5m 的回测，我要看 2025 年 10 月到现在的夏普和 MDD", "should_trigger": false},

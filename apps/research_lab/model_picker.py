@@ -38,10 +38,11 @@ from pathlib import Path
 
 import requests
 
-BASE = os.environ.get("ADATA_LLM_BASE", "http://192.0.2.10:7864").rstrip("/")
+# 默认指向本机回环（原内网 LLM 主机地址已清理）；远程/内网部署请显式设 ADATA_LLM_BASE。
+BASE = os.environ.get("ADATA_LLM_BASE", "http://127.0.0.1:7864").rstrip("/")
 ENV_FILE = os.environ.get(
     "ADATA_LLM_ENV",
-    r"C:\Users/<user>\.dsh\storages\research-lab\hy4flash.env")
+    str(Path.home() / ".dsh" / "storages" / "research-lab" / "hy4flash.env"))
 CREDIT_RE = re.compile(r"\[x\s*([0-9]*\.?[0-9]+)\s*credit\]", re.I)
 
 # 免费模型配额用到这个百分比就不再首选它（留余量，避免跑到一半被拦）

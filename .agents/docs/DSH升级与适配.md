@@ -8,11 +8,11 @@
 
 | 日期 | 从 → 到 | 方式 | 证据 | 结果 |
 |:--|:--|:--|:--|:--|
-| 2026-11-10 22:42–22:44 | **0.2.1-rc.3 → 0.2.2-rc.1** | `dsh-ops` 升级流程（停服务 → `npm install -g @deepseek-ai/dsh@latest` → 启动预检 → 拉起 lan-proxy）；22:52 手动重启一次 | `C:\Users/<user>\.dsh\logs\ops-history.log` 的 `[upgrade]` 段；当前 host `dsh --version` = `0.2.2-rc.1` | 服务就绪（`dshReady=true`，authority `192.168.1.100:8090`） |
+| 2026-11-10 22:42–22:44 | **0.2.1-rc.3 → 0.2.2-rc.1** | `dsh-ops` 升级流程（停服务 → `npm install -g @deepseek-ai/dsh@latest` → 启动预检 → 拉起 lan-proxy）；22:52 手动重启一次 | `%USERPROFILE%\.dsh\logs\ops-history.log` 的 `[upgrade]` 段；当前 host `dsh --version` = `0.2.2-rc.1` | 服务就绪（`dshReady=true`，authority `192.168.1.100:8090`） |
 
 - Node 要求：**≥ 24.9**（本机 v24.17.0，满足）。
-- 本机安装树：`C:\Users/<user>\AppData\Roaming\npm\node_modules\@deepseek-ai\dsh\`。
-- web profile：`C:\Users/<user>\.dsh\profiles\web\`；`dsh.profile.bundles` = **27 项**（`list_bundles` total 41、`installed:true` 17，其中 3 项 `enabled:false`：task-board / crawl4ai-mcp / dsh-ops）。
+- 本机安装树：`%USERPROFILE%\AppData\Roaming\npm\node_modules\@deepseek-ai\dsh\`。
+- web profile：`%USERPROFILE%\.dsh\profiles\web\`；`dsh.profile.bundles` = **27 项**（`list_bundles` total 41、`installed:true` 17，其中 3 项 `enabled:false`：task-board / crawl4ai-mcp / dsh-ops）。
 
 ## 2. 升级后固定动作（缺一步就白升）
 
@@ -127,7 +127,7 @@
 
 - 版本发布说明：<https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.1>
   （以及 `dsh-v0.2.1-rc.4` / `dsh-v0.2.1-rc.5` / `0.2.2-alpha.*`；访问日期 2026-11-10）
-- 升级日志：`C:\Users/<user>\.dsh\logs\ops-history.log`
+- 升级日志：`%USERPROFILE%\.dsh\logs\ops-history.log`
 - 本轮过程与证据：`工作区\DSH升级0.2.2_20261110\`（`01_升级差异清单.md` / `02_兼容性体检.md` / `03_结合方案.md` / `_raw_*`）
 - 逐行 diff 脚本（过程文件，可重建）：`工作区\DSH升级0.2.2_20261110\_raw_lead\diff_presets.py`
 - 预设判据：`scripts\v2\质检\预设体检.py`；技能：`.agents\skills\mode-preset\SKILL.md`

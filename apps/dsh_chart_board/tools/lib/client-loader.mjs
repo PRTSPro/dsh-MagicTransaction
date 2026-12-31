@@ -6,7 +6,7 @@
  * 语义必须**只有一份**——否则三个工具各自漂移，等于三套假判据。
  *
  * 语义出处（本机 DSH 0.2.2-rc.1，逐条对照，改 DSH 版本后要重新核对）：
- *   C:\Users/<user>\AppData\Roaming\npm\node_modules\@deepseek-ai\dsh\node_modules\
+ *   %USERPROFILE%\AppData\Roaming\npm\node_modules\@deepseek-ai\dsh\node_modules\
  *     @deepseek-ai\dsh-client-modules\lib\client.js          ← 浏览器侧模块系统
  *     @deepseek-ai\dsh-cordis-client-runner\lib\client.js    ← 插件形态判据（isDynamicCordisPlugin）
  *     @deepseek-ai\cordis\lib\index.js                       ← Cordis plugin()/resolve()：事故报错源头

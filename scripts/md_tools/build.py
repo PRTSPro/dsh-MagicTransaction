@@ -20,8 +20,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-CARGO = "C:/Users/<user>/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe"
-TOOLBIN = "C:/Users/<user>/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin"
+_RUSTUP_BIN = ((Path(os.environ.get("RUSTUP_HOME") or (Path.home() / ".rustup"))
+                / "toolchains" / "stable-x86_64-pc-windows-msvc" / "bin").as_posix())
+CARGO = _RUSTUP_BIN + "/cargo.exe"
+TOOLBIN = _RUSTUP_BIN
 MANIFEST = str(Path(__file__).resolve().parents[2] / "Cargo.toml")  # workspace 根 = 全成员（从本文件推导：worktree 里跑就编 worktree）；单成员用 -p <name>
 TARGET_DIR = "E:/A-data/scripts/md_tools/target"
 

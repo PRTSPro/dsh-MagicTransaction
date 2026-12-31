@@ -734,7 +734,7 @@ def build_tasks(symbols: list[str], onboard: dict[str, date], start: date | None
                     # 🔴 既有事实优先（2026-11-20 实测踩坑）：只有"从没被分类过"的格子才记
                     #    「清单无此日」。先前已判 `ok_shift`/`src_quoted_empty` 的格子若在这里
                     #    补一条 missing，就会把真实分类**覆盖成"源侧没有"**（ICPUSDT 2022-09
-                    #    的 5 天就是这样被 171512 那批记录盖掉的）。
+                    #    的 5 天就是这样被 17:15 那批记录盖掉的）。
                     if key not in done and key not in shift and key not in quoted and key not in before:
                         before_units.append(key)
                     n_skip_miss += 1

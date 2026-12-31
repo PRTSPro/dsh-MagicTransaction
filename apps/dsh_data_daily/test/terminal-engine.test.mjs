@@ -14,7 +14,7 @@
  *     仍指向「起跑的那台旧引擎」（两个语义不许混成一个）；
  *   · `stampEngineFields` 只加字段、不动其它内容，重复打是幂等的。
  *
- * ⚠️ 全部跑在临时 DSH_HOME（mkdtemp），**不读写真实** `C:\Users/<user>\.dsh` 状态。
+ * ⚠️ 全部跑在临时 DSH_HOME（mkdtemp），**不读写真实** `%USERPROFILE%\.dsh` 状态。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

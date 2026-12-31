@@ -73,7 +73,8 @@ DECODER = V2 / "_dsh解码.py"
 CST = LOG.CST                                                                   # 时区（内核正本）
 ARCHIVE = Path(os.environ.get("ADATA_DSH_ARCHIVE") or (ROOT / "dsh_sessions"))   # 会话归档（资产）
 WORKSPACE = os.environ.get("ADATA_WS") or r"E:\A-data"                          # 只收这一个工作区
-ISO_PY_DEFAULT = Path(r"C:\Users/<user>\.workbuddy\binaries\python\envs\default\Scripts\python.exe")
+ISO_PY_DEFAULT = (Path.home() / ".workbuddy" / "binaries" / "python" / "envs" / "default"
+                  / "Scripts" / "python.exe")
 PS_HISTORY = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "PowerShell" / "PSReadLine" / "ConsoleHost_history.txt"
 TASK = "A-data review ingest"          # 计划任务名（2026-10-12 由 A-data ops ingest 更名）
 OPS_PREFIX = "op."

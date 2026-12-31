@@ -45,7 +45,7 @@ FREE_CANDIDATES = (
     "opencode-go/hungerg-free",
 )
 
-DEFAULT_EXE = r"C:\Users/<user>\AppData\Roaming\npm\opencode.cmd"
+DEFAULT_EXE = str(Path.home() / "AppData" / "Roaming" / "npm" / "opencode.cmd")
 PROBE_PROMPT = "只回答两个字：可用"
 PROBE_TIMEOUT_S = 120
 

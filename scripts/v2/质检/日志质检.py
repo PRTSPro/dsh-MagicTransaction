@@ -575,9 +575,11 @@ def ops_freshness(root: Path) -> list:
 #: O2 的"新鲜"窗口：与 O1 的 WARN 线同口径（3 小时）。
 O2_MAX_AGE_S = 3 * 3600
 #: 插件侧载体（2026-11-19 起 review-ingest 的真正载体；Windows 任务已 Disabled）
-PLUGIN_TASKS_JSON = r"C:\Users/<user>\.dsh\profiles\web\node_modules\@local\dsh-data-daily\tasks.json"
+_DSH_HOME = Path(os.environ.get("DSH_HOME") or (Path.home() / ".dsh"))
+PLUGIN_TASKS_JSON = str(_DSH_HOME / "profiles" / "web" / "node_modules"
+                        / "@local" / "dsh-data-daily" / "tasks.json")
 #: 引擎的**终态**流水（每行一次 run 的终态；路径见 engine.js 头注释 `$DSH_HOME/storages/data-daily/`）
-PLUGIN_RUNS_JSONL = r"C:\Users/<user>\.dsh\storages\data-daily\runs.jsonl"
+PLUGIN_RUNS_JSONL = str(_DSH_HOME / "storages" / "data-daily" / "runs.jsonl")
 
 
 def judge_ops_hook(st: dict, *, now: float = None, max_age_s: float = O2_MAX_AGE_S):

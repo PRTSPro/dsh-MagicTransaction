@@ -42,7 +42,7 @@ set PY=E:\\A-data\\.venv\\Scripts\\python.exe
 
 :: ② 查一个 Lead 会话（自动从 team/member 事件发现它拉起的子代理）
 %PY% ...\\子代理静默体检.py --sid 8eab3df4-fdcf-419a-bce3-f7e8644c1fee
-::    真读会话日志需要 zstandard ⇒ 用隔离解释器（%PY% 不装）"C:\\Users/<user>\\.workbuddy\\binaries\\python\\envs\\default\\Scripts\\python.exe" ...\\子代理静默体检.py --sid <uuid>
+::    真读会话日志需要 zstandard ⇒ 用隔离解释器（%PY% 不装）"%USERPROFILE%\\.workbuddy\\binaries\\python\\envs\\default\\Scripts\\python.exe" ...\\子代理静默体检.py --sid <uuid>
 
 :: ③ 机器接口 / 收紧阈值
 ... --json

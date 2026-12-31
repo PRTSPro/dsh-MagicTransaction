@@ -42,8 +42,9 @@ ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / "apps" / "research_lab"
 WORK = Path(os.environ.get("ADATA_RESEARCH_WORK", str(ROOT / "工作区" / "研究工场")))
 RUNS = WORK / "runs"
-OPENCODE = os.environ.get("ADATA_OPENCODE_CMD",
-                          r"C:\Users/<user>\AppData\Roaming\npm\opencode.cmd")
+OPENCODE = os.environ.get(
+    "ADATA_OPENCODE_CMD",
+    str(Path.home() / "AppData" / "Roaming" / "npm" / "opencode.cmd"))
 # 🔴 2026-12-04 缺省模型失效修复：不再写死 `hy4-flash-free`（已不在 OpenCode Go 套餐）。
 #   空串 = main() 里用 `model_select.resolve()` 探活挑一个**免费**模型；全不可用 ⇒ fail-closed。
 MODEL = os.environ.get("ADATA_RESEARCH_MODEL", "")

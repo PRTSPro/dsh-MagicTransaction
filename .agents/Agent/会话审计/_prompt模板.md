@@ -14,7 +14,7 @@ node = v24）的「**会话审计子代理**」。你的任务：**只读地**�
 
 ## 目标窗口
 - 目标日：<YYYY-MM-DD>（窗口 <N> 天，如无特别说明 = 该日单日）
-- 会话归档根：`C:\Users/<user>\.dsh\sessions\--E-A-data--\<sid>\session.v4.jsonl.zstd`
+- 会话归档根：`%USERPROFILE%\.dsh\sessions\--E-A-data--\<sid>\session.v4.jsonl.zstd`
 - 项目根：`E:\A-data`
 
 ## 第一步（必做，先机械后判断）

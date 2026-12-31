@@ -21,7 +21,7 @@ description: '打开交易模拟器 Web 控制台并挂上实时监听 / Open th
 - 令牌文件 `E:\A-data\apps\sim_train\data\web_token.txt`（`sim_train serve --token` 可打印）
 - **监督器** `E:\A-data\apps\sim_train\supervise.py`：拉起服务子进程 + 记录崩溃
 - **侧边栏插件配置在 DSH profile**：`profiles/web/cordis.patch.yml` 的 `id: better-sidebar` 段
-  （现只有 `agentOpenTools: true` + `tabsEnabled`）。DSH 根 = `C:\Users/<user>\.dsh`（`$DSH_HOME`）。
+  （现只有 `agentOpenTools: true` + `tabsEnabled`）。DSH 根 = `%USERPROFILE%\.dsh`（`$DSH_HOME`）。
   ⚠️ 旧版文档写的「DSH 根下 `settings.yaml` 白名单 + `browserAllowedLoopback` 键」**都已不存在**
   （2026-10-30 实测），别再按老口径改配置；插件版本看 `node_modules/dsh-better-sidebar/package.json`
 - ⚠️ `Get-NetTCPConnection` 在 workspace-write 沙箱下**静默失败**（返回空、不报错）→ 端口一律用 `netstat -ano`

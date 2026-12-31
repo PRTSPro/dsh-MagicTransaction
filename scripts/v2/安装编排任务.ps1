@@ -49,7 +49,7 @@ if (-not $isAdmin) {
 
 $PY   = 'E:\A-data\.venv\Scripts\python.exe'
 $ORCH = 'E:\A-data\scripts\v2\日更机械.py'
-$USER = '17151'
+$USER = $env:USERNAME
 $INGEST_TASK = 'A-data 日更机械'      # 沿用旧名（它本来就是"盘后主链"），只把 phase 改成 ingest
 $DERIVE_TASK = 'A-data 业务层派生'    # 新增：夜间派生族
 $POOLS_TASK  = 'A-data 月度池刷新'    # 月度池刷新（-PoolsProbe 只改它的触发器）

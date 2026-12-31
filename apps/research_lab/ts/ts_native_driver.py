@@ -62,8 +62,9 @@ import model_select  # noqa: E402
 # 代码在 apps\research_lab\ts\，运行产物在 工作区\研究工场_时序栈\；HERE 只用于找 oracle/模板。
 WORK = Path(os.environ.get("ADATA_TS_WORK", str(ROOT / "工作区" / "研究工场_时序栈")))
 RUNS = WORK / "runs"
-OPENCODE = os.environ.get("ADATA_OPENCODE_CMD",
-                          r"C:\Users/<user>\AppData\Roaming\npm\opencode.cmd")
+OPENCODE = os.environ.get(
+    "ADATA_OPENCODE_CMD",
+    str(Path.home() / "AppData" / "Roaming" / "npm" / "opencode.cmd"))
 # 🔴 2026-12-04 缺省模型失效修复：不再写死 `hy4-flash-free`（已不在 OpenCode Go 套餐）。
 #   空串 = 启动时用 `model_select.resolve()` 逐候选探活挑一个**免费**模型；
 #   显式 `--model` / `ADATA_TS_MODEL` 优先且不探活；全不可用 ⇒ fail-closed（rc=2），不回落付费。

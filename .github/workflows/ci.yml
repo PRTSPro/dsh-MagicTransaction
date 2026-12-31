@@ -1,0 +1,43 @@
+name: ci
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install minimal dependency for pure self-test
+        run: python -m pip install --disable-pip-version-check requests
+
+      - name: Compile all Python sources
+        run: python -m compileall -q apps scripts
+
+      - name: Research-lab model picker self-test (pure, offline)
+        run: python apps/research_lab/model_picker.py --self-test
+
+      - name: Live risk gates unit tests (pure, offline)
+        run: python apps/live_crypto/tests/test_risk.py
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Data-free Rust crates tests
+        run: cargo test --release --locked -p sim_core -p adata_log
