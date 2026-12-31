@@ -42,6 +42,8 @@ jobs:
     env:
       # 仓库 .cargo/config.toml 的 target-dir 是 Windows 路径（本机约定）⇒ Linux runner 用环境变量覆盖
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # adata_log 的时区口径：非 Windows 用 TZ 判偏移（含 Asia/ ⇒ +08:00；测试断言 +08:00）
+      TZ: Asia/Shanghai
     steps:
       - uses: actions/checkout@v4
 
